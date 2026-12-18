@@ -76,6 +76,11 @@ public class Book: NSManagedObject {
     @NSManaged public var bookmarks: NSSet?
 }
 
+// MARK: - Identifiable（fullScreenCover(item:) 用）
+extension Book: Identifiable {
+    public var id: NSManagedObjectID { objectID }
+}
+
 // MARK: - Fetch Request
 extension Book {
     @nonobjc class func fetchRequest() -> NSFetchRequest<Book> {

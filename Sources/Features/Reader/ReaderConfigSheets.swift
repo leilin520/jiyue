@@ -23,6 +23,7 @@ extension ReadLayoutStore {
 }
 
 /// 设置页改动后同步 ViewModel 镜像字段（PagedReaderView 也会同步，双保险）
+@MainActor
 func syncReaderViewModel(_ viewModel: ReaderViewModel?, layout: ReadLayoutConfig) {
     guard let viewModel else { return }
     viewModel.fontSize = CGFloat(layout.fontSize)

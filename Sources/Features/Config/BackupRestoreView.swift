@@ -134,15 +134,8 @@ struct BackupRestoreView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { refreshCounts() }
         .fileImporter(
-            isPresented: $showingSettingsImporter,
+            isPresented: $showingImporter,
             allowedContentTypes: [.json, .zip, .plainText, .data],
-            allowsMultipleSelection: false
-        ) { result in
-            handlePickedFile(result)
-        }
-        .fileImporter(
-            isPresented: $showingZipImporter,
-            allowedContentTypes: [.zip, .data],
             allowsMultipleSelection: false
         ) { result in
             handlePickedFile(result)
