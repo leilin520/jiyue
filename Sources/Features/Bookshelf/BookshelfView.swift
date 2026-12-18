@@ -14,6 +14,7 @@ struct BookshelfView: View {
     @State private var showingSourceManage = false
     @State private var showingAddBook = false
     @State private var showingSearch = false
+    @State private var readingBook: Book?
     
     var body: some View {
         Group {
@@ -27,6 +28,7 @@ struct BookshelfView: View {
                 bookshelfContent
             }
         }
+        .fullScreenCover(item: $readingBook) { book in ReaderView(book: book) }
         .jiyuePageBackground()
         .navigationTitle("书架")
         .navigationBarTitleDisplayMode(.inline)
@@ -137,7 +139,7 @@ ToolbarItem(placement: .navigationBarTrailing) {
                 GridItem(.flexible())
             ], spacing: 16) {
                 ForEach(viewModel.books, id: \.bookId) { book in
-                    NavigationLink(destination: ReaderView(book: book)) {
+                    Button { readingBook = book } label: {
                         BookGridItemView(book: book)
                     }
                     .buttonStyle(.plain)
@@ -168,7 +170,7 @@ ToolbarItem(placement: .navigationBarTrailing) {
     private var bookListView: some View {
         List {
             ForEach(viewModel.books, id: \.bookId) { book in
-                NavigationLink(destination: ReaderView(book: book)) {
+                Button { readingBook = book } label: {
                     BookListItemView(book: book)
                 }
             }

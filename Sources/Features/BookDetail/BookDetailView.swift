@@ -99,7 +99,7 @@ struct BookDetailView: View {
         .sheet(isPresented: $showingSourceSelection) {
             SourceSelectionSheet(book: book, selectedSource: $viewModel.currentSource)
         }
-        .navigationDestination(isPresented: $navigatingToReader) {
+        .fullScreenCover(isPresented: $navigatingToReader) {
             ReaderView(book: book)
         }
         .background {
