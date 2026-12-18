@@ -12,7 +12,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "2.0.0"
+        version: "3.0.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -41,35 +41,25 @@ public final class JiyueModule: GnoixModule {
     public func moduleWillUnload() {}
 }
 
-/// 己阅根视图：头像最左 + 书架/发现/订阅相邻分段胶囊 + 右侧功能菜单；
-/// 书架页自带右上角搜索与整理菜单。只建当前页，降内存。
+/// 己阅根视图：头像最左 + 书架/发现/订阅分段胶囊 + 搜索/功能菜单右上角。
+/// 只建当前页降内存；书架自带搜索与导入，顶栏搜索切回书架。
 struct JiyueRootView: View {
-    @StateObject private var sourceLibrary = SourceLibraryModel.live()
-    @StateObject private var bookLibrary = BookLibraryModel.live()
-    @StateObject private var replaceRuleLibrary = ReplaceRuleLibraryModel.live()
-    @StateObject private var readingActivity = ReadingActivityModel.live()
-    @StateObject private var rssLibrary = RSSLibraryModel.live()
-    @StateObject private var ruleSubscriptions = RuleSubscriptionModel()
-    @StateObject private var tts = HttpTTSLibraryModel()
     @State private var selection = 0
     @State private var showsSettings = false
-    @State private var displayedSourceNotice: SourceLibraryModel.Notice?
     @State private var showsBackgroundPicker = false
     @State private var backgroundPhotoItem: PhotosPickerItem?
     @ObservedObject private var shelfBackground = ShelfBackgroundStore.shared
-    @State private var didLoad = false
-    @AppStorage("themeMode") private var themeMode = "0"
 
     var body: some View {
         VStack(spacing: 0) {
             topBar
             Group {
                 if selection == 0 {
-                    ReadingNavigationStack { BookshelfView() }
+                    NavigationStack { BookshelfView() }
                 } else if selection == 1 {
-                    ReadingNavigationStack { ExploreView() }
+                    NavigationStack { DiscoveryView() }
                 } else {
-                    ReadingNavigationStack { RSSHomeView() }
+                    NavigationStack { RSSSubscriptionView() }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -85,128 +75,63 @@ struct JiyueRootView: View {
                 backgroundPhotoItem = nil
             }
         }
-        .environmentObject(sourceLibrary)
-        .environmentObject(bookLibrary)
-        .environmentObject(replaceRuleLibrary)
-        .environmentObject(readingActivity)
-        .environmentObject(rssLibrary)
-        .environmentObject(ruleSubscriptions)
-        .environmentObject(tts)
-        .preferredColorScheme(themeMode == "1" ? .light : themeMode == "2" ? .dark : nil)
         .sheet(isPresented: $showsSettings) {
-            ReadingNavigationStack { SettingsView() }
-                .environmentObject(sourceLibrary)
-                .environmentObject(bookLibrary)
-                .environmentObject(replaceRuleLibrary)
-                .environmentObject(readingActivity)
-                .environmentObject(rssLibrary)
-                .environmentObject(ruleSubscriptions)
-                .environmentObject(tts)
+            SettingsView()
         }
-        .task {
-            guard !didLoad else { return }
-            didLoad = true
-            AppDiagnostics.shared.start()
-            SourceWebViewExecutorRegistry.shared.register(WKSourceWebViewExecutor())
-            async let initialBooks: Void = bookLibrary.load()
-            async let initialSources: Void = sourceLibrary.load()
-            _ = await (initialBooks, initialSources)
-            do {
-                let db = try LegadoDatabase.shared()
-                try await db.applyImportedPreferences()
-                try await OfflineEditions.shared.activate(sources: sourceLibrary.sources)
-            } catch {
-                sourceLibrary.notice = .init(kind: .error, title: "书库恢复失败", detail: error.localizedDescription)
-            }
-            async let loadRules: Void = replaceRuleLibrary.load()
-            async let loadActivity: Void = readingActivity.load()
-            async let loadRSS: Void = rssLibrary.load()
-            async let loadSubs: Void = ruleSubscriptions.load()
-            _ = await (loadRules, loadActivity, loadRSS, loadSubs)
-        }
-        .sheet(item: $sourceLibrary.pendingImport, onDismiss: {
-            displayedSourceNotice = sourceLibrary.notice
-        }) { pending in
-            SourceImportReviewView(pending: pending)
-                .environmentObject(sourceLibrary)
-        }
-        .onChange(of: sourceLibrary.notice?.id) { _ in
-            displayedSourceNotice = sourceLibrary.notice
-        }
-        .alert(item: $displayedSourceNotice) { notice in
-            Alert(
-                title: Text(notice.title),
-                message: Text(notice.detail),
-                dismissButton: .default(Text("好")) { sourceLibrary.notice = nil }
-            )
-        }
-        .tint(ReadingTheme.accent)
-        .toggleStyle(SwitchToggleStyle(tint: ReadingTheme.toggleTint))
         .onDisappear {
             URLCache.shared.removeAllCachedResponses()
         }
     }
 
     private var topBar: some View {
-        HStack(spacing: 12) {
-            Image("BrandIcon", bundle: JiyueStorage.pluginBundle)
-                .resizable().scaledToFit()
-                .frame(width: 36, height: 36)
-                .clipShape(Circle())
-            Spacer(minLength: 0)
-            HStack(spacing: 0) {
-                segment("书架", tag: 0)
-                segment("发现", tag: 1)
-                segment("订阅", tag: 2)
-            }
-            .padding(3)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
-            Spacer(minLength: 0)
-            Menu {
+        ZStack {
+            HStack(spacing: 12) {
+                Image(systemName: "books.vertical.fill")
+                    .font(.title3)
+                    .frame(width: 44, height: 44)
+                Spacer()
                 Button {
-                    showsSettings = true
+                    selection = 0
                 } label: {
-                    Label("设置", systemImage: "gearshape")
+                    Image(systemName: "magnifyingglass")
                 }
+                .accessibilityLabel("搜索书籍")
                 Menu {
                     Button {
-                        showsBackgroundPicker = true
+                        showsSettings = true
                     } label: {
-                        Label("选择图片", systemImage: "photo")
+                        Label("设置", systemImage: "gearshape")
                     }
-                    if shelfBackground.image != nil {
-                        Button(role: .destructive) {
-                            shelfBackground.clear()
-                        } label: {
-                            Label("清除背景", systemImage: "trash")
+                    Button {
+                        selection = 0
+                    } label: {
+                        Label("导入本地文件", systemImage: "doc.badge.plus")
+                    }
+                    Menu {
+                        Button("选择图片") { showsBackgroundPicker = true }
+                        if shelfBackground.image != nil {
+                            Button("清除背景", role: .destructive) { shelfBackground.clear() }
                         }
+                    } label: {
+                        Label("自定义背景", systemImage: "photo")
                     }
                 } label: {
-                    Label("自定义背景", systemImage: "photo.on.rectangle")
+                    Image(systemName: "square.grid.2x2")
                 }
-            } label: {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 18))
-                    .frame(width: 36, height: 36)
+                .accessibilityLabel("功能")
             }
-            .accessibilityLabel("功能")
+            Picker("", selection: $selection) {
+                Text("书架").tag(0)
+                Text("发现").tag(1)
+                Text("订阅").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 210)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-    }
-
-    private func segment(_ title: String, tag: Int) -> some View {
-        Button {
-            selection = tag
-        } label: {
-            Text(title)
-                .font(.system(size: 15, weight: selection == tag ? .semibold : .regular))
-                .foregroundStyle(selection == tag ? Color.primary : Color.secondary)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-                .background(selection == tag ? Color.primary.opacity(0.10) : Color.clear, in: Capsule())
-        }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
     }
 }

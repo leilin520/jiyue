@@ -46,6 +46,13 @@ targets:
         excludes:
           - "JuyueApp/**"
           - "JuyueCore/**"
+          - "LegadoCore/**"
+          - "App/Features/**"
+          - "App/Compatibility.swift"
+          - "App/DemoContent.swift"
+          - "App/DesignSystem.swift"
+          - "App/RootTabView.swift"
+          - "App/LegadoApp.swift"
           - "VendorSwiftSoup/ArrayExt.swift"
           - "VendorSwiftSoup/Connection.swift"
           - "VendorSwiftSoup/DataUtil.swift"
@@ -54,18 +61,13 @@ targets:
           - "VendorSwiftSoup/SimpleDictionary.swift"
           - "VendorSwiftSoup/SwiftSoup.swift"
           - "VendorSwiftSoup/UnfairLock.swift"
-      - path: Resources
-        excludes:
-          - "ChapterTitleDesigner/**"
-          - "SideloadArt.xcassets/**"
-          - "bookSources.json"
+      - Resources/Legado.xcdatamodeld
     dependencies:
       - target: GnoixPluginKit
     settings:
       PRODUCT_NAME: Jiyue
       PRODUCT_BUNDLE_IDENTIFIER: com.gnoix.Jiyue
-      SWIFT_VERSION: "6.0"
-      SWIFT_STRICT_CONCURRENCY: minimal
+      SWIFT_VERSION: "5.0"
       DEFINES_MODULE: "YES"
       HEADER_SEARCH_PATHS: $(inherited) $(SDKROOT)/usr/include/libxml2
       OTHER_LDFLAGS: $(inherited) -lz -lxml2 -lsqlite3
