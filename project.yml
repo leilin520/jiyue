@@ -66,6 +66,5 @@ targets:
       PRODUCT_BUNDLE_IDENTIFIER: com.gnoix.Jiyue
       SWIFT_VERSION: "6.0"
       DEFINES_MODULE: "YES"
-      SWIFT_INCLUDE_PATHS: $(inherited) $(SRCROOT)/Modules/libxml2
       HEADER_SEARCH_PATHS: $(inherited) $(SDKROOT)/usr/include/libxml2
       OTHER_LDFLAGS: $(inherited) -lz -lxml2 -lsqlite3
