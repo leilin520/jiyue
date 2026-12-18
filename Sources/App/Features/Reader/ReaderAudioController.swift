@@ -96,8 +96,9 @@ final class ReaderAudioController: ObservableObject {
     private var coverTask: Task<Void, Never>?
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
-    isolated deinit {
-        tearDown()
+    deinit {
+        // 己阅：Xcode 16.4 生产编译器不支持 isolated deinit，改主线程异步清理
+        Task { @MainActor [weak self] in self?.tearDown() }
     }
 
     func setSpeed(_ speed: Float) {
