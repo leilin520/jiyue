@@ -1142,7 +1142,7 @@ open class Token {
     
     final class StartTag: Tag {
         @usableFromInline
-        var resolvedTag: Tag? = nil
+        var resolvedTag: Jiyue.Tag? = nil
         @usableFromInline
         var resolvedTagPreservesCase: Bool = false
         @usableFromInline
@@ -1164,21 +1164,21 @@ open class Token {
         }
 
         @inline(__always)
-        func resolveTag(_ settings: ParseSettings, isSelfClosing: Bool) throws -> Tag {
+        func resolveTag(_ settings: ParseSettings, isSelfClosing: Bool) throws -> Jiyue.Tag {
             if let cached = resolvedTag,
                resolvedTagPreservesCase == settings.preservesTagCase(),
                resolvedTagIsSelfClosing == isSelfClosing {
                 return cached
             }
-            let resolved: Tag
+            let resolved: Jiyue.Tag
             if settings.preservesTagCase() {
-                resolved = try Tag.valueOf(try name(), settings, isSelfClosing: isSelfClosing)
-            } else if let fastTag = Tag.valueOfTagId(tagId) {
+                resolved = try Jiyue.Tag.valueOf(try name(), settings, isSelfClosing: isSelfClosing)
+            } else if let fastTag = Jiyue.Tag.valueOfTagId(tagId) {
                 resolved = fastTag
             } else if let normalName = normalName() {
-                resolved = try Tag.valueOfNormalized(normalName, isSelfClosing: isSelfClosing)
+                resolved = try Jiyue.Tag.valueOfNormalized(normalName, isSelfClosing: isSelfClosing)
             } else {
-                resolved = try Tag.valueOf(try name(), settings, isSelfClosing: isSelfClosing)
+                resolved = try Jiyue.Tag.valueOf(try name(), settings, isSelfClosing: isSelfClosing)
             }
             resolvedTag = resolved
             resolvedTagPreservesCase = settings.preservesTagCase()

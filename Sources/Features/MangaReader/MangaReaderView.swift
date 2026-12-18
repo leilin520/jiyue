@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import CoreData
 
 struct MangaReaderView: View {
     @StateObject private var viewModel = MangaReaderViewModel()
@@ -119,7 +120,7 @@ class MangaReaderViewModel: ObservableObject {
         
         do {
             let content = try await WebBook.getContent(source: source, book: book, chapter: chapter)
-            let imageURLs = content.imageURLs
+            let imageURLs = content.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.hasPrefix("http") }
             
             if !imageURLs.isEmpty {
                 images = imageURLs
@@ -186,11 +187,5 @@ struct ZoomableImageView: View {
             }
         }
         .frame(maxWidth: .infinity)
-    }
-}
-
-private extension Array {
-    subscript(safe index: Int) -> Element? {
-        indices.contains(index) ? self[index] : nil
     }
 }

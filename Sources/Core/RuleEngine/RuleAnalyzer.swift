@@ -176,7 +176,9 @@ class RuleAnalyzer {
     /// 切分规则字符串
     /// - Parameter splits: 分隔符列表
     /// - Returns: 规则列表
-    func splitRule(_ splits: String...) -> [String] {
+    func splitRule(_ splits: [String]) -> [String] { return splitRuleVariadic(splits) }
+    func splitRule(_ splits: String...) -> [String] { return splitRuleVariadic(splits) }
+    private func splitRuleVariadic(_ splits: [String]) -> [String] {
         if splits.count == 1 {
             elementsType = splits[0]
             if !consumeTo(elementsType) {

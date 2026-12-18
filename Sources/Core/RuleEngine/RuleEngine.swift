@@ -10,7 +10,7 @@ import JavaScriptCore
 
 // MARK: - 元素上下文（用于列表项提取）
 class ElementContext {
-    var element: Any      // SwiftSoup.Element, JSON dict, 或 String
+    var element: Any      // Element, JSON dict, 或 String
     var baseUrl: String?
     
     init(element: Any, baseUrl: String? = nil) {
@@ -320,7 +320,7 @@ class RuleEngine {
         var elements: [ElementContext]
         if rule.hasPrefix("//") {
             // XPath
-            let kannaDoc = try Kanna.HTML(html: body, encoding: .utf8)
+            let kannaDoc = try HTML(html: body, encoding: .utf8)
             elements = kannaDoc.xpath(rule).compactMap { node -> ElementContext? in
                 guard let html = node.toHTML else { return nil }
                 return ElementContext(element: html, baseUrl: baseUrl)
@@ -390,7 +390,7 @@ class RuleEngine {
         }
         
         do {
-            if let element = elementContext.element as? SwiftSoup.Element {
+            if let element = elementContext.element as? Element {
                 return try getStringFromElement(ruleStr: ruleStr, element: element, baseUrl: baseUrl)
             } else if let dict = elementContext.element as? [String: Any] {
                 return getStringFromJson(ruleStr: ruleStr, json: dict)
@@ -409,7 +409,7 @@ class RuleEngine {
     }
     
     /// 从 SwiftSoup Element 中提取字符串
-    private func getStringFromElement(ruleStr: String, element: SwiftSoup.Element, baseUrl: String?) throws -> String {
+    private func getStringFromElement(ruleStr: String, element: Element, baseUrl: String?) throws -> String {
         // 解析 CSS 选择器和属性
         var rule = ruleStr
         var attr = "text"
@@ -438,7 +438,7 @@ class RuleEngine {
     }
     
     /// 从元素提取指定属性
-    private func extractAttr(element: SwiftSoup.Element, attr: String, baseUrl: String?) throws -> String {
+    private func extractAttr(element: Element, attr: String, baseUrl: String?) throws -> String {
         switch attr.lowercased() {
         case "text":
             return try element.text()
@@ -520,7 +520,7 @@ class CSSParser: RuleExecutor {
     }
     
     func execute(_ rule: String, context: ExecutionContext) throws -> RuleResult {
-        guard let document = context.document as? SwiftSoup.Document else {
+        guard let document = context.document as? Document else {
             throw RuleError.noDocument
         }
         
@@ -571,7 +571,7 @@ class XPathParser: RuleExecutor {
             throw RuleError.noDocument
         }
         
-        let doc = try Kanna.HTML(html: html, encoding: .utf8)
+        let doc = try HTML(html: html, encoding: .utf8)
         
         var results: [String] = []
         for node in doc.xpath(rule) {

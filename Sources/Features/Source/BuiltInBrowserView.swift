@@ -226,9 +226,7 @@ struct WebViewRepresentable: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         
         // 设置自定义 User-Agent
-        if let userAgent = viewModel.source?.userAgent, !userAgent.isEmpty {
-            webView.customUserAgent = userAgent
-        }
+
         
         viewModel.webView = webView
         
@@ -420,7 +418,7 @@ class BrowserViewModel: ObservableObject {
 extension BuiltInBrowserView {
     /// 打开书源登录页面
     static func openForLogin(source: BookSource, onLoginSuccess: @escaping (String) -> Void) -> some View {
-        let loginURL = source.loginUrl.isEmpty ? source.bookSourceUrl : source.loginUrl
+        let loginURL = (source.loginUrl ?? "").isEmpty ? source.bookSourceUrl : (source.loginUrl ?? "")
         let url = URL(string: loginURL)
         
         return BuiltInBrowserView(url: url, source: source, onCookiesSaved: onLoginSuccess)

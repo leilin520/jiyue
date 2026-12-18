@@ -66,16 +66,20 @@ class RemoteCommandHandler {
     }
     
     private func handlePlay() {
-        if let audioManager = audioPlayManager, audioManager.isPlaying == false {
-            audioManager.play()
-        } else if let tts = ttsManager, tts.isPlaying == false {
-            tts.play()
+        Task { @MainActor in
+            if let audioManager = audioPlayManager, audioManager.isPlaying == false {
+                audioManager.play()
+            } else if let tts = ttsManager, tts.isSpeaking == false {
+                tts.resume()
+            }
         }
     }
     
     private func handlePause() {
-        audioPlayManager?.pause()
-        ttsManager?.pause()
+        Task { @MainActor in
+            audioPlayManager?.pause()
+            ttsManager?.pause()
+        }
     }
     
     private func handleNext() {
@@ -87,10 +91,10 @@ class RemoteCommandHandler {
     }
     
     private func handleSkipForward(interval: TimeInterval) {
-        audioPlayManager?.seek(by: interval)
+        Task { @MainActor in audioPlayManager?.seek(by: interval) }
     }
     
     private func handleSkipBackward(interval: TimeInterval) {
-        audioPlayManager?.seek(by: -interval)
+        Task { @MainActor in audioPlayManager?.seek(by: -interval) }
     }
 }

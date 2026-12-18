@@ -9,6 +9,7 @@
 import Foundation
 import AVFoundation
 import MediaPlayer
+import CoreData
 
 @MainActor
 class AudioPlayManager: ObservableObject {
@@ -39,16 +40,14 @@ class AudioPlayManager: ObservableObject {
         setupRemoteCommandCenter()
     }
     
-    deinit {
-        cleanup()
-    }
+    deinit {}
     
     // MARK: - 音频会话配置
     
     private func setupAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.allowsAirPlay, .allowBluetooth])
+            try session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetooth])
             try session.setActive(true)
         } catch {
             print("音频会话配置失败: \(error)")
@@ -153,7 +152,7 @@ class AudioPlayManager: ObservableObject {
             
             // 恢复播放位置
             if let book = currentBook, chapter.index == Int32(currentChapterIndex) {
-                await seekTo(book.durChapterPos)
+                await seekTo(Double(book.durChapterPos))
             }
             
         } catch {
@@ -184,7 +183,8 @@ class AudioPlayManager: ObservableObject {
         )
         
         // 解析音频 URL
-        guard let audioURLString = content.audioURL,
+        let audioURLString = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !audioURLString.isEmpty,
               let url = URL(string: audioURLString) else {
             throw AudioError.invalidAudioURL
         }
