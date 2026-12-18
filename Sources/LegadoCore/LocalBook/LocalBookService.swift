@@ -157,7 +157,6 @@ public struct LocalBookService: Sendable {
         let base = supportDirectory
             ?? JiyueStorage.documentsDirectory
                 .appendingPathComponent("Legado", isDirectory: true)
-        guard let base else { return nil }
         let recovered = base.appendingPathComponent("LocalBooks", isDirectory: true).appendingPathComponent(filename)
         return fm.fileExists(atPath: recovered.path) ? recovered : nil
     }

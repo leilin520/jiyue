@@ -98,7 +98,7 @@ open class Attributes: NSCopying {
     
     // TODO: Delegate would be cleaner...
     @usableFromInline
-    weak var ownerElement: Element?
+    weak var ownerElement: SwiftSoup.Element?
     
     public init() {
         attributes.reserveCapacity(16)
@@ -224,7 +224,7 @@ open class Attributes: NSCopying {
             if equalsSlice(normalizedKey, UTF8Arrays.class_) {
                 touchedClass = true
             }
-            if equalsSlice(normalizedKey, Element.idString) {
+            if equalsSlice(normalizedKey, SwiftSoup.Element.idString) {
                 touchedId = true
             }
             if let index = localIndex?[keyForIndex] {
@@ -282,7 +282,7 @@ open class Attributes: NSCopying {
         if equalsSlice(normalizedKey, UTF8Arrays.class_) {
             ownerElement?.markClassQueryIndexDirty()
         }
-        if equalsSlice(normalizedKey, Element.idString) {
+        if equalsSlice(normalizedKey, SwiftSoup.Element.idString) {
             ownerElement?.markIdQueryIndexDirty()
         }
         ownerElement?.markAttributeQueryIndexDirty()
@@ -519,7 +519,7 @@ open class Attributes: NSCopying {
             if normalizedKey == UTF8Arrays.class_ {
                 ownerElement?.markClassQueryIndexDirty()
             }
-            if normalizedKey == Element.idString {
+            if normalizedKey == SwiftSoup.Element.idString {
                 ownerElement?.markIdQueryIndexDirty()
             }
             ownerElement?.markAttributeQueryIndexDirty()
@@ -543,7 +543,7 @@ open class Attributes: NSCopying {
             if normalizedKey == UTF8Arrays.class_ {
                 ownerElement?.markClassQueryIndexDirty()
             }
-            if normalizedKey == Element.idString {
+            if normalizedKey == SwiftSoup.Element.idString {
                 ownerElement?.markIdQueryIndexDirty()
             }
             ownerElement?.markAttributeQueryIndexDirty()
@@ -597,7 +597,7 @@ open class Attributes: NSCopying {
                 if normalizedKey == UTF8Arrays.class_ {
                     ownerElement.markClassQueryIndexDirty()
                 }
-                if normalizedKey == Element.idString {
+                if normalizedKey == SwiftSoup.Element.idString {
                     ownerElement.markIdQueryIndexDirty()
                 }
                 ownerElement.markAttributeValueQueryIndexDirty(for: key)
@@ -626,7 +626,7 @@ open class Attributes: NSCopying {
             if normalizedKey == UTF8Arrays.class_ {
                 dirtyClass = true
             }
-            if normalizedKey == Element.idString {
+            if normalizedKey == SwiftSoup.Element.idString {
                 dirtyId = true
             }
             ownerElement?.markAttributeValueQueryIndexDirty(for: key)
