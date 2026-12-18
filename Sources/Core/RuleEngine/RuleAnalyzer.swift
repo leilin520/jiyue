@@ -66,7 +66,8 @@ class RuleAnalyzer {
     /// 从剩余字串中拉出一个字符串，直到匹配序列中一项
     /// - Parameter seqs: 匹配字符串序列
     /// - Returns: 成功返回true并设置间隔
-    private func consumeToAny(_ seqs: String...) -> Bool {
+    private func consumeToAny(_ seqs: String...) -> Bool { return consumeToAnyArray(seqs) }
+    private func consumeToAnyArray(_ seqs: [String]) -> Bool {
         var currentPos = pos
         
         while currentPos < queue.count {
@@ -187,7 +188,7 @@ class RuleAnalyzer {
             }
             step = elementsType.count
             return splitRuleNext()
-        } else if !consumeToAny(splits) {
+        } else if !consumeToAnyArray(splits) {
             rules.append(String(queue[queue.index(queue.startIndex, offsetBy: startX)...]))
             return rules
         }

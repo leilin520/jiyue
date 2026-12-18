@@ -69,7 +69,7 @@ class RemoteCommandHandler {
         Task { @MainActor in
             if let audioManager = audioPlayManager, audioManager.isPlaying == false {
                 audioManager.play()
-            } else if let tts = ttsManager, tts.isSpeaking == false {
+            } else if let tts = ttsManager, tts.state.isSpeaking == false {
                 tts.resume()
             }
         }
