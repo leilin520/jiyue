@@ -61,6 +61,7 @@ targets:
           - "VendorSwiftSoup/SimpleDictionary.swift"
           - "VendorSwiftSoup/SwiftSoup.swift"
           - "VendorSwiftSoup/UnfairLock.swift"
+          - "Core/Persistence/Legado.xcdatamodeld/**"
       - Resources/Legado.xcdatamodeld
     dependencies:
       - target: GnoixPluginKit
