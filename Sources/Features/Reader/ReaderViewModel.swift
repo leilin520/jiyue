@@ -45,7 +45,7 @@ class ReaderViewModel: ObservableObject {
             UserDefaults.standard.set(Double(lineSpacing), forKey: "reader.lineSpacing")
         }
     }
-    @Published var pagePadding: EdgeInsets = EdgeInsets(top: 20, leading: 16, bottom: 20, trailing: 16) {
+    @Published var pagePadding: EdgeInsets = EdgeInsets(top: 20, leading: 16, bottom: 104, trailing: 16) {
         didSet {
             UserDefaults.standard.set(Double(pagePadding.leading), forKey: "reader.pageMargin")
         }
@@ -82,7 +82,7 @@ class ReaderViewModel: ObservableObject {
         let storedMargin = defaults.double(forKey: "reader.pageMargin")
         if storedMargin > 0 {
             let margin = CGFloat(storedMargin)
-            pagePadding = EdgeInsets(top: 20, leading: margin, bottom: 20, trailing: margin)
+            pagePadding = EdgeInsets(top: 20, leading: margin, bottom: 104, trailing: margin)
         }
 
         if let storedTheme = defaults.string(forKey: "reader.theme") {

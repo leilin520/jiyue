@@ -32,6 +32,7 @@ struct DiscoveryView: View {
             }
             .padding()
         }
+        .jiyuePageBackground()
         .navigationTitle("发现")
         .navigationBarTitleDisplayMode(.large)
         .task {

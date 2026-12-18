@@ -11,6 +11,7 @@ import Foundation
 import UniformTypeIdentifiers
 
 struct SourceManageView: View {
+    @Environment(\.dismiss) private var dismiss
     @StateObject private var viewModel = SourceViewModel()
     @State private var showingEdit = false
     @State private var showingImport = false
@@ -74,12 +75,15 @@ struct SourceManageView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button(isEditMode ? "取消" : "编辑") {
+                    HStack(spacing: 14) {
+                        Button("关闭") { dismiss() }
+                        Button(isEditMode ? "取消" : "编辑") {
                         withAnimation {
                             isEditMode.toggle()
                             if !isEditMode {
                                 selectedSources.removeAll()
                             }
+                        }
                         }
                     }
                 }
@@ -361,10 +365,14 @@ struct SourceImportView: View {
     
     @State private var importText = ""
     @State private var importURL = ""
+    @State private var showingFilePicker = false
     
     var body: some View {
         NavigationView {
             Form {
+                Section(header: Text("从文件导入")) {
+                    Button("选择书源 JSON 文件") { showingFilePicker = true }
+                }
                 Section(header: Text("从 URL 导入")) {
                     TextField("书源 URL", text: $importURL)
                         .autocapitalization(.none)
@@ -403,6 +411,16 @@ struct SourceImportView: View {
                     Text("支持 JSON 格式的书源文件，可以复制书源链接或粘贴书源 JSON 内容")
                         .font(.caption)
                         .foregroundColor(.secondary)
+                }
+            }
+            .fileImporter(isPresented: $showingFilePicker,
+                          allowedContentTypes: [.json, .data, .plainText]) { result in
+                guard case .success(let url) = result else { return }
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                if let data = try? Data(contentsOf: url),
+                   let text = String(data: data, encoding: .utf8) {
+                    if viewModel.importFromText(text) > 0 { dismiss() }
                 }
             }
             .navigationTitle("导入书源")

@@ -12,7 +12,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "3.0.0"
+        version: "3.0.1"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -43,7 +43,15 @@ public final class JiyueModule: GnoixModule {
 
 /// 己阅根视图：头像最左 + 书架/发现/订阅分段胶囊 + 搜索/功能菜单右上角。
 /// 只建当前页降内存；书架自带搜索与导入，顶栏搜索切回书架。
+/// 阅读时隐藏插件顶栏胶囊
+@MainActor
+final class JiyueChrome: ObservableObject {
+    static let shared = JiyueChrome()
+    @Published var readerActive = false
+}
+
 struct JiyueRootView: View {
+    @ObservedObject private var chrome = JiyueChrome.shared
     @State private var selection = 0
     @State private var showsSettings = false
     @State private var showsBackgroundPicker = false
@@ -52,7 +60,9 @@ struct JiyueRootView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            topBar
+            if !chrome.readerActive {
+                topBar
+            }
             Group {
                 if selection == 0 {
                     NavigationStack { BookshelfView() }

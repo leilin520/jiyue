@@ -46,6 +46,19 @@ final class ShelfBackgroundStore: ObservableObject {
     }
 }
 
+/// 页面背景：背景图全屏透出 + 去掉 List/ScrollView 不透明前景背景
+struct JiyuePageBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .scrollContentBackground(.hidden)
+            .background { ShelfBackgroundLayer() }
+    }
+}
+
+extension View {
+    func jiyuePageBackground() -> some View { modifier(JiyuePageBackground()) }
+}
+
 struct ShelfBackgroundLayer: View {
     @ObservedObject private var store = ShelfBackgroundStore.shared
     @Environment(\.colorScheme) private var colorScheme

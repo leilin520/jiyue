@@ -266,6 +266,9 @@ struct ReaderView: View {
             }
         }
         .navigationBarHidden(true)
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear { JiyueChrome.shared.readerActive = true }
+        .onDisappear { JiyueChrome.shared.readerActive = false }
         .statusBar(hidden: !showUI)
     }
 }

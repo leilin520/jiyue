@@ -27,7 +27,10 @@ struct BookshelfView: View {
                 bookshelfContent
             }
         }
+        .jiyuePageBackground()
         .navigationTitle("书架")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.hidden, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 Picker("", selection: $viewModel.viewMode) {
@@ -72,7 +75,7 @@ ToolbarItem(placement: .navigationBarTrailing) {
             }
         }
         .sheet(isPresented: $showingSourceManage) {
-            SourceManageView()
+            NavigationStack { SourceManageView() }
         }
         .sheet(isPresented: $showingAddBook) {
             AddBookView { url, completion in
@@ -175,7 +178,8 @@ ToolbarItem(placement: .navigationBarTrailing) {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
     }
 }
 
