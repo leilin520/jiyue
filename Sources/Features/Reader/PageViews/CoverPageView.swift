@@ -2,33 +2,43 @@
 //  CoverPageView.swift
 //  Legado-iOS
 //
-//  覆盖翻页动画：新页从右侧滑入覆盖旧页
+//  覆盖翻页：新页从右侧滑入覆盖静止的旧页
+//  滑动翻页（style = .slideTogether）：新旧页一起滑动
 //
 
 import SwiftUI
+import UIKit
 
 struct CoverPageView: View {
+    enum Style {
+        case cover          // 覆盖翻页
+        case slideTogether  // 滑动翻页
+    }
+
     @ObservedObject var viewModel: ReaderViewModel
-    let pages: [String]
+    let pages: [NSAttributedString]
     @Binding var currentPage: Int
+    let layout: ReadLayoutConfig
+    let pageBackground: UIColor
+    var style: Style = .cover
     let onTap: () -> Void
-    
+
     @State private var dragOffset: CGFloat = 0
     @State private var isDragging = false
-    @GestureState private var gestureOffset: CGFloat = 0
-    
+
     private let swipeThreshold: CGFloat = 80
     private let velocityThreshold: CGFloat = 300
-    
+
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            
+
             ZStack {
-                // 底层：当前页
+                // 底层：当前页（滑动翻页时跟随手指一起动）
                 pageContent(at: currentPage)
                     .frame(width: width, height: geometry.size.height)
-                
+                    .offset(x: style == .slideTogether ? dragOffset : 0)
+
                 // 向左拖（翻到下一页）：下一页从右侧滑入
                 if dragOffset < 0, currentPage + 1 < pages.count {
                     pageContent(at: currentPage + 1)
@@ -36,7 +46,7 @@ struct CoverPageView: View {
                         .offset(x: width + dragOffset)
                         .shadow(color: .black.opacity(0.3), radius: 8, x: -4, y: 0)
                 }
-                
+
                 // 向右拖（翻到上一页）：上一页从左侧滑入
                 if dragOffset > 0, currentPage > 0 {
                     pageContent(at: currentPage - 1)
@@ -52,10 +62,9 @@ struct CoverPageView: View {
                     .onChanged { value in
                         isDragging = true
                         let translation = value.translation.width
-                        
-                        // 边界限制：第一页不能向右翻，最后一页不能向左翻
+                        // 边界阻尼：第一页不能向右翻，最后一页不能向左翻
                         if currentPage <= 0 && translation > 0 {
-                            dragOffset = translation * 0.3 // 阻尼效果
+                            dragOffset = translation * 0.3
                         } else if currentPage >= pages.count - 1 && translation < 0 {
                             dragOffset = translation * 0.3
                         } else {
@@ -63,33 +72,35 @@ struct CoverPageView: View {
                         }
                     }
                     .onEnded { value in
-                        isDragging = false
-                        let velocity = value.predictedEndTranslation.width - value.translation.width
-                        let shouldSwipe = abs(dragOffset) > swipeThreshold || abs(velocity) > velocityThreshold
-                        
+                        let velocity = value.predictedEndTranslation.width
+                            - value.translation.width
+                        let shouldSwipe = abs(dragOffset) > swipeThreshold
+                            || abs(velocity) > velocityThreshold
+                        let targetPage: Int
+                        if shouldSwipe && dragOffset < 0 && currentPage + 1 < pages.count {
+                            targetPage = currentPage + 1
+                        } else if shouldSwipe && dragOffset > 0 && currentPage > 0 {
+                            targetPage = currentPage - 1
+                        } else {
+                            targetPage = currentPage
+                        }
                         withAnimation(.easeOut(duration: 0.25)) {
-                            if shouldSwipe && dragOffset < 0 && currentPage + 1 < pages.count {
-                                // 翻到下一页
+                            if targetPage == currentPage + 1 {
                                 dragOffset = -width
-                            } else if shouldSwipe && dragOffset > 0 && currentPage > 0 {
-                                // 翻到上一页
+                            } else if targetPage == currentPage - 1 {
                                 dragOffset = width
                             } else {
-                                // 回弹
                                 dragOffset = 0
                             }
                         }
-                        
                         // 延迟更新页码，等动画完成
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
-                            if dragOffset == -width && currentPage + 1 < pages.count {
-                                currentPage += 1
-                                viewModel.currentPageIndex = currentPage
-                            } else if dragOffset == width && currentPage > 0 {
-                                currentPage -= 1
-                                viewModel.currentPageIndex = currentPage
+                            if targetPage != currentPage {
+                                currentPage = targetPage
+                                viewModel.currentPageIndex = targetPage
                             }
                             dragOffset = 0
+                            isDragging = false
                         }
                     }
             )
@@ -103,19 +114,15 @@ struct CoverPageView: View {
             )
         }
     }
-    
+
     @ViewBuilder
     private func pageContent(at index: Int) -> some View {
         if index >= 0 && index < pages.count {
-            ScrollView(.vertical, showsIndicators: false) {
-                Text(pages[index])
-                    .font(.system(size: viewModel.fontSize))
-                    .foregroundColor(viewModel.textColor)
-                    .lineSpacing(viewModel.lineSpacing)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(viewModel.pagePadding)
-            }
-            .background(viewModel.backgroundColor)
+            ReaderPageTextView(
+                attributedText: pages[index],
+                layout: layout,
+                backgroundColor: pageBackground)
+                .background(Color(pageBackground))
         } else {
             Color.clear
         }

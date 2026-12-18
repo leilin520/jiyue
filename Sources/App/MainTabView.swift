@@ -47,6 +47,7 @@ struct MainTabView: View {
 
 // MARK: - 设置视图（完善版）
 struct SettingsView: View {
+    @AppStorage("app_theme") private var appTheme: String = "system"
     @State private var showingAbout = false
     @State private var showingQRScanner = false
     
@@ -66,11 +67,19 @@ struct SettingsView: View {
                     NavigationLink("主题") {
                         ThemeSettingsView()
                     }
+
+                    NavigationLink("朗读设置") {
+                        TTSSettingsView()
+                    }
                 }
-                
+
                 // 数据管理
                 Section(header: Label("数据", systemImage: "database")) {
-                    NavigationLink("备份与恢复") {
+                    NavigationLink("数据") {
+                        DataSettingsView()
+                    }
+
+                    NavigationLink("设置备份") {
                         BackupRestoreView()
                     }
 
@@ -136,6 +145,7 @@ struct SettingsView: View {
             .listStyle(.insetGrouped)
             .navigationTitle("我的")
             .navigationBarTitleDisplayMode(.inline)
+            .preferredColorScheme(appTheme == "dark" ? .dark : (appTheme == "light" ? .light : nil))
             .sheet(isPresented: $showingAbout) {
                 AboutView()
             }
@@ -288,6 +298,8 @@ struct AboutSectionCard<Content: View>: View {
 // MARK: - 主题设置视图
 struct ThemeSettingsView: View {
     @AppStorage("app_theme") private var selectedTheme = "system"
+    /// 阅读背景与阅读页共用 reader.theme（亮色/羊皮纸/护眼/暗色）
+    @AppStorage("reader.theme") private var readerTheme = "亮色"
     
     var body: some View {
         List {
@@ -316,21 +328,28 @@ struct ThemeSettingsView: View {
             
             Section("阅读背景") {
                 ForEach([
-                    ("白色", Color.white),
-                    ("米黄", Color(red: 0.98, green: 0.95, blue: 0.88)),
-                    ("浅绿", Color(red: 0.8, green: 0.93, blue: 0.8)),
-                    ("深灰", Color(white: 0.2))
-                ], id: \.0) { (name, color) in
-                    HStack {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(color)
-                            .frame(width: 40, height: 30)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .strokeBorder(Color.gray.opacity(0.3), lineWidth: 1)
-                            )
-                        Text(name)
-                        Spacer()
+                    ("白色", "亮色", Color.white),
+                    ("米黄", "羊皮纸", Color(red: 0.98, green: 0.95, blue: 0.88)),
+                    ("浅绿", "护眼", Color(red: 0.8, green: 0.93, blue: 0.8)),
+                    ("深灰", "暗色", Color(white: 0.2))
+                ], id: \.0) { (name, themeValue, color) in
+                    Button(action: { readerTheme = themeValue }) {
+                        HStack {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(color)
+                                .frame(width: 40, height: 30)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .strokeBorder(Color.gray.opacity(0.3), lineWidth: 1)
+                                )
+                            Text(name)
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if readerTheme == themeValue {
+                                Image(systemName: "checkmark")
+                                    .foregroundColor(.blue)
+                            }
+                        }
                     }
                 }
             }
@@ -400,74 +419,43 @@ struct CacheCleanView: View {
         }
     }
     
+    // 真实缓存落点见 JiyueCacheService（插件目录 chapters/ChapterCache + 系统 Caches/images），
+    // 旧版这里算的是系统 Documents/chapters，插件根本不往那写，数字是假的。
     private func calculateCacheSize() {
-        imageCacheSize = folderSize(imageCacheDir())
-        chapterCacheSize = folderSize(chapterCacheDir())
+        imageCacheSize = JiyueCacheService.formatted(JiyueCacheService.imageCacheSize)
+        chapterCacheSize = JiyueCacheService.formatted(JiyueCacheService.chapterCacheSize)
     }
 
-    private func imageCacheDir() -> URL? {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("images", isDirectory: true)
-    }
-
-    private func chapterCacheDir() -> URL? {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("chapters", isDirectory: true)
-    }
-    
-    private func folderSize(_ url: URL?) -> String {
-        guard let url = url else { return "0 B" }
-        let fm = FileManager.default
-        var total: Int64 = 0
-        guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else {
-            return "0 B"
-        }
-
-        for case let itemURL as URL in enumerator {
-            guard let values = try? itemURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { continue }
-            guard values.isRegularFile == true else { continue }
-            total += Int64(values.fileSize ?? 0)
-        }
-        return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
-    }
-    
     private func clearImageCache(showMessage: Bool = true) {
-        let dir = imageCacheDir()
-        clearDir(dir)
+        for dir in JiyueCacheService.imageCacheDirs {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         ImageCacheManager.shared.clearCache()
         calculateCacheSize()
-
         if showMessage {
             alertMessage = "图片缓存已清理"
             showingAlert = true
         }
     }
-    
-    private func clearChapterCache(showMessage: Bool = true) {
-        let dir = chapterCacheDir()
-        clearDir(dir)
-        calculateCacheSize()
 
+    private func clearChapterCache(showMessage: Bool = true) {
+        // 章节文件 + isCached 标记一起清（与数据页「清理阅读缓存」同一实现）
+        _ = JiyueCacheService.clearReadingCache(chapters: true, images: false)
+        calculateCacheSize()
         if showMessage {
             alertMessage = "章节缓存已清理"
             showingAlert = true
         }
     }
-    
+
     private func clearAll() {
         isClearing = true
         defer { isClearing = false }
-
-        clearImageCache(showMessage: false)
-        clearChapterCache(showMessage: false)
-        alertMessage = "全部缓存已清理"
+        let freed = JiyueCacheService.clearReadingCache()
+        calculateCacheSize()
+        alertMessage = "全部缓存已清理，释放 \(JiyueCacheService.formatted(freed))"
         showingAlert = true
-    }
-    
-    private func clearDir(_ url: URL?) {
-        guard let url = url else { return }
-        try? FileManager.default.removeItem(at: url)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }
 }
 

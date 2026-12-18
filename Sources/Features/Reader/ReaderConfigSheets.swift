@@ -2,269 +2,738 @@
 //  ReaderConfigSheets.swift
 //  Legado-iOS
 //
-//  阅读器配置弹窗集合 - 参考 Android config 目录
-//  包含背景色、文字样式、信息栏配置等
+//  阅读「界面」设置（v3.1.0）：快捷页 + 排版页
+//  所有控件直接写 ReadLayoutStore，阅读渲染（PagedReaderView/PageSplitter）
+//  读同一份配置，改完即时生效并持久化。没有假开关。
 //
 
 import SwiftUI
+import PhotosUI
+import UIKit
 
-// MARK: - 背景色配置
+// MARK: - Store Binding 工具
 
+extension ReadLayoutStore {
+    func binding<Value>(_ keyPath: WritableKeyPath<ReadLayoutConfig, Value>) -> Binding<Value> {
+        Binding(
+            get: { self.config[keyPath: keyPath] },
+            set: { self.config[keyPath: keyPath] = $0 }
+        )
+    }
+}
+
+/// 设置页改动后同步 ViewModel 镜像字段（PagedReaderView 也会同步，双保险）
+func syncReaderViewModel(_ viewModel: ReaderViewModel?, layout: ReadLayoutConfig) {
+    guard let viewModel else { return }
+    viewModel.fontSize = CGFloat(layout.fontSize)
+    viewModel.lineSpacing = CGFloat(layout.lineSpacing)
+    viewModel.paragraphSpacing = CGFloat(layout.paragraphSpacing)
+    viewModel.letterSpacing = CGFloat(layout.letterSpacing)
+    viewModel.pagePadding = EdgeInsets(
+        top: CGFloat(layout.marginTop), leading: CGFloat(layout.marginLeft),
+        bottom: CGFloat(layout.marginBottom), trailing: CGFloat(layout.marginRight))
+    viewModel.backgroundColor =
+        Color(UIColor(readerHex: layout.effectiveBackgroundHex) ?? .white)
+    viewModel.textColor =
+        Color(UIColor(readerHex: layout.effectiveTextHex) ?? .black)
+}
+
+// MARK: - 界面设置总入口（快捷 / 排版 两页）
+
+struct ReaderInterfaceSheet: View {
+    @ObservedObject var viewModel: ReaderViewModel
+    @Binding var isPresented: Bool
+    @State private var tab: Tab = .quick
+
+    enum Tab: String, CaseIterable, Identifiable {
+        case quick = "快捷"
+        case layout = "排版"
+        var id: String { rawValue }
+    }
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 0) {
+                Picker("设置页", selection: $tab) {
+                    ForEach(Tab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.vertical, 10)
+
+                if tab == .quick {
+                    ReaderQuickSettingsView(viewModel: viewModel)
+                } else {
+                    ReaderLayoutSettingsView(viewModel: viewModel)
+                }
+            }
+            .navigationTitle("界面")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { isPresented = false }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 快捷页
+
+struct ReaderQuickSettingsView: View {
+    var viewModel: ReaderViewModel? = nil
+    @ObservedObject private var store = ReadLayoutStore.shared
+    @ObservedObject private var shelfBackground = ShelfBackgroundStore.shared
+    @State private var photoItem: PhotosPickerItem?
+
+    private var layout: ReadLayoutConfig { store.config }
+
+    var body: some View {
+        List {
+            Section("阅读模式") {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()),
+                                    GridItem(.flexible())], spacing: 10) {
+                    ForEach(ReaderPageMode.allCases) { mode in
+                        Button {
+                            store.update { $0.pageMode = mode }
+                        } label: {
+                            VStack(spacing: 6) {
+                                Image(systemName: mode.iconName)
+                                    .font(.title3)
+                                Text(mode.displayName)
+                                    .font(.caption)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(layout.pageMode == mode
+                                        ? Color.accentColor.opacity(0.15)
+                                        : Color(.secondarySystemBackground))
+                            .foregroundColor(layout.pageMode == mode ? .accentColor : .primary)
+                            .cornerRadius(10)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(layout.pageMode == mode
+                                            ? Color.accentColor : Color.clear,
+                                            lineWidth: 1.5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section("字号") {
+                LayoutSliderRow(title: "字号",
+                                value: store.binding(\.fontSize),
+                                range: 12...36, step: 1,
+                                format: { "\(Int($0))" })
+            }
+
+            Section("主题") {
+                HStack(spacing: 10) {
+                    ForEach([ReaderThemePreset.defaultWhite, .parchment,
+                             .eyeGreen, .nightDark]) { preset in
+                        Button {
+                            store.update { $0.theme = preset }
+                        } label: {
+                            VStack(spacing: 6) {
+                                Text("Aa")
+                                    .font(.headline)
+                                    .foregroundColor(Color(hex: preset.textHex) ?? .primary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .background(Color(hex: preset.backgroundHex) ?? .white)
+                                    .cornerRadius(8)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .stroke(layout.theme == preset
+                                                    ? Color.accentColor
+                                                    : Color.gray.opacity(0.3),
+                                                    lineWidth: layout.theme == preset ? 2 : 1))
+                                Text(preset.displayName)
+                                    .font(.caption2)
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 4)
+                if layout.theme == .custom {
+                    Text("当前使用自定义配色，点下方「配色」修改")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            Section("背景图") {
+                Toggle("启用背景图", isOn: store.binding(\.useBackgroundImage))
+                PhotosPicker(selection: $photoItem, matching: .images) {
+                    HStack {
+                        Text(shelfBackground.image == nil ? "选择背景图" : "更换背景图")
+                        Spacer()
+                        if let image = shelfBackground.image {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 44, height: 30)
+                                .clipped()
+                                .cornerRadius(6)
+                        }
+                        Image(systemName: "photo")
+                            .foregroundColor(.secondary)
+                    }
+                }
+                if shelfBackground.image != nil {
+                    Button("清除背景图", role: .destructive) {
+                        shelfBackground.clear()
+                    }
+                }
+                Text("背景图与书架共用同一张，阅读时在正文下透出（带半透明罩）。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Section {
+                NavigationLink {
+                    ReaderColorSettingsView(viewModel: viewModel)
+                } label: {
+                    HStack {
+                        Text("配色")
+                        Spacer()
+                        Text(layout.theme == .custom
+                             ? "自定义 \(layout.customBackgroundHex)"
+                             : layout.theme.displayName)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                NavigationLink {
+                    ReaderLayoutSettingsView(viewModel: viewModel)
+                } label: {
+                    Text("排版设置")
+                }
+            }
+
+            Section {
+                Button("恢复默认设置", role: .destructive) {
+                    store.resetToDefault()
+                }
+            }
+        }
+        .onChange(of: store.config) { newLayout in
+            syncReaderViewModel(viewModel, layout: newLayout)
+        }
+        .onChange(of: photoItem) { newItem in
+            guard let newItem else { return }
+            Task {
+                if let data = try? await newItem.loadTransferable(type: Data.self) {
+                    await MainActor.run {
+                        ShelfBackgroundStore.shared.save(data: data)
+                        store.update { $0.useBackgroundImage = true }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 配色页
+
+struct ReaderColorSettingsView: View {
+    var viewModel: ReaderViewModel? = nil
+    @ObservedObject private var store = ReadLayoutStore.shared
+
+    private var layout: ReadLayoutConfig { store.config }
+
+    private var backgroundBinding: Binding<Color> {
+        Binding(
+            get: { Color(hex: layout.customBackgroundHex) ?? .white },
+            set: { color in
+                store.update {
+                    $0.customBackgroundHex = UIColor(color).readerHexString
+                    $0.theme = .custom
+                }
+            })
+    }
+
+    private var textBinding: Binding<Color> {
+        Binding(
+            get: { Color(hex: layout.customTextHex) ?? .black },
+            set: { color in
+                store.update {
+                    $0.customTextHex = UIColor(color).readerHexString
+                    $0.theme = .custom
+                }
+            })
+    }
+
+    var body: some View {
+        List {
+            Section("预览") {
+                ReaderLayoutPreviewCard()
+            }
+            Section("自定义配色") {
+                ColorPicker("背景颜色", selection: backgroundBinding, supportsOpacity: false)
+                ColorPicker("文字颜色", selection: textBinding, supportsOpacity: false)
+                Text("选色后主题自动切到「自定义」。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Section("常用配色") {
+                ForEach(ReaderThemePreset.allCases.filter { $0 != .custom }) { preset in
+                    Button {
+                        store.update { $0.theme = preset }
+                    } label: {
+                        HStack {
+                            Circle()
+                                .fill(Color(hex: preset.backgroundHex) ?? .white)
+                                .frame(width: 26, height: 26)
+                                .overlay(Circle().stroke(Color.gray.opacity(0.3)))
+                            Text(preset.displayName)
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if layout.theme == preset {
+                                Image(systemName: "checkmark")
+                                    .foregroundColor(.accentColor)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("配色")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: store.config) { newLayout in
+            syncReaderViewModel(viewModel, layout: newLayout)
+        }
+    }
+}
+
+// MARK: - 排版页
+
+struct ReaderLayoutSettingsView: View {
+    var viewModel: ReaderViewModel? = nil
+    @ObservedObject private var store = ReadLayoutStore.shared
+
+    private var layout: ReadLayoutConfig { store.config }
+
+    var body: some View {
+        List {
+            Section("预览") {
+                ReaderLayoutPreviewCard()
+            }
+
+            Section("字体") {
+                NavigationLink {
+                    ReaderFontPickerView()
+                } label: {
+                    HStack {
+                        Text("字体选择")
+                        Spacer()
+                        Text(ReaderFont.displayName(for: layout.fontFamily))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Text("永和九年，岁在癸丑，暮春之初。AaBbCc 123")
+                    .font(previewFont)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+
+            Section("预设") {
+                HStack(spacing: 10) {
+                    ForEach(ReadLayoutConfig.Preset.allCases) { preset in
+                        Button(preset.rawValue) {
+                            store.update { $0.applyPreset(preset) }
+                        }
+                        .font(.subheadline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground))
+                        .foregroundColor(.primary)
+                        .cornerRadius(8)
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+                Text("预设只调整字号/字体/间距/边距等排版项，主题与阅读模式不变。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Section("间距") {
+                LayoutSliderRow(title: "字间距",
+                                value: store.binding(\.letterSpacing),
+                                range: -2...6, step: 0.5,
+                                format: { String(format: "%.1f", $0) })
+                LayoutSliderRow(title: "行距",
+                                value: store.binding(\.lineSpacing),
+                                range: 0...24, step: 1,
+                                format: { "\(Int($0))" })
+                LayoutSliderRow(title: "段间距",
+                                value: store.binding(\.paragraphSpacing),
+                                range: 0...40, step: 1,
+                                format: { "\(Int($0))" })
+                Toggle("页末匀空白", isOn: store.binding(\.justifyPageBottom))
+                Text("把每页剩余高度匀到行距里，页底对齐（末页太短不匀）。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                LayoutSliderRow(title: "首行缩进",
+                                value: store.binding(\.firstLineIndentChars),
+                                range: 0...4, step: 0.5,
+                                format: { $0 == 0 ? "无" : "\(trimmedNumber($0))字" })
+            }
+
+            Section("文字") {
+                SegmentedRow(title: "字重",
+                             selection: store.binding(\.fontWeight),
+                             options: ReaderFontWeight.allCases.map { ($0, $0.displayName) })
+                SegmentedRow(title: "简繁",
+                             selection: store.binding(\.scriptConversion),
+                             options: ReaderScriptConversion.allCases.map { ($0, $0.displayName) })
+                SegmentedRow(title: "对齐",
+                             selection: store.binding(\.textAlignment),
+                             options: ReaderTextAlignment.allCases.map { ($0, $0.displayName) })
+                SegmentedRow(title: "段间分隔线",
+                             selection: store.binding(\.paragraphSeparatorLines),
+                             options: [(0, "无"), (1, "1条"), (2, "2条"), (3, "3条")])
+            }
+
+            Section("段落处理") {
+                Toggle("智能分段", isOn: store.binding(\.smartSegment))
+                Text("过长段落按句末标点切成约 150 字一段，整章没分段时也生效。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Toggle("合并硬换行", isOn: store.binding(\.mergeHardBreaks))
+                SegmentedRow(title: "目标段长",
+                             selection: store.binding(\.mergeTargetLength),
+                             options: [(60, "60字"), (80, "80字"),
+                                       (100, "100字"), (120, "120字")])
+                    .disabled(!layout.mergeHardBreaks)
+                    .opacity(layout.mergeHardBreaks ? 1 : 0.4)
+                Text("把被硬换行切碎的短行拼回段落，攒够目标段长且句末才断段。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Toggle("标点禁则", isOn: store.binding(\.punctuationKinsoku))
+                Text("句号、逗号等标点不落在行首，靠挤压上一行实现。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Section("页边距") {
+                LayoutSliderRow(title: "上边距",
+                                value: store.binding(\.marginTop),
+                                range: 0...60, step: 2,
+                                format: { "\(Int($0))" })
+                LayoutSliderRow(title: "下边距",
+                                value: store.binding(\.marginBottom),
+                                range: 0...60, step: 2,
+                                format: { "\(Int($0))" })
+                LayoutSliderRow(title: "左边距",
+                                value: store.binding(\.marginLeft),
+                                range: 0...60, step: 2,
+                                format: { "\(Int($0))" })
+                LayoutSliderRow(title: "右边距",
+                                value: store.binding(\.marginRight),
+                                range: 0...60, step: 2,
+                                format: { "\(Int($0))" })
+            }
+
+            Section("章节标题") {
+                LayoutSliderRow(title: "标题字号倍数",
+                                value: store.binding(\.titleFontScale),
+                                range: 1.0...2.0, step: 0.1,
+                                format: { String(format: "%.1f×", $0) })
+                LayoutSliderRow(title: "标题下距",
+                                value: store.binding(\.titleBottomSpacing),
+                                range: 0...40, step: 2,
+                                format: { "\(Int($0))" })
+                LayoutSliderRow(title: "章前距",
+                                value: store.binding(\.chapterBeforeSpacing),
+                                range: 0...60, step: 2,
+                                format: { "\(Int($0))" })
+                LayoutSliderRow(title: "章后距",
+                                value: store.binding(\.chapterAfterSpacing),
+                                range: 0...60, step: 2,
+                                format: { "\(Int($0))" })
+            }
+
+            ReaderHeaderFooterSection()
+
+            Section {
+                Button("恢复默认设置", role: .destructive) {
+                    store.resetToDefault()
+                }
+            }
+        }
+        .onChange(of: store.config) { newLayout in
+            syncReaderViewModel(viewModel, layout: newLayout)
+        }
+    }
+
+    private var previewFont: Font {
+        let size = CGFloat(min(layout.fontSize, 22))
+        if layout.fontFamily == "System" || layout.fontFamily.isEmpty {
+            switch layout.fontWeight {
+            case .light: return .system(size: size, weight: .light)
+            case .regular: return .system(size: size, weight: .regular)
+            case .bold: return .system(size: size, weight: .bold)
+            }
+        }
+        return .custom(layout.fontFamily, size: size)
+    }
+
+    private func trimmedNumber(_ value: Double) -> String {
+        value == value.rounded() ? "\(Int(value))" : String(format: "%.1f", value)
+    }
+}
+
+// MARK: - 页眉页脚设置段（排版页与旧信息栏 sheet 共用）
+
+struct ReaderHeaderFooterSection: View {
+    @ObservedObject private var store = ReadLayoutStore.shared
+
+    private var layout: ReadLayoutConfig { store.config }
+
+    var body: some View {
+        Section("页眉页脚") {
+            SegmentedRow(title: "页眉位置",
+                         selection: store.binding(\.headerAlignment),
+                         options: ReaderBarAlignment.allCases.map { ($0, $0.displayName) })
+            SegmentedRow(title: "页脚位置",
+                         selection: store.binding(\.footerAlignment),
+                         options: ReaderBarAlignment.allCases.map { ($0, $0.displayName) })
+                .disabled(layout.headerFooterSharedLayout)
+                .opacity(layout.headerFooterSharedLayout ? 0.4 : 1)
+            Toggle("共享布局", isOn: store.binding(\.headerFooterSharedLayout))
+            Text("共享布局开启时，页脚位置跟随页眉。页眉显示章节名，页脚显示页码与进度。")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Toggle("显示页眉", isOn: store.binding(\.showHeader))
+            Toggle("显示页脚", isOn: store.binding(\.showFooter))
+            Toggle("分隔线", isOn: store.binding(\.showHeaderFooterSeparator))
+        }
+    }
+}
+
+// MARK: - 字体选择页
+
+struct ReaderFontPickerView: View {
+    @ObservedObject private var store = ReadLayoutStore.shared
+    @State private var searchText = ""
+
+    private var layout: ReadLayoutConfig { store.config }
+
+    private var allFamilies: [(fontName: String, family: String)] {
+        UIFont.familyNames.sorted().compactMap { family in
+            guard let fontName = UIFont.fontNames(forFamilyName: family).first else {
+                return nil
+            }
+            if !searchText.isEmpty
+                && !family.localizedCaseInsensitiveContains(searchText)
+                && !fontName.localizedCaseInsensitiveContains(searchText) {
+                return nil
+            }
+            return (fontName, family)
+        }
+    }
+
+    var body: some View {
+        List {
+            Section("常用字体") {
+                ForEach(ReaderFont.curatedFonts, id: \.name) { font in
+                    fontRow(fontName: font.name, displayName: font.displayName)
+                }
+            }
+            Section("全部系统字体") {
+                ForEach(allFamilies, id: \.fontName) { item in
+                    fontRow(fontName: item.fontName, displayName: item.family)
+                }
+            }
+        }
+        .navigationTitle("字体选择")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "搜索字体")
+    }
+
+    @ViewBuilder
+    private func fontRow(fontName: String, displayName: String) -> some View {
+        let available = fontName == "System" || UIFont(name: fontName, size: 16) != nil
+        Button {
+            if available {
+                store.update { $0.fontFamily = fontName }
+            }
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(displayName)
+                        .foregroundColor(available ? .primary : .secondary)
+                    Text(available ? "永和九年，岁在癸丑 AaBb 123" : "此字体未内置，不可用")
+                        .font(fontName == "System"
+                              ? .system(size: 15)
+                              : .custom(fontName, size: 15))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if layout.fontFamily == fontName {
+                    Image(systemName: "checkmark")
+                        .foregroundColor(.accentColor)
+                }
+            }
+        }
+        .disabled(!available)
+    }
+}
+
+// MARK: - 排版预览卡
+
+struct ReaderLayoutPreviewCard: View {
+    @ObservedObject private var store = ReadLayoutStore.shared
+    @ObservedObject private var shelfBackground = ShelfBackgroundStore.shared
+
+    private var layout: ReadLayoutConfig { store.config }
+
+    private let sampleText = """
+    这是阅读效果预览。调整字号、行距、段距、缩进与对齐方式后，这里会即时呈现正文的样子，方便挑到最舒服的排版。
+    第二段用来观察段间距与段间分隔线。标点禁则开启时，句号和逗号不会孤零零地落在下一行行首。
+    """
+
+    var body: some View {
+        GeometryReader { geometry in
+            let config = PageConfig(
+                layout: layout,
+                containerSize: CGSize(width: geometry.size.width, height: 190))
+            ZStack {
+                if layout.useBackgroundImage, let image = shelfBackground.image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                    Color.white.opacity(0.55)
+                } else {
+                    Color(hex: layout.effectiveBackgroundHex) ?? .white
+                }
+                ReaderPageTextView(
+                    attributedText: PageSplitter.previewAttributedString(
+                        text: sampleText, title: "第一章 预览", config: config),
+                    layout: layout,
+                    backgroundColor: .clear)
+            }
+            .clipped()
+        }
+        .frame(height: 190)
+        .cornerRadius(10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.gray.opacity(0.25), lineWidth: 1))
+        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+    }
+}
+
+// MARK: - 通用控件
+
+struct LayoutSliderRow: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let format: (Double) -> String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .frame(width: 86, alignment: .leading)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Slider(value: $value, in: range, step: step)
+            Text(format(value))
+                .font(.subheadline.monospacedDigit())
+                .foregroundColor(.secondary)
+                .frame(width: 44, alignment: .trailing)
+        }
+    }
+}
+
+struct SegmentedRow<Value: Hashable>: View {
+    let title: String
+    @Binding var selection: Value
+    let options: [(value: Value, label: String)]
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .frame(width: 86, alignment: .leading)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Picker(title, selection: $selection) {
+                ForEach(options, id: \.value) { option in
+                    Text(option.label).tag(option.value)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+    }
+}
+
+// MARK: - 旧 sheet 入口（兼容已有调用名，内容已换成新设置）
+
+/// 旧「背景与文字」入口 -> 快捷页
 struct BgTextConfigSheet: View {
     @Binding var isPresented: Bool
     @ObservedObject var viewModel: ReaderViewModel
-    
-    @AppStorage("readerBgColorIndex") private var bgColorIndex: Int = 0
-    @AppStorage("readerTextColor") private var textColorHex: String = "#000000"
-    
-    // 预设背景色
-    let bgPresets: [(name: String, color: Color, hex: String)] = [
-        ("默认白", .white, "#FFFFFF"),
-        ("护眼黄", Color(red: 1.0, green: 0.96, blue: 0.88), "#FFF5E0"),
-        ("护眼绿", Color(red: 0.85, green: 0.95, blue: 0.85), "#D9F2D9"),
-        ("淡蓝", Color(red: 0.9, green: 0.95, blue: 1.0), "#E6F2FF"),
-        ("夜间黑", Color(red: 0.15, green: 0.15, blue: 0.15), "#262626"),
-        ("深灰", Color(red: 0.2, green: 0.2, blue: 0.2), "#333333")
-    ]
-    
+
     var body: some View {
         NavigationView {
-            List {
-                Section("预设背景") {
-                    ForEach(0..<bgPresets.count, id: \.self) { index in
-                        Button {
-                            bgColorIndex = index
-                            viewModel.backgroundColor = bgPresets[index].color
-                        } label: {
-                            HStack {
-                                Circle()
-                                    .fill(bgPresets[index].color)
-                                    .frame(width: 28, height: 28)
-                                    .overlay(
-                                        Circle()
-                                            .stroke(Color.gray.opacity(0.3), lineWidth: 1)
-                                    )
-                                
-                                Text(bgPresets[index].name)
-                                    .foregroundColor(.primary)
-                                
-                                Spacer()
-                                
-                                if bgColorIndex == index {
-                                    Image(systemName: "checkmark")
-                                        .foregroundColor(.blue)
-                                }
-                            }
-                        }
+            ReaderQuickSettingsView(viewModel: viewModel)
+                .navigationTitle("界面")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("完成") { isPresented = false }
                     }
                 }
-                
-                Section("文字颜色") {
-                    HStack {
-                        Text("文字色")
-                        Spacer()
-                        
-                        ForEach(["#000000", "#333333", "#666666", "#FFFFFF"], id: \.self) { hex in
-                            Button {
-                                textColorHex = hex
-                                viewModel.textColor = Color(hex: hex) ?? .primary
-                            } label: {
-                                Circle()
-                                    .fill(Color(hex: hex) ?? .primary)
-                                    .frame(width: 24, height: 24)
-                                    .overlay(
-                                        Circle()
-                                            .stroke(textColorHex == hex ? Color.blue : Color.clear, lineWidth: 2)
-                                    )
-                            }
-                        }
-                    }
-                }
-                
-                Section {
-                    Button("恢复默认") {
-                        bgColorIndex = 0
-                        textColorHex = "#000000"
-                        viewModel.backgroundColor = .white
-                        viewModel.textColor = .primary
-                    }
-                }
-            }
-            .navigationTitle("背景与文字")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") {
-                        isPresented = false
-                    }
-                }
-            }
         }
     }
 }
 
-// MARK: - 阅读样式配置
-
+/// 旧「阅读样式」入口 -> 排版页
 struct ReadStyleSheet: View {
     @Binding var isPresented: Bool
     @ObservedObject var viewModel: ReaderViewModel
-    
-    @AppStorage("readerFontSize") private var fontSize: Double = 18
-    @AppStorage("readerLineSpacing") private var lineSpacing: Double = 8
-    @AppStorage("readerParagraphSpacing") private var paragraphSpacing: Double = 12
-    @AppStorage("readerLetterSpacing") private var letterSpacing: Double = 0
-    
+
     var body: some View {
         NavigationView {
-            List {
-                Section("字体大小") {
-                    HStack {
-                        Text("字号")
-                            .frame(width: 60, alignment: .leading)
-                        
-                        Slider(value: $fontSize, in: 12...36, step: 1)
-                            .onChange(of: fontSize) { _ in
-                                viewModel.fontSize = fontSize
-                            }
-                        
-                        Text("\(Int(fontSize))")
-                            .frame(width: 30)
-                    }
-                    
-                    // 预设字号按钮
-                    HStack {
-                        FontSizePresetButton(title: "小", size: 14, current: $fontSize, viewModel: viewModel)
-                        FontSizePresetButton(title: "中", size: 18, current: $fontSize, viewModel: viewModel)
-                        FontSizePresetButton(title: "大", size: 22, current: $fontSize, viewModel: viewModel)
-                        FontSizePresetButton(title: "特大", size: 28, current: $fontSize, viewModel: viewModel)
+            ReaderLayoutSettingsView(viewModel: viewModel)
+                .navigationTitle("排版")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("完成") { isPresented = false }
                     }
                 }
-                
-                Section("间距") {
-                    HStack {
-                        Text("行间距")
-                            .frame(width: 80, alignment: .leading)
-                        Slider(value: $lineSpacing, in: 0...24, step: 2)
-                        Text("\(Int(lineSpacing))")
-                            .frame(width: 30)
-                    }
-                    .onChange(of: lineSpacing) { _ in
-                        viewModel.lineSpacing = lineSpacing
-                    }
-                    
-                    HStack {
-                        Text("段落间距")
-                            .frame(width: 80, alignment: .leading)
-                        Slider(value: $paragraphSpacing, in: 0...32, step: 2)
-                        Text("\(Int(paragraphSpacing))")
-                            .frame(width: 30)
-                    }
-                    .onChange(of: paragraphSpacing) { _ in
-                        viewModel.paragraphSpacing = paragraphSpacing
-                    }
-                    
-                    HStack {
-                        Text("字间距")
-                            .frame(width: 80, alignment: .leading)
-                        Slider(value: $letterSpacing, in: -2...4, step: 0.5)
-                        Text("\(letterSpacing, specifier: "%.1f")")
-                            .frame(width: 30)
-                    }
-                    .onChange(of: letterSpacing) { _ in
-                        viewModel.letterSpacing = letterSpacing
-                    }
-                }
-                
-                Section {
-                    Button("恢复默认") {
-                        fontSize = 18
-                        lineSpacing = 8
-                        paragraphSpacing = 12
-                        letterSpacing = 0
-                        viewModel.fontSize = 18
-                        viewModel.lineSpacing = 8
-                        viewModel.paragraphSpacing = 12
-                        viewModel.letterSpacing = 0
-                    }
-                }
-            }
-            .navigationTitle("阅读样式")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") {
-                        isPresented = false
-                    }
-                }
-            }
         }
     }
 }
 
-private struct FontSizePresetButton: View {
-    let title: String
-    let size: Double
-    @Binding var current: Double
-    @ObservedObject var viewModel: ReaderViewModel
-    
-    var body: some View {
-        Button(title) {
-            current = size
-            viewModel.fontSize = size
-        }
-        .font(.caption)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(abs(current - size) < 1 ? Color.blue : Color(.systemGray5))
-        .foregroundColor(abs(current - size) < 1 ? .white : .primary)
-        .cornerRadius(6)
-    }
-}
-
-// MARK: - 信息栏配置
-
+/// 旧「信息栏设置」入口 -> 页眉页脚设置
 struct TipConfigSheet: View {
     @Binding var isPresented: Bool
-    
-    @AppStorage("tipShowBattery") private var showBattery: Bool = true
-    @AppStorage("tipShowTime") private var showTime: Bool = true
-    @AppStorage("tipShowPageNumber") private var showPageNumber: Bool = true
-    @AppStorage("tipShowChapterName") private var showChapterName: Bool = true
-    @AppStorage("tipShowProgress") private var showProgress: Bool = true
-    
+
     var body: some View {
         NavigationView {
             List {
-                Section("顶部栏") {
-                    Toggle("显示书名", isOn: .constant(true))
-                        .disabled(true)
-                    Toggle("显示章节名", isOn: $showChapterName)
-                    Toggle("显示时间", isOn: $showTime)
-                    Toggle("显示电量", isOn: $showBattery)
-                }
-                
-                Section("底部栏") {
-                    Toggle("显示页码", isOn: $showPageNumber)
-                    Toggle("显示进度百分比", isOn: $showProgress)
-                }
-                
-                Section {
-                    Button("恢复默认") {
-                        showBattery = true
-                        showTime = true
-                        showPageNumber = true
-                        showChapterName = true
-                        showProgress = true
-                    }
-                }
+                ReaderHeaderFooterSection()
             }
-            .navigationTitle("信息栏设置")
+            .navigationTitle("页眉页脚")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") {
-                        isPresented = false
-                    }
+                    Button("完成") { isPresented = false }
                 }
             }
         }
@@ -277,12 +746,8 @@ extension Color {
     init?(hex: String) {
         var hexSanitized = hex.trimmingCharacters(in: .whitespacesAndNewlines)
         hexSanitized = hexSanitized.replacingOccurrences(of: "#", with: "")
-        
-        guard hexSanitized.count == 6 else { return nil }
-        
-        var rgb: UInt64 = 0
-        guard Scanner(string: hexSanitized).scanHexInt64(&rgb) else { return nil }
-        
+        guard hexSanitized.count == 6,
+              let rgb = UInt64(hexSanitized, radix: 16) else { return nil }
         self.init(
             red: Double((rgb & 0xFF0000) >> 16) / 255.0,
             green: Double((rgb & 0x00FF00) >> 8) / 255.0,

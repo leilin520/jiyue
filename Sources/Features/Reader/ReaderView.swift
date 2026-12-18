@@ -3,6 +3,9 @@
 //  Legado-iOS
 //
 //  阅读器主界面
+//  顶栏右上角功能菜单：刷新本章正文/刷新目录/清除本书缓存/下载缓存…/
+//  替换净化规则/书签/听书设置（+自动翻页，原底部入口并入菜单）
+//  底栏：上一章/进度滑杆/下一章，下排 目录/搜索/听书/换源/界面
 //
 
 import SwiftUI
@@ -14,187 +17,97 @@ struct ReaderView: View {
     @StateObject private var ttsManager = TTSManager()
     @StateObject private var autoPageTurnManager = AutoPageTurnManager()
     @StateObject private var readingEnhancementManager = ReadingEnhancementManager()
-    
+
     @State private var showingSettings = false
     @State private var showingChapterList = false
     @State private var showingTTSControls = false
     @State private var showingAutoPageTurn = false
     @State private var showingChangeSource = false
     @State private var showingBookmarks = false
+    @State private var showingSearch = false
+    @State private var showingReplaceRules = false
+    @State private var showingDownload = false
+    @State private var showingClearCacheConfirm = false
     @State private var showUI = true
-    
+
+    /// 章节滑杆拖动中的目标章（松手才跳章，拖动中只预览标题）
+    @State private var sliderChapter: Double = 0
+    @State private var isScrubbing = false
+
     let book: Book
-    
+
     var body: some View {
-        GeometryReader { geometry in
+        GeometryReader { _ in
             ZStack {
                 // 背景色 + 己阅自定义背景图片（纯背景层）
                 viewModel.backgroundColor
                     .ignoresSafeArea()
                 ShelfBackgroundLayer()
-                
+
                 // 内容区域
                 PagedReaderView(viewModel: viewModel) {
                     autoPageTurnManager.handleTouch()
                     withAnimation { showUI.toggle() }
                 }
-                
-                // MARK: - 顶部工具栏（精简版）
+
                 VStack {
-                    HStack {
-                        Button(action: {
-                            viewModel.saveProgress()
-                            dismiss()
-                        }) {
-                            Image(systemName: "chevron.left")
-                                .font(.title3)
-                                .frame(width: 44, height: 44)
-                        }
-                        
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(book.name)
-                                .font(.subheadline)
-                                .fontWeight(.medium)
-                                .lineLimit(1)
-                            Text(viewModel.currentChapter?.title ?? "")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                        }
-                        
-                        Spacer()
-                        
-                        Button(action: { showingChapterList = true }) {
-                            Image(systemName: "list.bullet")
-                                .font(.title3)
-                                .frame(width: 44, height: 44)
-                        }
-                    }
-                    .padding(.horizontal)
-                    .padding(.top, 8)
-                    .padding(.bottom, 12)
-                    .background(.ultraThinMaterial)
-                    .opacity(showUI ? 1.0 : 0.0)
-                    .animation(.easeInOut(duration: 0.25), value: showUI)
-                    
+                    topBar
                     Spacer()
-                    
-                    // MARK: - 底部工具栏（分离式）
-                    VStack(spacing: 0) {
-                        // 进度区域
-                        VStack(spacing: 12) {
-                            // 章节进度
-                            HStack {
-                                Text("第\(viewModel.currentChapterIndex + 1)/\(viewModel.totalChapters)章")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                Spacer()
-                                Text(viewModel.currentChapter?.title ?? "")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
-                            }
-                            
-                            // 进度滑块
-                            Slider(value: Binding(
-                                get: { Double(viewModel.currentChapterIndex) },
-                                set: { viewModel.jumpToChapter(Int($0)) }
-                            ), in: 0...Double(max(1, viewModel.totalChapters - 1)), step: 1)
-                            
-                            // 翻页控制
-                            HStack(spacing: 20) {
-                                Button(action: { Task { await viewModel.prevChapter() } }) {
-                                    VStack(spacing: 4) {
-                                        Image(systemName: "chevron.left")
-                                            .font(.title3)
-                                        Text("上一章")
-                                            .font(.caption2)
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                }
-                                .disabled(viewModel.currentChapterIndex <= 0)
-                                .opacity(viewModel.currentChapterIndex <= 0 ? 0.5 : 1)
-                                
-                                Divider()
-                                    .frame(height: 30)
-                                
-                                Button(action: { Task { await viewModel.nextChapter() } }) {
-                                    VStack(spacing: 4) {
-                                        Image(systemName: "chevron.right")
-                                            .font(.title3)
-                                        Text("下一章")
-                                            .font(.caption2)
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                }
-                                .disabled(viewModel.currentChapterIndex >= viewModel.totalChapters - 1)
-                                .opacity(viewModel.currentChapterIndex >= viewModel.totalChapters - 1 ? 0.5 : 1)
-                            }
-                        }
-                        .padding(.horizontal)
-                        .padding(.top, 16)
-                        .padding(.bottom, 12)
-                        
-                        Divider()
-                            .padding(.horizontal)
-                        
-                        // 工具栏
-                        HStack(spacing: 0) {
-                            ToolBarButton(
-                                icon: "a.square",
-                                title: "设置",
-                                action: { showingSettings = true }
-                            )
-                            
-                            ToolBarButton(
-                                icon: "speaker.wave.2",
-                                title: "朗读",
-                                action: { showingTTSControls = true }
-                            )
-                            
-                            ToolBarButton(
-                                icon: "timer",
-                                title: "自动",
-                                action: { showingAutoPageTurn = true }
-                            )
-                            
-                            ToolBarButton(
-                                icon: "bookmark",
-                                title: "书签",
-                                action: { showingBookmarks = true }
-                            )
-                            
-                            ToolBarButton(
-                                icon: "arrow.triangle.2.circlepath",
-                                title: "换源",
-                                action: { showingChangeSource = true }
-                            )
-                        }
-                        .padding(.vertical, 12)
-                    }
-                    .background(.ultraThinMaterial)
-                    .opacity(showUI ? 1.0 : 0.0)
-                    .animation(.easeInOut(duration: 0.25), value: showUI)
+                    bottomBar
                 }
-                
-                // 设置面板
+
+                // 下载进度胶囊 + 操作结果提示
+                VStack(spacing: 8) {
+                    if viewModel.isDownloadingChapters && !showingDownload {
+                        Button {
+                            showingDownload = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("下载缓存 \(viewModel.downloadCompletedCount)/\(viewModel.downloadTotalCount)章")
+                                    .font(.caption)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(.ultraThinMaterial))
+                        }
+                        .foregroundColor(.primary)
+                    }
+
+                    if let status = viewModel.statusMessage {
+                        Text(status)
+                            .font(.caption)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(.ultraThinMaterial))
+                            .transition(.opacity)
+                    }
+
+                    Spacer()
+                }
+                .padding(.top, showUI ? 76 : 16)
+                .animation(.easeInOut(duration: 0.25), value: showUI)
+                .animation(.easeInOut(duration: 0.25), value: viewModel.statusMessage)
+
+                // 界面设置面板（接口保持不变）
                 if showingSettings {
-                    ReaderSettingsView(viewModel: viewModel, isPresented: $showingSettings)
+                    ReaderInterfaceSheet(viewModel: viewModel, isPresented: $showingSettings)
                         .transition(.move(edge: .bottom))
                 }
-                
+
                 if showingTTSControls {
                     TTSControlsView(ttsManager: ttsManager, viewModel: viewModel, isPresented: $showingTTSControls)
                         .transition(.opacity)
                 }
-                
+
                 if showingAutoPageTurn {
                     AutoPageTurnControlsView(manager: autoPageTurnManager, isPresented: $showingAutoPageTurn)
                         .transition(.opacity)
                 }
-                
+
                 AutoPageTurnOverlay(manager: autoPageTurnManager)
-                
+
                 // 加载指示器
                 if viewModel.isLoading {
                     ProgressView()
@@ -204,8 +117,8 @@ struct ReaderView: View {
                         .foregroundColor(.white)
                         .cornerRadius(10)
                 }
-                
-                // 错误提示
+
+                // 错误提示（点按关闭）
                 if let error = viewModel.errorMessage {
                     VStack {
                         Text(error)
@@ -215,9 +128,11 @@ struct ReaderView: View {
                             .cornerRadius(8)
                     }
                     .padding()
+                    .onTapGesture { viewModel.errorMessage = nil }
                 }
             }
             .onAppear {
+                sliderChapter = Double(viewModel.currentChapterIndex)
                 viewModel.loadBook(book)
                 autoPageTurnManager.onTurnPage = { viewModel.turnToNextPage() }
                 autoPageTurnManager.onChapterComplete = {
@@ -239,6 +154,11 @@ struct ReaderView: View {
             .onChange(of: viewModel.currentPageIndex) { _ in
                 autoPageTurnManager.reset()
             }
+            .onChange(of: viewModel.currentChapterIndex) { index in
+                if !isScrubbing {
+                    sliderChapter = Double(index)
+                }
+            }
             .alert("阅读提醒", isPresented: Binding(
                 get: { readingEnhancementManager.showReminder },
                 set: { newValue in
@@ -253,6 +173,14 @@ struct ReaderView: View {
             } message: {
                 Text("阅读一段时间了，休息一下眼睛。")
             }
+            .confirmationDialog("清除本书缓存？", isPresented: $showingClearCacheConfirm, titleVisibility: .visible) {
+                Button("清除缓存", role: .destructive) {
+                    viewModel.clearBookCache()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将删除本书已下载/预缓存的章节正文，阅读进度不受影响。")
+            }
             .sheet(isPresented: $showingChapterList) {
                 ChapterListView(viewModel: viewModel, book: book)
             }
@@ -264,12 +192,334 @@ struct ReaderView: View {
             .sheet(isPresented: $showingBookmarks) {
                 BookmarkSheet(viewModel: viewModel, book: book)
             }
+            .sheet(isPresented: $showingSearch) {
+                SearchContentView(book: book, isPresented: $showingSearch) { chapterIndex, _ in
+                    viewModel.jumpToChapter(chapterIndex)
+                }
+            }
+            .sheet(isPresented: $showingReplaceRules, onDismiss: {
+                // 规则可能已改动，用原文重新净化当前章
+                viewModel.reapplyReplaceRules()
+            }) {
+                NavigationView {
+                    ReplaceRuleView()
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarLeading) {
+                                Button("关闭") { showingReplaceRules = false }
+                            }
+                        }
+                }
+            }
+            .sheet(isPresented: $showingDownload) {
+                DownloadCacheSheet(viewModel: viewModel, isPresented: $showingDownload)
+            }
         }
         .navigationBarHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .onAppear { JiyueChrome.shared.readerActive = true }
         .onDisappear { JiyueChrome.shared.readerActive = false }
         .statusBar(hidden: !showUI)
+    }
+
+    // MARK: - 顶栏（返回/书名章名/右上角功能菜单）
+
+    private var topBar: some View {
+        HStack {
+            Button(action: {
+                viewModel.saveProgress()
+                dismiss()
+            }) {
+                Image(systemName: "chevron.left")
+                    .font(.title3)
+                    .frame(width: 44, height: 44)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(book.name)
+                    .font(.subheadline)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
+                Text(viewModel.currentChapter?.title ?? "")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Menu {
+                Button {
+                    Task { await viewModel.refreshCurrentChapter() }
+                } label: {
+                    Label("刷新本章正文", systemImage: "arrow.clockwise")
+                }
+
+                Button {
+                    Task { await viewModel.refreshChapterList() }
+                } label: {
+                    Label(viewModel.isRefreshingToc ? "刷新目录中…" : "刷新目录",
+                          systemImage: "list.bullet")
+                }
+                .disabled(viewModel.isRefreshingToc)
+
+                Button(role: .destructive) {
+                    showingClearCacheConfirm = true
+                } label: {
+                    Label("清除本书缓存", systemImage: "trash")
+                }
+
+                Button {
+                    showingDownload = true
+                } label: {
+                    Label("下载缓存…", systemImage: "arrow.down.circle")
+                }
+
+                Button {
+                    showingReplaceRules = true
+                } label: {
+                    Label("替换净化规则", systemImage: "text.badge.checkmark")
+                }
+
+                Button {
+                    showingBookmarks = true
+                } label: {
+                    Label("书签", systemImage: "bookmark")
+                }
+
+                Button {
+                    showingTTSControls = true
+                } label: {
+                    Label("听书设置", systemImage: "headphones")
+                }
+
+                Divider()
+
+                Button {
+                    showingAutoPageTurn = true
+                } label: {
+                    Label("自动翻页", systemImage: "timer")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3)
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("更多功能")
+        }
+        .padding(.horizontal)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
+        .background(.ultraThinMaterial)
+        .opacity(showUI ? 1.0 : 0.0)
+        .allowsHitTesting(showUI)
+        .animation(.easeInOut(duration: 0.25), value: showUI)
+    }
+
+    // MARK: - 底栏（上一章/滑杆/下一章 + 目录/搜索/听书/换源/界面）
+
+    private var scrubTargetIndex: Int {
+        min(max(0, Int(sliderChapter.rounded())), max(0, viewModel.totalChapters - 1))
+    }
+
+    private var bottomBar: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                HStack {
+                    Text("第\((isScrubbing ? scrubTargetIndex : viewModel.currentChapterIndex) + 1)/\(viewModel.totalChapters)章")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Text(isScrubbing
+                         ? (viewModel.chapters.indices.contains(scrubTargetIndex)
+                            ? viewModel.chapters[scrubTargetIndex].title : "")
+                         : (viewModel.currentChapter?.title ?? ""))
+                        .font(.caption)
+                        .foregroundColor(isScrubbing ? .accentColor : .secondary)
+                        .lineLimit(1)
+                }
+
+                HStack(spacing: 12) {
+                    Button("上一章") {
+                        Task { await viewModel.prevChapter() }
+                    }
+                    .font(.subheadline)
+                    .disabled(viewModel.currentChapterIndex <= 0)
+                    .opacity(viewModel.currentChapterIndex <= 0 ? 0.4 : 1)
+
+                    Slider(
+                        value: $sliderChapter,
+                        in: 0...Double(max(1, viewModel.totalChapters - 1)),
+                        step: 1,
+                        onEditingChanged: { editing in
+                            isScrubbing = editing
+                            if !editing {
+                                let target = scrubTargetIndex
+                                if target != viewModel.currentChapterIndex {
+                                    viewModel.jumpToChapter(target)
+                                }
+                            }
+                        }
+                    )
+                    .disabled(viewModel.totalChapters <= 1)
+
+                    Button("下一章") {
+                        Task { await viewModel.nextChapter() }
+                    }
+                    .font(.subheadline)
+                    .disabled(viewModel.currentChapterIndex >= viewModel.totalChapters - 1)
+                    .opacity(viewModel.currentChapterIndex >= viewModel.totalChapters - 1 ? 0.4 : 1)
+                }
+            }
+            .padding(.horizontal)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            Divider()
+                .padding(.horizontal)
+
+            HStack(spacing: 0) {
+                ToolBarButton(
+                    icon: "list.bullet",
+                    title: "目录",
+                    action: { showingChapterList = true }
+                )
+
+                ToolBarButton(
+                    icon: "magnifyingglass",
+                    title: "搜索",
+                    action: { showingSearch = true }
+                )
+
+                ToolBarButton(
+                    icon: "headphones",
+                    title: "听书",
+                    action: { showingTTSControls = true }
+                )
+
+                ToolBarButton(
+                    icon: "arrow.triangle.2.circlepath",
+                    title: "换源",
+                    action: { showingChangeSource = true }
+                )
+
+                ToolBarButton(
+                    icon: "textformat.size",
+                    title: "界面",
+                    action: { showingSettings = true }
+                )
+            }
+            .padding(.vertical, 12)
+        }
+        .background(.ultraThinMaterial)
+        .opacity(showUI ? 1.0 : 0.0)
+        .allowsHitTesting(showUI)
+        .animation(.easeInOut(duration: 0.25), value: showUI)
+    }
+}
+
+// MARK: - 下载缓存选项
+
+private struct DownloadCacheSheet: View {
+    @ObservedObject var viewModel: ReaderViewModel
+    @Binding var isPresented: Bool
+
+    private var isLocal: Bool {
+        viewModel.currentBook?.isLocal == true
+    }
+
+    private var remaining: Int {
+        max(0, viewModel.totalChapters - viewModel.currentChapterIndex)
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                if isLocal {
+                    Section {
+                        Text("本地书籍无需下载缓存")
+                            .foregroundColor(.secondary)
+                    }
+                } else {
+                    Section("下载范围") {
+                        downloadRow(title: "从当前章起 · 50章", count: min(50, remaining)) {
+                            viewModel.startDownload(
+                                from: viewModel.currentChapterIndex,
+                                to: viewModel.currentChapterIndex + 49
+                            )
+                        }
+                        downloadRow(title: "从当前章起 · 100章", count: min(100, remaining)) {
+                            viewModel.startDownload(
+                                from: viewModel.currentChapterIndex,
+                                to: viewModel.currentChapterIndex + 99
+                            )
+                        }
+                        downloadRow(title: "从当前章起 · 剩余全部", count: remaining) {
+                            viewModel.startDownload(
+                                from: viewModel.currentChapterIndex,
+                                to: viewModel.totalChapters - 1
+                            )
+                        }
+                        downloadRow(title: "全部章节", count: viewModel.totalChapters) {
+                            viewModel.startDownload(from: 0, to: viewModel.totalChapters - 1)
+                        }
+                    }
+
+                    Section {
+                        Text("已缓存的章节会自动跳过。下载在前台进行，关闭此页后顶部胶囊会继续显示进度。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                if viewModel.isDownloadingChapters {
+                    Section("下载进度") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ProgressView(
+                                value: Double(viewModel.downloadCompletedCount),
+                                total: Double(max(1, viewModel.downloadTotalCount))
+                            )
+                            Text("已处理 \(viewModel.downloadCompletedCount)/\(viewModel.downloadTotalCount)章")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Button("取消下载", role: .destructive) {
+                            viewModel.cancelDownload()
+                        }
+                    }
+                } else if viewModel.downloadTotalCount > 0
+                            && viewModel.downloadCompletedCount >= viewModel.downloadTotalCount {
+                    Section {
+                        Label("上次下载已完成（\(viewModel.downloadTotalCount)章）",
+                              systemImage: "checkmark.circle.fill")
+                            .foregroundColor(.green)
+                    }
+                }
+            }
+            .navigationTitle("下载缓存")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("关闭") { isPresented = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func downloadRow(title: String, count: Int, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                    .foregroundColor(.primary)
+                Spacer()
+                Text("\(count)章")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Image(systemName: "arrow.down.circle")
+                    .foregroundColor(.accentColor)
+            }
+        }
+        .disabled(count <= 0 || viewModel.isDownloadingChapters)
     }
 }
 
@@ -278,7 +528,7 @@ struct ToolBarButton: View {
     let icon: String
     let title: String
     let action: () -> Void
-    
+
     var body: some View {
         Button(action: action) {
             VStack(spacing: 4) {
@@ -296,7 +546,7 @@ struct ToolBarButton: View {
 // MARK: - 旧分页视图（保留向后兼容）
 struct ReaderPageView: View {
     @ObservedObject var viewModel: ReaderViewModel
-    
+
     var body: some View {
         PagedReaderView(viewModel: viewModel) {
             // 默认无操作

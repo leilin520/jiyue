@@ -23,6 +23,14 @@ class ReaderViewModel: ObservableObject {
     @Published var durChapterPos: Int32 = 0
     @Published var theme: ReaderTheme = .light
     @Published var useReplaceRule: Bool = true
+    /// 正在重新拉取目录（目录页/菜单刷新按钮的禁用与转圈状态）
+    @Published var isRefreshingToc = false
+    /// 操作结果提示（刷新完成/已清缓存等），ReaderView 以胶囊形式短暂展示
+    @Published var statusMessage: String?
+    /// 下载缓存进度（下载选项 sheet 与顶部胶囊共用）
+    @Published var isDownloadingChapters = false
+    @Published var downloadCompletedCount = 0
+    @Published var downloadTotalCount = 0
     
     // MARK: - 分页状态
     @Published var currentPageIndex: Int = 0 {
@@ -60,6 +68,10 @@ class ReaderViewModel: ObservableObject {
     // MARK: - 私有属性
     private var ruleEngine: RuleEngine = RuleEngine()
     private var loadTask: Task<Void, Never>?
+    private var downloadTask: Task<Void, Never>?
+    private var statusTask: Task<Void, Never>?
+    /// 当前章未净化的原文，替换规则改动后可直接重新净化，无需重新拉取
+    private var rawChapterContent: String?
     let cacheManager = ChapterCacheManager()
 
     init() {
@@ -234,14 +246,18 @@ class ReaderViewModel: ObservableObject {
         do {
             // 尝试从缓存加载
             if let cachedContent = try? await loadCachedChapter(chapters[index]) {
+                rawChapterContent = cachedContent
                 chapterContent = applyReplaceRulesIfNeeded(cachedContent, chapter: chapters[index])
+                updateWordCount(chapters[index], content: cachedContent)
                 isLoading = false
                 return
             }
-            
+
             // 从网络加载
             let content = try await fetchChapterContent(chapters[index])
+            rawChapterContent = content
             chapterContent = applyReplaceRulesIfNeeded(content, chapter: chapters[index])
+            updateWordCount(chapters[index], content: content)
             
             // 缓存章节
             try await cacheChapter(chapters[index], content: content)
@@ -301,13 +317,299 @@ class ReaderViewModel: ObservableObject {
         }
     }
 
-    func loadChapterList() async {
+    /// 加载目录（本地已有则直接用，空目录才拉书源）。
+    /// 书籍详情页用独立 ViewModel 打开目录时传入 book，先绑书再加载，
+    /// 否则 chapters 为空、目录页一片空白。
+    func loadChapterList(book: Book? = nil) async {
+        // 阅读器初始加载中打开目录时不要并发拉目录，会重复插入章节
+        guard !isLoading else { return }
+        if let book, currentBook == nil {
+            currentBook = book
+            currentChapterIndex = max(0, Int(book.durChapterIndex))
+        }
         guard let book = currentBook else { return }
         do {
             try await loadChapters(book: book)
+            if !chapters.isEmpty {
+                currentChapterIndex = min(max(0, currentChapterIndex), chapters.count - 1)
+                if currentChapter == nil {
+                    currentChapter = chapters[currentChapterIndex]
+                }
+            }
         } catch {
             errorMessage = "加载目录失败：\(error.localizedDescription)"
         }
+    }
+
+    // MARK: - 菜单操作（刷新正文/刷新目录/清缓存/下载）
+
+    /// 刷新本章正文：绕过缓存重新拉取，保留当前页码，成功后回写缓存与字数。
+    func refreshCurrentChapter() async {
+        guard !isLoading, chapters.indices.contains(currentChapterIndex) else { return }
+        let chapter = chapters[currentChapterIndex]
+        let page = currentPageIndex
+        isLoading = true
+        do {
+            let content = try await fetchChapterContent(chapter)
+            rawChapterContent = content
+            chapterContent = applyReplaceRulesIfNeeded(content, chapter: chapter)
+            updateWordCount(chapter, content: content)
+            if currentBook?.isLocal != true {
+                try? await cacheChapter(chapter, content: content)
+            }
+            // PagedReaderView 分页后会把页码夹回有效范围
+            currentPageIndex = page
+            showStatus("本章已刷新")
+        } catch {
+            errorMessage = "刷新本章失败：\(error.localizedDescription)"
+        }
+        isLoading = false
+    }
+
+    /// 刷新目录：强制重新拉取书源目录并与本地合并。
+    /// 按 chapterUrl 复用已有章节对象（保留缓存标记与字数），新章新建、
+    /// 已消失的章删除并清掉其缓存文件；当前章按 URL 重新定位。
+    /// 本地书没有书源可拉，只重新读本地目录。
+    func refreshChapterList() async {
+        guard !isLoading, let book = currentBook else { return }
+
+        if book.isLocal {
+            do {
+                try await loadChapters(book: book)
+                clampCurrentChapter()
+                showStatus("本地书籍目录已重新加载")
+            } catch {
+                errorMessage = "刷新目录失败：\(error.localizedDescription)"
+            }
+            return
+        }
+
+        guard !isRefreshingToc else { return }
+        isRefreshingToc = true
+        defer { isRefreshingToc = false }
+
+        do {
+            let source = try resolveSource(for: book)
+            let webChapters = try await WebBook.getChapterList(source: source, book: book)
+            // 无 URL 的条目多为卷标题，无法拉正文，与书籍详情页刷新保持一致地跳过
+            let usable = webChapters.filter { !$0.url.isEmpty }
+            guard !usable.isEmpty else { throw ReaderError.noChapters }
+
+            let context = CoreDataStack.shared.viewContext
+            let existing = try context.fetch(BookChapter.fetchRequest(byBookId: book.bookId))
+
+            var existingByUrl: [String: BookChapter] = [:]
+            for chapter in existing where !chapter.chapterUrl.isEmpty {
+                if existingByUrl[chapter.chapterUrl] == nil {
+                    existingByUrl[chapter.chapterUrl] = chapter
+                }
+            }
+
+            let preservedUrl = currentChapter?.chapterUrl
+            var reusedIds = Set<UUID>()
+
+            for (position, web) in usable.enumerated() {
+                let chapter: BookChapter
+                if let old = existingByUrl[web.url], !reusedIds.contains(old.chapterId) {
+                    chapter = old
+                } else {
+                    chapter = BookChapter.create(
+                        in: context,
+                        bookId: book.bookId,
+                        url: web.url,
+                        index: Int32(position),
+                        title: web.title
+                    )
+                }
+                reusedIds.insert(chapter.chapterId)
+                chapter.title = web.title
+                chapter.index = Int32(position)
+                chapter.isVIP = web.isVip
+                chapter.book = book
+                chapter.sourceId = source.sourceId.uuidString
+                chapter.updateTime = Int64(Date().timeIntervalSince1970)
+                normalizeCacheFile(chapter)
+            }
+
+            for chapter in existing where !reusedIds.contains(chapter.chapterId) {
+                if let url = cacheFileURL(for: chapter) {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                context.delete(chapter)
+            }
+
+            book.totalChapterNum = Int32(usable.count)
+            book.latestChapterTitle = usable.last?.title
+            book.lastCheckTime = Int64(Date().timeIntervalSince1970)
+            book.lastCheckCount = Int32(usable.count)
+            try CoreDataStack.shared.save()
+
+            chapters = try context.fetch(BookChapter.fetchRequest(byBookId: book.bookId))
+            totalChapters = chapters.count
+
+            if let preservedUrl,
+               let index = chapters.firstIndex(where: { $0.chapterUrl == preservedUrl }) {
+                currentChapterIndex = index
+                currentChapter = chapters[index]
+                saveProgress()
+            } else {
+                // 当前章已不在新目录里：夹到最近位置并重新加载正文
+                clampCurrentChapter()
+                if chapters.indices.contains(currentChapterIndex) {
+                    try? await loadChapter(at: currentChapterIndex)
+                    saveProgress()
+                }
+            }
+            showStatus("目录已刷新，共\(totalChapters)章")
+        } catch {
+            errorMessage = "刷新目录失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 清除本书缓存：删掉本书各章缓存文件并清标记，当前章内存正文保留可继续读。
+    /// 只清 cachePath 指向的文件；无引用指向的孤儿文件不在此列。
+    func clearBookCache() {
+        downloadTask?.cancel()
+        cacheManager.cancelPreload()
+        var removed = 0
+        for chapter in chapters where chapter.isCached || chapter.cachePath != nil {
+            if let url = cacheFileURL(for: chapter),
+               FileManager.default.fileExists(atPath: url.path) {
+                try? FileManager.default.removeItem(at: url)
+                removed += 1
+            }
+            chapter.isCached = false
+            chapter.cachePath = nil
+        }
+        try? CoreDataStack.shared.save()
+        showStatus(removed > 0 ? "已清除本书缓存（\(removed)章）" : "本书暂无缓存")
+    }
+
+    /// 下载缓存指定章节范围（含端点）。走 ChapterCacheManager，
+    /// 写的是阅读器能直接读的 chapters/ 缓存（DownloadManager 依赖
+    /// book.source 关系、很多书为空会静默不下，故不用它）。
+    func startDownload(from start: Int, to end: Int) {
+        guard let book = currentBook, !chapters.isEmpty else { return }
+        guard !book.isLocal else {
+            showStatus("本地书籍无需下载缓存")
+            return
+        }
+        let lower = max(0, start)
+        let upper = min(chapters.count - 1, end)
+        guard lower <= upper else { return }
+
+        downloadTask?.cancel()
+        cacheManager.cancelPreload()
+        isDownloadingChapters = true
+        downloadCompletedCount = 0
+        downloadTotalCount = upper - lower + 1
+
+        let snapshot = chapters
+        downloadTask = Task { [weak self] in
+            guard let self else { return }
+            await self.cacheManager.cacheChapters(
+                from: lower,
+                to: upper,
+                chapters: snapshot,
+                book: book,
+                onProgress: { [weak self] done, total in
+                    self?.downloadCompletedCount = done
+                    self?.downloadTotalCount = total
+                }
+            )
+            let cancelled = Task.isCancelled
+            self.isDownloadingChapters = false
+            self.showStatus(cancelled ? "下载已取消" : "下载缓存完成")
+        }
+    }
+
+    func cancelDownload() {
+        downloadTask?.cancel()
+    }
+
+    /// 替换净化规则改动后，用保留的原文重新净化当前章。
+    func reapplyReplaceRules() {
+        guard let raw = rawChapterContent, let chapter = currentChapter else { return }
+        chapterContent = applyReplaceRulesIfNeeded(raw, chapter: chapter)
+    }
+
+    func showStatus(_ message: String) {
+        statusMessage = message
+        statusTask?.cancel()
+        statusTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.statusMessage = nil
+        }
+    }
+
+    private func clampCurrentChapter() {
+        guard !chapters.isEmpty else {
+            currentChapterIndex = 0
+            currentChapter = nil
+            return
+        }
+        currentChapterIndex = min(max(0, currentChapterIndex), chapters.count - 1)
+        currentChapter = chapters[currentChapterIndex]
+    }
+
+    private func updateWordCount(_ chapter: BookChapter, content: String) {
+        let count = Int32(content.count)
+        if chapter.wordCount != count {
+            chapter.wordCount = count
+            try? CoreDataStack.shared.save()
+        }
+    }
+
+    /// 章节缓存文件 URL：cachePath 可能是绝对路径（DownloadManager 写）或
+    /// chapters/ 下的文件名（阅读器/ChapterCacheManager 写）。
+    private func cacheFileURL(for chapter: BookChapter) -> URL? {
+        guard let cachePath = chapter.cachePath, !cachePath.isEmpty else { return nil }
+        if cachePath.hasPrefix("/") {
+            return URL(fileURLWithPath: cachePath)
+        }
+        return JiyueStorage.documentsDirectory
+            .appendingPathComponent("chapters", isDirectory: true)
+            .appendingPathComponent(cachePath)
+    }
+
+    /// 目录刷新后章节序号可能变化，而旧缓存文件名带旧序号，
+    /// 与别的章撞名会互相覆盖；把缓存文件改名为 chapterId 并同步 cachePath。
+    /// 文件已不存在则清掉失效的缓存标记。
+    private func normalizeCacheFile(_ chapter: BookChapter) {
+        guard chapter.isCached || chapter.cachePath != nil else { return }
+        guard let url = cacheFileURL(for: chapter),
+              FileManager.default.fileExists(atPath: url.path) else {
+            chapter.isCached = false
+            chapter.cachePath = nil
+            return
+        }
+        let dir = JiyueStorage.documentsDirectory
+            .appendingPathComponent("chapters", isDirectory: true)
+        let fileName = "\(chapter.chapterId.uuidString).txt"
+        let target = dir.appendingPathComponent(fileName)
+        if url.path != target.path {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: target)
+            if (try? FileManager.default.moveItem(at: url, to: target)) != nil {
+                chapter.cachePath = fileName
+            }
+        }
+    }
+
+    /// 按 book.origin（书源 UUID）找书源。book.source 关系不一定有值，
+    /// origin 才是各处写入的准绳。
+    private func resolveSource(for book: Book) throws -> BookSource {
+        guard let sourceId = UUID(uuidString: book.origin) else {
+            throw ReaderError.noSource
+        }
+        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+        request.predicate = NSPredicate(format: "sourceId == %@", sourceId as CVarArg)
+        request.fetchLimit = 1
+        guard let source = try CoreDataStack.shared.viewContext.fetch(request).first else {
+            throw ReaderError.noSource
+        }
+        return source
     }
     
     // MARK: - 阅读配置
@@ -443,18 +745,7 @@ class ReaderViewModel: ObservableObject {
         }
         
         // 网络书籍：通过 WebBook 从书源获取
-        guard let sourceId = UUID(uuidString: book.origin) else {
-            throw ReaderError.noSource
-        }
-        
-        // 查找对应书源
-        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
-        request.predicate = NSPredicate(format: "sourceId == %@", sourceId as CVarArg)
-        
-        guard let source = try? CoreDataStack.shared.viewContext.fetch(request).first else {
-            throw ReaderError.noSource
-        }
-        
+        let source = try resolveSource(for: book)
         return try await WebBook.getContent(source: source, book: book, chapter: chapter)
     }
     
@@ -514,7 +805,8 @@ class ReaderViewModel: ObservableObject {
             try FileManager.default.createDirectory(at: chapterDir, withIntermediateDirectories: true)
         }
         
-        let fileName = "\(chapter.bookId.uuidString)_\(chapter.index).txt"
+        // 文件名用 chapterId 而非序号：目录刷新改序号后不会与别的章撞名覆盖
+        let fileName = "\(chapter.chapterId.uuidString).txt"
         let fileURL = chapterDir.appendingPathComponent(fileName)
         try content.write(to: fileURL, atomically: true, encoding: .utf8)
         
@@ -615,55 +907,6 @@ struct ReaderSettingsView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") {
                         isPresented = false
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MARK: - 目录列表
-struct ChapterListView: View {
-    @ObservedObject var viewModel: ReaderViewModel
-    let book: Book
-    @Environment(\.dismiss) var dismiss
-    
-    var body: some View {
-        NavigationView {
-            List {
-                ForEach(Array(viewModel.chapters.enumerated()), id: \.element.chapterId) { index, chapter in
-                    Button(action: {
-                        viewModel.jumpToChapter(index)
-                        dismiss()
-                    }) {
-                        HStack {
-                            Text("\(index + 1)")
-                                .frame(width: 40)
-                            
-                            Text(chapter.title)
-                                .lineLimit(2)
-                            
-                            Spacer()
-                            
-                            if index == viewModel.currentChapterIndex {
-                                Image(systemName: "checkmark")
-                                    .foregroundColor(.blue)
-                            }
-                            
-                            if chapter.isCached {
-                                Image(systemName: "arrow.down.circle.fill")
-                                    .foregroundColor(.green)
-                                    .font(.caption)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("目录")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") {
-                        dismiss()
                     }
                 }
             }
