@@ -86,7 +86,7 @@ struct ReaderInterfaceSheet: View {
 struct ReaderQuickSettingsView: View {
     var viewModel: ReaderViewModel? = nil
     @ObservedObject private var store = ReadLayoutStore.shared
-    @ObservedObject private var shelfBackground = ShelfBackgroundStore.shared
+    @ObservedObject private var readerBackground = ReaderBackgroundStore.shared
     @State private var photoItem: PhotosPickerItem?
 
     private var layout: ReadLayoutConfig { store.config }
@@ -171,13 +171,13 @@ struct ReaderQuickSettingsView: View {
                 }
             }
 
-            Section("背景图") {
-                Toggle("启用背景图", isOn: store.binding(\.useBackgroundImage))
+            Section("阅读背景图") {
+                Toggle("启用阅读背景图", isOn: store.binding(\.useBackgroundImage))
                 PhotosPicker(selection: $photoItem, matching: .images) {
                     HStack {
-                        Text(shelfBackground.image == nil ? "选择背景图" : "更换背景图")
+                        Text(readerBackground.image == nil ? "选择阅读背景图" : "更换阅读背景图")
                         Spacer()
-                        if let image = shelfBackground.image {
+                        if let image = readerBackground.image {
                             Image(uiImage: image)
                                 .resizable()
                                 .scaledToFill()
@@ -189,12 +189,12 @@ struct ReaderQuickSettingsView: View {
                             .foregroundColor(.secondary)
                     }
                 }
-                if shelfBackground.image != nil {
-                    Button("清除背景图", role: .destructive) {
-                        shelfBackground.clear()
+                if readerBackground.image != nil {
+                    Button("清除阅读背景图", role: .destructive) {
+                        readerBackground.clear()
                     }
                 }
-                Text("背景图与书架共用同一张，阅读时在正文下透出（带半透明罩）。")
+                Text("阅读背景与书架背景相互独立：这里选的图只用于阅读页（正文下透出，带半透明罩），书架背景在书架菜单里单独设置，选图、清除、开关互不影响。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -233,7 +233,7 @@ struct ReaderQuickSettingsView: View {
             Task {
                 if let data = try? await newItem.loadTransferable(type: Data.self) {
                     await MainActor.run {
-                        ShelfBackgroundStore.shared.save(data: data)
+                        ReaderBackgroundStore.shared.save(data: data)
                         store.update { $0.useBackgroundImage = true }
                     }
                 }
@@ -595,7 +595,8 @@ struct ReaderFontPickerView: View {
 
 struct ReaderLayoutPreviewCard: View {
     @ObservedObject private var store = ReadLayoutStore.shared
-    @ObservedObject private var shelfBackground = ShelfBackgroundStore.shared
+    @ObservedObject private var readerBackground = ReaderBackgroundStore.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     private var layout: ReadLayoutConfig { store.config }
 
@@ -610,11 +611,15 @@ struct ReaderLayoutPreviewCard: View {
                 layout: layout,
                 containerSize: CGSize(width: geometry.size.width, height: 190))
             ZStack {
-                if layout.useBackgroundImage, let image = shelfBackground.image {
+                if layout.useBackgroundImage, let image = readerBackground.image {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
-                    Color.white.opacity(0.55)
+                        .frame(width: geometry.size.width, height: 190)
+                        .clipped()
+                    (colorScheme == .dark ? Color.black : Color.white)
+                        .opacity(0.55)
+                        .frame(width: geometry.size.width, height: 190)
                 } else {
                     Color(hex: layout.effectiveBackgroundHex) ?? .white
                 }
@@ -623,7 +628,9 @@ struct ReaderLayoutPreviewCard: View {
                         text: sampleText, title: "第一章 预览", config: config),
                     layout: layout,
                     backgroundColor: .clear)
+                    .frame(width: geometry.size.width, height: 190)
             }
+            .frame(width: geometry.size.width, height: 190)
             .clipped()
         }
         .frame(height: 190)

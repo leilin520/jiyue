@@ -4,13 +4,17 @@
 //  v3.1.0：右上角功能菜单（整理书架 / 设置 / 导入本地文件 / 自定义背景 /
 //  分栏·自动列数与列表·单列切换 / 卡片大小 / 恢复最近阅读排序），
 //  布局状态落 UserDefaults（键见 JiyuePrefs），与「书架外观」页共用。
+//  v3.1.1：去掉顶栏下面整行（分组/标题/搜索/加号/菜单），书本上移紧贴顶栏；
+//  ellipsis.circle 菜单注册到顶栏右上角（JiyueTopBarState），搜索走顶栏按钮。
 //
 
 import SwiftUI
 import CoreData
 import PhotosUI
+import UniformTypeIdentifiers
 
 struct BookshelfView: View {
+    @Environment(\.jiyuePageActive) private var pageActive
     @StateObject private var viewModel = BookshelfViewModel()
     @StateObject private var localBookViewModel = LocalBookViewModel()
     @ObservedObject private var shelfBackground = ShelfBackgroundStore.shared
@@ -22,8 +26,6 @@ struct BookshelfView: View {
     @AppStorage(JiyuePrefs.shelfSort) private var shelfSort: Int = 0
 
     @State private var showingSettings = false
-    @State private var showingAddBook = false
-    @State private var showingSearch = false
     @State private var showingBackgroundPicker = false
     @State private var backgroundPhotoItem: PhotosPickerItem?
     @State private var readingBook: Book?
@@ -53,56 +55,22 @@ struct BookshelfView: View {
         }
         .fullScreenCover(item: $readingBook) { book in ReaderView(book: book) }
         .jiyuePageBackground()
-        .navigationTitle(organizing ? "整理书架" : "书架")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
-                Picker("", selection: layoutBinding) {
-                    Image(systemName: "square.grid.2x2")
-                        .tag(BookshelfViewModel.ViewMode.grid)
-                    Image(systemName: "list.bullet")
-                        .tag(BookshelfViewModel.ViewMode.list)
-                }
-                .pickerStyle(.segmented)
+        // 顶栏下面不再有第二行：隐藏导航栏，书本上移紧贴顶栏；
+        // ellipsis.circle 菜单注册到顶栏右上角，搜索用顶栏搜索按钮。
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear {
+            if pageActive {
+                JiyueTopBarState.shared.register(page: 0, trailing: AnyView(functionMenu))
             }
-
-            ToolbarItem(placement: .navigationBarTrailing) {
-                HStack(spacing: 14) {
-                    Button(action: { showingSearch = true }) {
-                        Image(systemName: "magnifyingglass")
-                    }
-                    .accessibilityLabel("搜索")
-
-                    Button(action: { showingAddBook = true }) {
-                        Image(systemName: "plus")
-                    }
-                    .accessibilityLabel("添加书籍")
-
-                    functionMenu
-                }
+        }
+        .onChange(of: pageActive) { active in
+            // 墓碑解冻：重新注册顶栏菜单；冻结时不做任何事（无网络任务）
+            if active {
+                JiyueTopBarState.shared.register(page: 0, trailing: AnyView(functionMenu))
             }
         }
         .sheet(isPresented: $showingSettings) {
             SettingsView()
-        }
-        .sheet(isPresented: $showingAddBook) {
-            AddBookView { url, completion in
-                Task {
-                    do {
-                        try await localBookViewModel.importBook(url: url)
-                        await viewModel.forceReload()
-                    } catch {
-                        await MainActor.run {
-                            localBookViewModel.errorMessage = "导入失败：\(error.localizedDescription)"
-                        }
-                    }
-                    completion()
-                }
-            }
-        }
-        .sheet(isPresented: $showingSearch) {
-            NavigationStack { SearchResultView() }
         }
         .photosPicker(isPresented: $showingBackgroundPicker, selection: $backgroundPhotoItem, matching: .images)
         .onChange(of: backgroundPhotoItem) { item in
@@ -331,13 +299,6 @@ struct BookshelfView: View {
 
     // MARK: - 布局 / 排序状态
 
-    private var layoutBinding: Binding<BookshelfViewModel.ViewMode> {
-        Binding(
-            get: { shelfLayout == "list" ? .list : .grid },
-            set: { setLayout($0 == .list ? "list" : "grid") }
-        )
-    }
-
     private func setLayout(_ layout: String) {
         shelfLayout = layout
         viewModel.viewMode = layout == "list" ? .list : .grid
@@ -471,6 +432,16 @@ struct BookshelfView: View {
     }
 }
 
+extension Book {
+    /// 封面相对路径的解析基准：备份导入的 origin 是书源 URL，
+    /// 搜索/发现加入的 origin 也是书源 URL；兜底用书籍详情页 URL。
+    var coverBaseUrl: String? {
+        if origin.hasPrefix("http://") || origin.hasPrefix("https://") { return origin }
+        if bookUrl.hasPrefix("http://") || bookUrl.hasPrefix("https://") { return bookUrl }
+        return nil
+    }
+}
+
 // MARK: - 网格项
 struct BookGridItemView: View {
     let book: Book
@@ -478,7 +449,7 @@ struct BookGridItemView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            BookCoverView(url: book.coverUrl)
+            BookCoverView(url: book.displayCoverUrl, baseUrl: book.coverBaseUrl)
                 .frame(maxWidth: .infinity)
                 .aspectRatio(3 / 4, contentMode: .fill)
                 .background(Color.gray.opacity(0.1))
@@ -526,7 +497,7 @@ struct BookListItemView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            BookCoverView(url: book.coverUrl)
+            BookCoverView(url: book.displayCoverUrl, baseUrl: book.coverBaseUrl)
                 .frame(width: coverSize.width, height: coverSize.height)
                 .background(Color.gray.opacity(0.1))
                 .cornerRadius(4)
@@ -571,35 +542,131 @@ struct BookListItemView: View {
 }
 
 // MARK: - 封面视图
+//
+// v3.1.1 重写加载：旧版把 coverUrl 原样丢给 URL(string:) 无 headers 请求，
+// 相对路径 / 协议相对 // / 带中文空格 / Legado 的 ,{"headers":...} 后缀
+// 全部失败，只剩占位大图标。现在：拆 options 后缀取 headers、相对路径按
+// baseUrl（书源/详情页）解析、补 UA + Referer、校验状态码、内存缓存，
+// url 变化用 task(id:) 重载。占位图改小图标居中，不再撑满整格。
 struct BookCoverView: View {
     let url: String?
-    @State private var imageData: Data?
+    var baseUrl: String? = nil
+    @Environment(\.jiyuePageActive) private var pageActive
+    @State private var image: UIImage?
+
+    private static let memoryCache = NSCache<NSString, UIImage>()
 
     var body: some View {
         Group {
-            if let data = imageData, let uiImage = UIImage(data: data) {
-                Image(uiImage: uiImage)
+            if let image {
+                Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
             } else {
-                Image(systemName: "books.vertical")
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .foregroundColor(.gray.opacity(0.5))
+                ZStack {
+                    Color.gray.opacity(0.12)
+                    Image(systemName: "books.vertical")
+                        .font(.title3)
+                        .foregroundColor(.gray.opacity(0.55))
+                }
             }
         }
-        .task {
-            if let urlString = url, !urlString.isEmpty {
-                await loadImage(urlString: urlString)
+        .clipped()
+        // 墓碑冻结时不跑封面加载任务；解冻后补加载。已加载的不清掉。
+        .task(id: "\(url ?? "")|\(pageActive)") {
+            guard pageActive else { return }
+            if let loaded = await Self.load(url: url, baseUrl: baseUrl) {
+                image = loaded
             }
         }
     }
 
-    private func loadImage(urlString: String) async {
-        let cached = await ImageCacheManager.shared.loadImage(from: urlString)
-        if let cached = cached {
-            imageData = cached.pngData()
+    /// 把 Legado coverUrl 拆成 (真实 URL, headers)：
+    /// 形如 https://x/c.jpg,{"headers":{"Referer":"https://x/"}}
+    static func splitOptions(_ raw: String) -> (url: String, headers: [String: String]) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var searchFrom = trimmed.startIndex
+        while let range = trimmed.range(of: ",{", range: searchFrom..<trimmed.endIndex) {
+            let jsonPart = String(trimmed[range.lowerBound...].dropFirst())
+            if let data = jsonPart.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                var headers: [String: String] = [:]
+                if let h = obj["headers"] as? [String: Any] {
+                    for (k, v) in h { headers[k] = "\(v)" }
+                }
+                return (String(trimmed[..<range.lowerBound])
+                            .trimmingCharacters(in: .whitespacesAndNewlines), headers)
+            }
+            searchFrom = range.upperBound
         }
+        return (trimmed, [:])
+    }
+
+    /// 规范化封面 URL：协议相对、相对路径、中文/空格百分号编码
+    static func normalizedURL(_ raw: String, baseUrl: String?) -> URL? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if s.hasPrefix("//") { s = "https:" + s }
+        if s.hasPrefix("http://") || s.hasPrefix("https://") {
+            if let u = URL(string: s) { return u }
+            return URL(string: s.addingPercentEncoding(
+                withAllowedCharacters: .urlQueryAllowed) ?? s)
+        }
+        if let baseUrl, let base = URL(string: baseUrl) {
+            let encoded = s.addingPercentEncoding(
+                withAllowedCharacters: .urlQueryAllowed) ?? s
+            if let resolved = URL(string: encoded, relativeTo: base) {
+                return resolved.absoluteURL
+            }
+        }
+        return nil
+    }
+
+    private static func load(url raw: String?, baseUrl: String?) async -> UIImage? {
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+
+        // 本地文件封面（本地书提取的封面路径 / file://）
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/") {
+            return UIImage(contentsOfFile: trimmed)
+        }
+        if trimmed.hasPrefix("file://"), let fileURL = URL(string: trimmed) {
+            return UIImage(contentsOfFile: fileURL.path)
+        }
+        if trimmed.hasPrefix("data:"),
+           let comma = trimmed.firstIndex(of: ","),
+           let data = Data(base64Encoded: String(trimmed[trimmed.index(after: comma)...])) {
+            return UIImage(data: data)
+        }
+
+        let (urlPart, optionHeaders) = splitOptions(trimmed)
+        guard let url = normalizedURL(urlPart, baseUrl: baseUrl) else { return nil }
+
+        let cacheKey = url.absoluteString as NSString
+        if let cached = memoryCache.object(forKey: cacheKey) { return cached }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent")
+        // 防盗链：Referer 用书源/详情页 origin，options 里的 headers 优先覆盖
+        if let baseUrl, let base = URL(string: baseUrl),
+           let scheme = base.scheme, let host = base.host {
+            request.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
+        }
+        for (k, v) in optionHeaders {
+            request.setValue(v, forHTTPHeaderField: k)
+        }
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let image = UIImage(data: data)
+        else { return nil }
+        memoryCache.setObject(image, forKey: cacheKey)
+        return image
     }
 }
 

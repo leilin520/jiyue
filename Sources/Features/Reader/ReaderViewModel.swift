@@ -694,6 +694,42 @@ class ReaderViewModel: ObservableObject {
         return true
     }
 
+    /// 点按/滑动翻到下一页；已是本章末页则进下一章首页（各翻页模式共用）。
+    /// totalPages 传当前分页结果的页数，避免与 totalPages 字段更新时序不一致。
+    func turnPageForwardAcrossChapter(totalPages: Int) {
+        if currentPageIndex + 1 < totalPages {
+            currentPageIndex += 1
+        } else if currentChapterIndex + 1 < totalChapters, !isLoading {
+            Task { await nextChapter() }
+        }
+    }
+
+    /// 点按/滑动翻到上一页；已是本章首页则退到上一章末页。
+    func turnPageBackwardAcrossChapter(totalPages: Int) {
+        _ = totalPages
+        if currentPageIndex > 0 {
+            currentPageIndex -= 1
+        } else if currentChapterIndex > 0, !isLoading {
+            Task { await prevChapterToLastPage() }
+        }
+    }
+
+    /// 退到上一章并落在末页：先把页码放到远超任何一章页数的位置，
+    /// PagedReaderView 重新分页后会把页码夹回末页。
+    /// 100000 小于 Int32 上限，进度回写（durChapterPos）不会溢出；
+    /// 若加载中途退出，下次打开也会被夹回该章末页。
+    func prevChapterToLastPage() async {
+        guard currentChapterIndex > 0 else { return }
+        do {
+            try await loadChapter(at: currentChapterIndex - 1,
+                                  restorePageIndex: 100000)
+            saveProgress()
+        } catch {
+            errorMessage = "加载章节失败：\(error.localizedDescription)"
+            currentPageIndex = 0
+        }
+    }
+
     private func updatePagingProgressIfNeeded() {
         let clamped = max(0, currentPageIndex)
         let newPos = Int32(clamped)

@@ -4,7 +4,44 @@ import PhotosUI
 import UIKit
 #endif
 
-/// 己阅书架自定义背景：图片存插件目录，纯背景层 + 半透明罩，不参与排版。
+/// 己阅自定义背景图：书架与阅读两张图完全独立（v3.1.1 起分开）。
+/// - 书架：ShelfBackgroundStore，文件 ShelfBackground/custom-background.jpg，
+///   键 jiyue_shelf_background —— 与旧版完全一致，旧图继续生效。
+/// - 阅读：ReaderBackgroundStore，文件 ReaderBackground/reader-background.jpg，
+///   键 jiyue_reader_background，开关是排版配置 useBackgroundImage。
+/// 两边选图/清除/开关互不影响。首次升级时把旧共用图复制一份给阅读
+/// （只复制一次，之后各改各的；清除阅读图不会被书架图重新填回）。
+/// 图片都存插件目录，纯背景层 + 半透明罩，不参与排版。
+
+// MARK: - 背景图文件读写（两套存储共用实现，文件/键各自独立）
+
+private enum BackgroundImageFile {
+    static func load(from fileURL: URL) -> UIImage? {
+        UIImage(contentsOfFile: fileURL.path)
+    }
+
+    /// 缩放到最长边 1600 后存 JPEG，返回实际存下的图
+    static func save(data: Data, to fileURL: URL) -> UIImage? {
+        guard let ui = UIImage(data: data) else { return nil }
+        let maxSide: CGFloat = 1600
+        let scale = min(1, maxSide / max(ui.size.width, ui.size.height))
+        let size = CGSize(width: ui.size.width * scale, height: ui.size.height * scale)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let resized = renderer.image { _ in ui.draw(in: CGRect(origin: .zero, size: size)) }
+        guard let jpeg = resized.jpegData(compressionQuality: 0.85) else { return nil }
+        try? FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? jpeg.write(to: fileURL, options: .atomic)
+        return resized
+    }
+
+    static func clear(at fileURL: URL) {
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+}
+
+// MARK: - 书架背景（旧存储，保持兼容）
+
 @MainActor
 final class ShelfBackgroundStore: ObservableObject {
     static let shared = ShelfBackgroundStore()
@@ -21,30 +58,81 @@ final class ShelfBackgroundStore: ObservableObject {
     }
 
     func reload() {
-        image = UIImage(contentsOfFile: fileURL.path)
+        image = BackgroundImageFile.load(from: fileURL)
     }
 
     func save(data: Data) {
-        guard let ui = UIImage(data: data) else { return }
-        let maxSide: CGFloat = 1600
-        let scale = min(1, maxSide / max(ui.size.width, ui.size.height))
-        let size = CGSize(width: ui.size.width * scale, height: ui.size.height * scale)
-        let renderer = UIGraphicsImageRenderer(size: size)
-        let resized = renderer.image { _ in ui.draw(in: CGRect(origin: .zero, size: size)) }
-        guard let jpeg = resized.jpegData(compressionQuality: 0.85) else { return }
-        try? FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? jpeg.write(to: fileURL, options: .atomic)
-        image = resized
+        guard let saved = BackgroundImageFile.save(data: data, to: fileURL) else { return }
+        image = saved
         UserDefaults.standard.set(true, forKey: "jiyue_shelf_background")
     }
 
     func clear() {
-        try? FileManager.default.removeItem(at: fileURL)
+        BackgroundImageFile.clear(at: fileURL)
         image = nil
         UserDefaults.standard.set(false, forKey: "jiyue_shelf_background")
     }
 }
+
+// MARK: - 阅读背景（独立存储）
+
+@MainActor
+final class ReaderBackgroundStore: ObservableObject {
+    static let shared = ReaderBackgroundStore()
+    @Published private(set) var image: UIImage?
+
+    private var fileURL: URL {
+        JiyueStorage.documentsDirectory
+            .appendingPathComponent("ReaderBackground/reader-background.jpg")
+    }
+
+    /// 旧版共用图的位置（只在首次迁移时读一次，之后不再关联）
+    private var legacySharedFileURL: URL {
+        JiyueStorage.documentsDirectory
+            .appendingPathComponent("ShelfBackground/custom-background.jpg")
+    }
+
+    init() {
+        migrateLegacySharedImageIfNeeded()
+        reload()
+        UserDefaults.standard.set(image != nil, forKey: "jiyue_reader_background")
+    }
+
+    /// v3.1.1 分开存储的一次性迁移：旧版阅读与书架共用一张图，
+    /// 把它复制一份到阅读自己的文件，升级后阅读页样子不变，
+    /// 之后两边选图/清除互不影响。迁移标记保证只复制这一次：
+    /// 用户清掉阅读图后不会被书架图填回，之后新选的书架图也不会串进阅读。
+    private func migrateLegacySharedImageIfNeeded() {
+        let defaults = UserDefaults.standard
+        let flagKey = "jiyue_reader_background_migrated_v1"
+        guard !defaults.bool(forKey: flagKey) else { return }
+        defaults.set(true, forKey: flagKey)
+        let fileManager = FileManager.default
+        guard !fileManager.fileExists(atPath: fileURL.path),
+              fileManager.fileExists(atPath: legacySharedFileURL.path) else { return }
+        try? fileManager.createDirectory(
+            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fileManager.copyItem(at: legacySharedFileURL, to: fileURL)
+    }
+
+    func reload() {
+        image = BackgroundImageFile.load(from: fileURL)
+    }
+
+    func save(data: Data) {
+        guard let saved = BackgroundImageFile.save(data: data, to: fileURL) else { return }
+        image = saved
+        UserDefaults.standard.set(true, forKey: "jiyue_reader_background")
+    }
+
+    func clear() {
+        BackgroundImageFile.clear(at: fileURL)
+        image = nil
+        UserDefaults.standard.set(false, forKey: "jiyue_reader_background")
+    }
+}
+
+// MARK: - 背景层视图
 
 /// 页面背景：背景图全屏透出 + 去掉 List/ScrollView 不透明前景背景
 struct JiyuePageBackground: ViewModifier {
@@ -59,22 +147,62 @@ extension View {
     func jiyuePageBackground() -> some View { modifier(JiyuePageBackground()) }
 }
 
-struct ShelfBackgroundLayer: View {
-    @ObservedObject private var store = ShelfBackgroundStore.shared
+/// 背景图层（布局中立版）。
+///
+/// 关键：绝不能把 scaledToFill 的 Image 直接放进 ZStack 当子视图——
+/// aspect-fill 的图会返回超过父视图提议的尺寸，把整个 ZStack 撑得比屏幕还大，
+/// 兄弟视图（阅读正文、底栏）随之被推出屏幕、左右被裁（v3.1.0 真机问题）。
+/// 这里用 Color.clear 占位（只占父视图给的尺寸），图片放进它的 background
+/// 并 ignoresSafeArea 全屏铺满：background 内容不参与父视图尺寸计算，
+/// 无论当 ZStack 子视图还是 .background 用都不会撑大布局。
+struct BackgroundImageLayer: View {
+    let image: UIImage?
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        if let image = store.image {
-            ZStack {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
+        if let image = image {
+            Color.clear
+                .background {
+                    GeometryReader { geometry in
+                        ZStack {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: geometry.size.width,
+                                       height: geometry.size.height)
+                                .clipped()
+                            (colorScheme == .dark ? Color.black : Color.white)
+                                .opacity(0.55)
+                                .frame(width: geometry.size.width,
+                                       height: geometry.size.height)
+                        }
+                        .frame(width: geometry.size.width,
+                               height: geometry.size.height)
+                    }
                     .ignoresSafeArea()
-                (colorScheme == .dark ? Color.black : Color.white)
-                    .opacity(0.55)
-                    .ignoresSafeArea()
-            }
-            .allowsHitTesting(false)
+                }
+                .allowsHitTesting(false)
         }
+    }
+}
+
+/// 书架背景层：书架/发现/订阅等页面用，图来自书架自己的存储。
+struct ShelfBackgroundLayer: View {
+    @ObservedObject private var store = ShelfBackgroundStore.shared
+
+    var body: some View {
+        BackgroundImageLayer(image: store.image)
+    }
+}
+
+/// 阅读背景层：只用于阅读页，图来自阅读自己的存储，
+/// 开关是排版配置 useBackgroundImage，与书架背景互不影响。
+struct ReaderBackgroundLayer: View {
+    @ObservedObject private var store = ReaderBackgroundStore.shared
+    @ObservedObject private var layoutStore = ReadLayoutStore.shared
+
+    var body: some View {
+        BackgroundImageLayer(
+            image: layoutStore.config.useBackgroundImage ? store.image : nil)
     }
 }

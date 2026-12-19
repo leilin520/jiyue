@@ -14,6 +14,8 @@ struct CurlPageView: UIViewControllerRepresentable {
     @Binding var currentPage: Int
     let layout: ReadLayoutConfig
     let pageBackground: UIColor
+    /// 阅读背景图生效时传入：每页自带不透明图面，卷页时不透出下层正文
+    var backgroundImage: UIImage? = nil
     let onTap: () -> Void
 
     private let leftTapRatio: CGFloat = 0.3
@@ -82,6 +84,7 @@ extension CurlPageView {
         private var renderedPageCount: Int = -1
         private var renderedFirstPageText: String?
         private var renderedBackground: UIColor?
+        private var renderedBackgroundImage: UIImage?
 
         init(_ parent: CurlPageView) {
             self.parent = parent
@@ -92,6 +95,7 @@ extension CurlPageView {
             renderedPageCount = view.pages.count
             renderedFirstPageText = view.pages.first?.string
             renderedBackground = view.pageBackground
+            renderedBackgroundImage = view.backgroundImage
         }
 
         func renderedStateChanged(comparedTo view: CurlPageView) -> Bool {
@@ -99,6 +103,7 @@ extension CurlPageView {
                 || renderedPageCount != view.pages.count
                 || renderedFirstPageText != view.pages.first?.string
                 || renderedBackground != view.pageBackground
+                || renderedBackgroundImage !== view.backgroundImage
         }
 
         // MARK: UIPageViewControllerDataSource
@@ -146,6 +151,7 @@ extension CurlPageView {
                 text: parent.pages[index],
                 layout: parent.layout,
                 pageBackground: parent.pageBackground,
+                backgroundImage: parent.backgroundImage,
                 onTap: parent.onTap,
                 leftTapRatio: parent.leftTapRatio,
                 rightTapRatio: parent.rightTapRatio,
@@ -163,15 +169,24 @@ extension CurlPageView {
         }
 
         private func handleTapNavigation(forward: Bool) {
-            let newIndex: Int
+            // 章内点按走卷页动画（updateUIViewController 带动画切页）；
+            // 章首/章末点按跨章（上一章落到末页）
             if forward {
-                newIndex = min(parent.currentPage + 1, parent.pages.count - 1)
+                if parent.currentPage + 1 < parent.pages.count {
+                    parent.currentPage += 1
+                    parent.viewModel.currentPageIndex = parent.currentPage
+                } else {
+                    parent.viewModel.turnPageForwardAcrossChapter(
+                        totalPages: parent.pages.count)
+                }
             } else {
-                newIndex = max(parent.currentPage - 1, 0)
-            }
-            if newIndex != parent.currentPage {
-                parent.currentPage = newIndex
-                parent.viewModel.currentPageIndex = newIndex
+                if parent.currentPage > 0 {
+                    parent.currentPage -= 1
+                    parent.viewModel.currentPageIndex = parent.currentPage
+                } else {
+                    parent.viewModel.turnPageBackwardAcrossChapter(
+                        totalPages: parent.pages.count)
+                }
             }
         }
     }
@@ -184,6 +199,7 @@ private class PageContentHostingController: UIHostingController<PageContent> {
         text: NSAttributedString,
         layout: ReadLayoutConfig,
         pageBackground: UIColor,
+        backgroundImage: UIImage?,
         onTap: @escaping () -> Void,
         leftTapRatio: CGFloat,
         rightTapRatio: CGFloat,
@@ -193,6 +209,7 @@ private class PageContentHostingController: UIHostingController<PageContent> {
             text: text,
             layout: layout,
             pageBackground: pageBackground,
+            backgroundImage: backgroundImage,
             onTap: onTap,
             leftTapRatio: leftTapRatio,
             rightTapRatio: rightTapRatio,
@@ -212,6 +229,7 @@ private struct PageContent: View {
     let text: NSAttributedString
     let layout: ReadLayoutConfig
     let pageBackground: UIColor
+    let backgroundImage: UIImage?
     let onTap: () -> Void
     let leftTapRatio: CGFloat
     let rightTapRatio: CGFloat
@@ -220,15 +238,26 @@ private struct PageContent: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                Color(pageBackground).ignoresSafeArea()
+                // 不透明页面（背景图按屏幕坐标对齐，见 ReaderPageSurface）。
+                // 不用 ignoresSafeArea 当 ZStack 子视图——那会把容器撑得
+                // 比页面大，正文与点按区一起偏移/被裁。
+                ReaderPageSurface(
+                    backgroundImage: backgroundImage,
+                    pageBackground: pageBackground,
+                    size: geometry.size,
+                    globalOrigin: geometry.frame(in: .global).origin)
 
                 ReaderPageTextView(
                     attributedText: text,
                     layout: layout,
-                    backgroundColor: pageBackground)
+                    backgroundColor: .clear)
+                    .frame(width: geometry.size.width,
+                           height: geometry.size.height)
 
                 tapZonesOverlay(width: geometry.size.width)
             }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipped()
         }
     }
 

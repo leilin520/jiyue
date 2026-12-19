@@ -14,7 +14,7 @@ import UIKit
 struct PagedReaderView: View {
     @ObservedObject var viewModel: ReaderViewModel
     @ObservedObject private var layoutStore = ReadLayoutStore.shared
-    @ObservedObject private var shelfBackground = ShelfBackgroundStore.shared
+    @ObservedObject private var readerBackground = ReaderBackgroundStore.shared
     let onTap: () -> Void
 
     @State private var pages: [NSAttributedString] = []
@@ -32,7 +32,7 @@ struct PagedReaderView: View {
 
     /// 背景图真正生效（已启用且有图）时页面透明
     private var backgroundImageActive: Bool {
-        layout.useBackgroundImage && shelfBackground.image != nil
+        layout.useBackgroundImage && readerBackground.image != nil
     }
 
     private var pageBackgroundUIColor: UIColor {
@@ -192,6 +192,7 @@ struct PagedReaderView: View {
                 viewModel: viewModel, pages: pages,
                 currentPage: currentPageBinding,
                 layout: layout, pageBackground: pageBackgroundUIColor,
+                backgroundImage: backgroundImageActive ? readerBackground.image : nil,
                 style: .cover, onTap: onTap)
 
         case .slide:
@@ -199,6 +200,7 @@ struct PagedReaderView: View {
                 viewModel: viewModel, pages: pages,
                 currentPage: currentPageBinding,
                 layout: layout, pageBackground: pageBackgroundUIColor,
+                backgroundImage: backgroundImageActive ? readerBackground.image : nil,
                 style: .slideTogether, onTap: onTap)
 
         case .leftRight:
@@ -216,6 +218,7 @@ struct PagedReaderView: View {
                 viewModel: viewModel, pages: pages,
                 currentPage: currentPageBinding,
                 layout: layout, pageBackground: pageBackgroundUIColor,
+                backgroundImage: backgroundImageActive ? readerBackground.image : nil,
                 onTap: onTap)
 
         case .none:
@@ -313,6 +316,19 @@ struct ReaderPageTextView: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(onTap: onTap) }
 
+    /// 尺寸严格等于 SwiftUI 提议的页面尺寸。
+    /// 不写这个时 UIViewRepresentable 默认按 UITextView 的 intrinsicContentSize
+    /// 定尺寸，正文一多就比页面宽，.frame 只居中不裁剪，左右两边被裁掉——
+    /// 这是「正文溢出屏幕左右被裁」的直接原因之一。
+    func sizeThatFits(_ proposal: ProposedViewSize,
+                      uiView: ReaderUITextView,
+                      context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height else {
+            return nil
+        }
+        return CGSize(width: max(0, width), height: max(0, height))
+    }
+
     func makeUIView(context: Context) -> ReaderUITextView {
         let textView = ReaderUITextView()
         textView.isEditable = false
@@ -320,6 +336,8 @@ struct ReaderPageTextView: UIViewRepresentable {
         textView.showsVerticalScrollIndicator = false
         textView.showsHorizontalScrollIndicator = false
         textView.contentInsetAdjustmentBehavior = .never
+        textView.contentInset = .zero
+        textView.clipsToBounds = true
         textView.adjustsFontForContentSizeCategory = false
         if onTap != nil {
             let tap = UITapGestureRecognizer(
@@ -388,6 +406,12 @@ final class ReaderUITextView: UITextView {
         super.init(coder: coder)
     }
 
+    /// 不向 SwiftUI 报告内容内在尺寸，尺寸完全由页面容器决定，
+    /// 否则正文会把视图撑得比页面宽、左右被裁。
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let inset = textContainerInset
@@ -399,6 +423,51 @@ final class ReaderUITextView: UITextView {
             || abs(textContainer.size.height - height) > 0.5 {
             textContainer.size = CGSize(width: width, height: height)
         }
+    }
+}
+
+// MARK: - 不透明页图面（覆盖/仿真翻页共用）
+
+/// 单页的不透明底面：阅读背景图生效时是图 + 半透明罩，否则主题背景色。
+/// 图按全屏尺寸缩放、按页面在屏幕上的位置对齐，与 ReaderView 的全屏
+/// 背景层严丝合缝，页眉/页脚处不出现缩放接缝；翻页时整页带着图一起动，
+/// 新页能完整遮住旧页。布局尺寸严格等于页尺寸（图放 background 里偏移），
+/// 不会把页面容器撑大。
+struct ReaderPageSurface: View {
+    let backgroundImage: UIImage?
+    let pageBackground: UIColor
+    let size: CGSize
+    /// 页面左上角在屏幕坐标系的位置（GeometryProxy.frame(in: .global).origin）
+    let globalOrigin: CGPoint
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Color.clear
+            .frame(width: size.width, height: size.height)
+            .background {
+                if let backgroundImage = backgroundImage {
+                    let screen = UIScreen.main.bounds.size
+                    ZStack {
+                        Image(uiImage: backgroundImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: screen.width, height: screen.height)
+                            .clipped()
+                        (colorScheme == .dark ? Color.black : Color.white)
+                            .opacity(0.55)
+                            .frame(width: screen.width, height: screen.height)
+                    }
+                    .frame(width: screen.width, height: screen.height)
+                    .offset(
+                        x: -globalOrigin.x - (size.width - screen.width) / 2,
+                        y: -globalOrigin.y - (size.height - screen.height) / 2)
+                } else {
+                    Color(pageBackground)
+                }
+            }
+            .clipped()
+            .allowsHitTesting(false)
     }
 }
 
@@ -422,34 +491,36 @@ struct InstantPageView: View {
                         attributedText: pages[currentPage],
                         layout: layout,
                         backgroundColor: pageBackground)
+                        .frame(width: width, height: geometry.size.height)
                 }
             }
+            .frame(width: width, height: geometry.size.height)
+            .clipped()
             .contentShape(Rectangle())
             .onTapGesture { location in
-                let tapZone = location.x / width
+                // 左 30% 上一页 / 右 30% 下一页 / 中间显隐菜单；
+                // 章首/章末点按跨章（上一章落到末页）
+                let tapZone = width > 0 ? location.x / width : 0.5
                 if tapZone < 0.3 {
-                    if currentPage > 0 {
-                        currentPage -= 1
-                        viewModel.currentPageIndex = currentPage
-                    }
+                    viewModel.turnPageBackwardAcrossChapter(totalPages: pages.count)
                 } else if tapZone > 0.7 {
-                    if currentPage + 1 < pages.count {
-                        currentPage += 1
-                        viewModel.currentPageIndex = currentPage
-                    }
+                    viewModel.turnPageForwardAcrossChapter(totalPages: pages.count)
                 } else {
                     onTap()
                 }
             }
             .gesture(
-                DragGesture(minimumDistance: 30)
+                DragGesture(minimumDistance: 24)
                     .onEnded { value in
-                        if value.translation.width < -50 && currentPage + 1 < pages.count {
-                            currentPage += 1
-                            viewModel.currentPageIndex = currentPage
-                        } else if value.translation.width > 50 && currentPage > 0 {
-                            currentPage -= 1
-                            viewModel.currentPageIndex = currentPage
+                        // 只认横向滑动，竖滑不翻页；轻扫（预测落点够远）也算
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        guard abs(dx) > abs(dy) else { return }
+                        let predicted = value.predictedEndTranslation.width
+                        if dx < -40 || (dx < -20 && predicted < -width * 0.45) {
+                            viewModel.turnPageForwardAcrossChapter(totalPages: pages.count)
+                        } else if dx > 40 || (dx > 20 && predicted > width * 0.45) {
+                            viewModel.turnPageBackwardAcrossChapter(totalPages: pages.count)
                         }
                     }
             )

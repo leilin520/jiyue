@@ -1,7 +1,8 @@
 //
 //  DataSettingsView.swift
-//  己阅 v3.1.0：数据页（设置备份入口 / WebDAV 云同步 / 藏书 / 清理缓存 /
-//  默认缓存章节 / 下载全书 / 预取书评 / 下载管理）
+//  己阅 v3.1.0：数据页（设置备份入口 / 数据迁移入口 / WebDAV 云同步 / 藏书 /
+//  清理缓存 / 默认缓存章节 / 下载全书 / 预取书评 / 下载管理）
+//  v3.1.1：设置备份与数据迁移只保留本页入口，外层「我的」不再重复放。
 //
 
 import SwiftUI
@@ -24,6 +25,12 @@ struct DataSettingsView: View {
                     BackupRestoreView()
                 } label: {
                     Label("设置备份", systemImage: "externaldrive.badge.timemachine")
+                }
+
+                NavigationLink {
+                    DataMigrationView()
+                } label: {
+                    Label("数据迁移", systemImage: "arrow.left.arrow.right")
                 }
 
                 NavigationLink {

@@ -37,24 +37,23 @@ struct ReaderView: View {
     let book: Book
 
     var body: some View {
-        GeometryReader { _ in
+        GeometryReader { geometry in
             ZStack {
-                // 背景色 + 己阅自定义背景图片（纯背景层）
-                viewModel.backgroundColor
-                    .ignoresSafeArea()
-                ShelfBackgroundLayer()
-
-                // 内容区域
+                // 内容区域（尺寸 = 安全区，分页宽度以此为准）
                 PagedReaderView(viewModel: viewModel) {
                     autoPageTurnManager.handleTouch()
                     withAnimation { showUI.toggle() }
                 }
 
-                VStack {
+                // 顶/底栏钉在安全区上下沿：fullScreenCover 下安全区已含
+                // 刘海与 Home 指示条，底栏（含目录/搜索/听书/换源/界面排）
+                // 完整落在屏幕内，不会被正文或背景图挤出去。
+                VStack(spacing: 0) {
                     topBar
                     Spacer()
                     bottomBar
                 }
+                .frame(width: geometry.size.width, height: geometry.size.height)
 
                 // 下载进度胶囊 + 操作结果提示
                 VStack(spacing: 8) {
@@ -130,6 +129,17 @@ struct ReaderView: View {
                     .padding()
                     .onTapGesture { viewModel.errorMessage = nil }
                 }
+            }
+            // 容器严格等于安全区尺寸；背景色 + 阅读背景图只放 background
+            // 并全屏铺满，不参与布局——旧版把 ignoresSafeArea 的背景色/背景图
+            // 当 ZStack 子视图，容器被撑得比屏幕大，正文左右被裁、底栏被挤出屏幕。
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .background {
+                ZStack {
+                    viewModel.backgroundColor
+                    ReaderBackgroundLayer()
+                }
+                .ignoresSafeArea()
             }
             .onAppear {
                 sliderChapter = Double(viewModel.currentChapterIndex)
@@ -309,7 +319,12 @@ struct ReaderView: View {
         .padding(.horizontal)
         .padding(.top, 8)
         .padding(.bottom, 12)
-        .background(.ultraThinMaterial)
+        // 内容在安全区内，毛玻璃底色向上延伸到屏幕顶边
+        .background {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .ignoresSafeArea(edges: .top)
+        }
         .opacity(showUI ? 1.0 : 0.0)
         .allowsHitTesting(showUI)
         .animation(.easeInOut(duration: 0.25), value: showUI)
@@ -410,7 +425,12 @@ struct ReaderView: View {
             }
             .padding(.vertical, 12)
         }
-        .background(.ultraThinMaterial)
+        // 内容在安全区内（Home 指示条上方完整可见），毛玻璃底色向下延伸到屏幕底边
+        .background {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .ignoresSafeArea(edges: .bottom)
+        }
         .opacity(showUI ? 1.0 : 0.0)
         .allowsHitTesting(showUI)
         .animation(.easeInOut(duration: 0.25), value: showUI)

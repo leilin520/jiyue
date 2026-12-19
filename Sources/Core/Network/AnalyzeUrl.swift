@@ -42,8 +42,23 @@ class AnalyzeUrl {
         baseUrl: String? = nil,
         source: BookSource? = nil
     ) -> AnalyzedUrl {
+        analyze(ruleUrl: ruleUrl, key: key, page: page, baseUrl: baseUrl,
+                sourceHeader: source?.header, sourceVariable: source?.variable)
+    }
+
+    /// 不持有 CoreData 对象的版本：搜索/发现并发时在主线程把书源字段快照下来，
+    /// 子任务只用字符串，避免跨线程访问 NSManagedObject（会挂/崩）。
+    static func analyze(
+        ruleUrl: String,
+        key: String? = nil,
+        page: Int = 1,
+        baseUrl: String? = nil,
+        sourceHeader: String?,
+        sourceVariable: String?
+    ) -> AnalyzedUrl {
         var result = AnalyzedUrl(url: "")
-        let templateContext = buildTemplateContext(key: key, page: page, source: source)
+        let templateContext = buildTemplateContext(key: key, page: page,
+                                                  sourceVariable: sourceVariable)
         
         // 1. 分离 URL 和配置 JSON
         var urlPart = ruleUrl
@@ -99,22 +114,10 @@ class AnalyzeUrl {
         }
         
         // 9. 处理相对 URL
-        if !urlPart.hasPrefix("http"), let base = baseUrl {
-            if urlPart.hasPrefix("/") {
-                // 取 baseUrl 的 scheme + host
-                if let baseURL = URL(string: base),
-                   let scheme = baseURL.scheme,
-                   let host = baseURL.host {
-                    let port = baseURL.port.map { ":\($0)" } ?? ""
-                    urlPart = "\(scheme)://\(host)\(port)\(urlPart)"
-                }
-            } else {
-                urlPart = base.hasSuffix("/") ? base + urlPart : base + "/" + urlPart
-            }
-        }
-        
+        urlPart = resolveRelative(urlPart, baseUrl: baseUrl)
+
         // 10. 合并书源 headers
-        if let source = source, let headerStr = source.header,
+        if let headerStr = sourceHeader,
            let data = headerStr.data(using: .utf8),
            let sourceHeaders = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
             for (key, value) in sourceHeaders where result.headers[key] == nil {
@@ -138,7 +141,27 @@ class AnalyzeUrl {
         TemplateEngine.render(input, context: context)
     }
 
-    private static func buildTemplateContext(key: String?, page: Int, source: BookSource?) -> ExecutionContext {
+    /// 相对 URL 解析：协议相对 //、根路径 /、../ ./ ? # 走标准相对解析；
+    /// 普通相对路径按 Legado 习惯拼在书源 URL 后（书源 URL 常带路径段）。
+    static func resolveRelative(_ urlPart: String, baseUrl: String?) -> String {
+        let trimmed = urlPart.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
+            || trimmed.hasPrefix("data:") {
+            return trimmed
+        }
+        guard let base = baseUrl, let baseURL = URL(string: base) else { return trimmed }
+        if trimmed.hasPrefix("//") {
+            return (baseURL.scheme ?? "https") + ":" + trimmed
+        }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("../")
+            || trimmed.hasPrefix("./") || trimmed.hasPrefix("?")
+            || trimmed.hasPrefix("#") {
+            return URL(string: trimmed, relativeTo: baseURL)?.absoluteString ?? trimmed
+        }
+        return base.hasSuffix("/") ? base + trimmed : base + "/" + trimmed
+    }
+
+    private static func buildTemplateContext(key: String?, page: Int, sourceVariable: String?) -> ExecutionContext {
         let context = ExecutionContext()
 
         if let key {
@@ -150,7 +173,7 @@ class AnalyzeUrl {
         context.variables["page"] = "\(page)"
         context.variables["page-1"] = "\(page - 1)"
 
-        if let variable = source?.variable,
+        if let variable = sourceVariable,
            let data = variable.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             for (name, value) in json {
@@ -169,26 +192,35 @@ class AnalyzeUrl {
     
     // MARK: - JSON 配置查找
     
-    /// 在 URL 字符串中查找 JSON 配置的起始位置
+    /// 在 URL 字符串中查找 JSON 配置的起始位置（url,{"method":...}）
+    /// 旧实现见逗号后的 { 就截断，URL 里带逗号 + {{key}} 模板时把模板
+    /// 当配置切掉，搜索 URL 直接残废。现在跳过 {{...}} 模板，且候选段
+    /// 必须能解析成含已知配置键的 JSON 对象才认。
     private static func findJsonConfig(in url: String) -> Range<String.Index>? {
-        // 查找 ,{ 模式，但要排除 URL 本身包含的 { }
-        var braceDepth = 0
-        var lastCommaIndex: String.Index?
-        
-        for i in url.indices {
-            let char = url[i]
-            if char == "{" {
-                if braceDepth == 0 && lastCommaIndex != nil {
-                    return lastCommaIndex!..<url.endIndex
+        let knownKeys: Set<String> = ["method", "body", "headers", "charset",
+                                      "webView", "js", "type", "retry"]
+        var i = url.startIndex
+        while i < url.endIndex {
+            // 跳过 {{...}} 模板
+            if url[i] == "{", url.index(after: i) < url.endIndex,
+               url[url.index(after: i)] == "{" {
+                if let close = url.range(of: "}}", range: i..<url.endIndex) {
+                    i = close.upperBound
+                    continue
                 }
-                braceDepth += 1
-            } else if char == "}" {
-                braceDepth -= 1
-            } else if char == "," && braceDepth == 0 {
-                lastCommaIndex = i
+                return nil
             }
+            if url[i] == ",", url.index(after: i) < url.endIndex,
+               url[url.index(after: i)] == "{" {
+                let jsonPart = String(url[url.index(after: i)...])
+                if let data = jsonPart.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   !knownKeys.isDisjoint(with: obj.keys) {
+                    return i..<url.endIndex
+                }
+            }
+            i = url.index(after: i)
         }
-        
         return nil
     }
     
@@ -197,15 +229,20 @@ class AnalyzeUrl {
     /// 使用解析后的 URL 发起网络请求并返回响应内容
     static func getResponseBody(
         analyzedUrl: AnalyzedUrl,
-        charset: String.Encoding = .utf8
+        charset: String.Encoding = .utf8,
+        timeout: TimeInterval = 30
     ) async throws -> (body: String, url: String) {
-        guard let url = URL(string: analyzedUrl.url) else {
+        // URL 里可能带中文/空格（关键词未编码等），编码后重试一次
+        let url = URL(string: analyzedUrl.url)
+            ?? URL(string: analyzedUrl.url.addingPercentEncoding(
+                withAllowedCharacters: .urlQueryAllowed) ?? analyzedUrl.url)
+        guard let url else {
             throw URLError(.badURL)
         }
-        
+
         var request = URLRequest(url: url)
         request.httpMethod = analyzedUrl.method.rawValue
-        request.timeoutInterval = 30
+        request.timeoutInterval = timeout
         
         // 设置 headers
         for (key, value) in analyzedUrl.headers {

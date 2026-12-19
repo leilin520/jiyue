@@ -288,15 +288,27 @@ class RuleEngine {
     ///   - baseUrl: 基础 URL
     /// - Returns: 元素上下文数组
     func getElements(ruleStr: String?, body: String, baseUrl: String?) throws -> [ElementContext] {
-        guard let ruleStr = ruleStr, !ruleStr.isEmpty else { return [] }
-        
+        guard let rawRule = ruleStr else { return [] }
+        var rule = rawRule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rule.isEmpty else { return [] }
+
+        // @css:/@xpath:/@json: 前缀；@js:/正则列表规则暂不支持，返回空而不是抛错整源失败
+        let lower = rule.lowercased()
+        if lower.hasPrefix("@js:") || lower.hasPrefix("<js>") || rule.hasPrefix(":") {
+            return []
+        }
+        for prefix in ["@css:", "@xpath:", "@json:"] where lower.hasPrefix(prefix) {
+            rule = String(rule.dropFirst(prefix.count))
+            break
+        }
+
         let isJson = body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") ||
                      body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[")
-        
-        if isJson {
-            return try getJsonElements(ruleStr: ruleStr, body: body)
+
+        if isJson && !rule.hasPrefix("//") {
+            return try getJsonElements(ruleStr: rule, body: body, baseUrl: baseUrl)
         } else {
-            return try getHtmlElements(ruleStr: ruleStr, body: body, baseUrl: baseUrl)
+            return try getHtmlElements(ruleStr: rule, body: body, baseUrl: baseUrl)
         }
     }
     
@@ -326,114 +338,373 @@ class RuleEngine {
                 return ElementContext(element: html, baseUrl: baseUrl)
             }
         } else {
-            // CSS
-            let selected = try doc.select(rule)
-            elements = selected.array().map { ElementContext(element: $0, baseUrl: baseUrl) }
+            // Legado 链式选择器：class.list.0@tag.li（@ 分段逐级选，段尾可带索引）
+            var current: [Element] = [doc]
+            for segment in rule.components(separatedBy: "@") {
+                let seg = segment.trimmingCharacters(in: .whitespaces)
+                if seg.isEmpty { continue }
+                let (selector, index, exclude) = Self.parseLegadoSegment(seg)
+                var next: [Element] = []
+                for el in current {
+                    if selector.isEmpty {
+                        next.append(el)
+                    } else if selector == "\u{1}children" {
+                        next.append(contentsOf: el.children().array())
+                    } else if let selected = try? el.select(selector) {
+                        next.append(contentsOf: selected.array())
+                    }
+                }
+                current = Self.applyIndex(next, index: index, exclude: exclude)
+                if current.isEmpty { break }
+            }
+            elements = current.map { ElementContext(element: $0, baseUrl: baseUrl) }
         }
-        
+
         if reverse { elements.reverse() }
         return elements
     }
+
+    /// Legado 选择器段 → CSS：class.a.b → .a.b、tag.li → li、id.x → #x、
+    /// text.关键词 → :containsOwn(关键词)；段尾 .0 / !0 / [0] / [-1] 是索引
+    /// （! 为排除该下标）。普通 CSS 原样返回。
+    static func parseLegadoSegment(_ segment: String)
+        -> (selector: String, index: Int?, exclude: Bool) {
+        var seg = segment.trimmingCharacters(in: .whitespaces)
+        var index: Int?
+        var exclude = false
+
+        // [n] / [-1] 后缀（但 [attr=..] 不是索引）
+        if seg.hasSuffix("]"), let open = seg.lastIndex(of: "[") {
+            let inside = String(seg[seg.index(after: open)..<seg.index(before: seg.endIndex)])
+            if let n = Int(inside) {
+                index = n
+                seg = String(seg[..<open])
+            }
+        }
+
+        if seg.hasPrefix("class.") {
+            var parts = seg.dropFirst(6).split(separator: ".").map(String.init)
+            if let last = parts.last, let n = Int(last), parts.count > 1 {
+                index = n
+                parts.removeLast()
+            }
+            if let last = parts.last, last.hasPrefix("!"),
+               let n = Int(last.dropFirst()), parts.count > 1 {
+                index = n
+                exclude = true
+                parts.removeLast()
+            }
+            return (parts.map { "." + $0 }.joined(), index, exclude)
+        }
+        if seg.hasPrefix("tag.") {
+            var rest = String(seg.dropFirst(4))
+            if let dot = rest.lastIndex(of: ".") {
+                let tail = String(rest[rest.index(after: dot)...])
+                if let n = Int(tail) {
+                    index = n
+                    rest = String(rest[..<dot])
+                } else if tail.hasPrefix("!"), let n = Int(tail.dropFirst()) {
+                    index = n
+                    exclude = true
+                    rest = String(rest[..<dot])
+                }
+            }
+            return (rest, index, exclude)
+        }
+        if seg.hasPrefix("id.") {
+            return ("#" + String(seg.dropFirst(3)), index, exclude)
+        }
+        if seg.hasPrefix("text.") {
+            return (":containsOwn(\(seg.dropFirst(5)))", index, exclude)
+        }
+        // children / children.0
+        if seg == "children" || seg.hasPrefix("children.") {
+            if seg.hasPrefix("children."),
+               let n = Int(seg.dropFirst("children.".count)) {
+                index = n
+            }
+            return ("\u{1}children", index, exclude)
+        }
+        return (seg, index, exclude)
+    }
+
+    static func applyIndex<T>(_ items: [T], index: Int?, exclude: Bool) -> [T] {
+        guard let index else { return items }
+        let i = index < 0 ? items.count + index : index
+        guard items.indices.contains(i) else { return exclude ? items : [] }
+        if exclude {
+            var copy = items
+            copy.remove(at: i)
+            return copy
+        }
+        return [items[i]]
+    }
     
-    /// 从 JSON 提取元素列表
-    private func getJsonElements(ruleStr: String, body: String) throws -> [ElementContext] {
+    /// 从 JSON 提取元素列表（$.data.list / $.data[0].list / data.list）
+    private func getJsonElements(ruleStr: String, body: String, baseUrl: String?) throws -> [ElementContext] {
         guard let data = body.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) else {
             throw RuleError.noDocument
         }
-        
-        let path = ruleStr.replacingOccurrences(of: "$.", with: "")
-        let keys = path.split(separator: ".").map { String($0) }
-        
-        var current: Any? = json
-        for key in keys {
+
+        let current = Self.jsonPathValue(ruleStr, root: json)
+        if let array = current as? [Any] {
+            return array.map { ElementContext(element: $0, baseUrl: baseUrl) }
+        }
+        if let current {
+            return [ElementContext(element: current, baseUrl: baseUrl)]
+        }
+        return []
+    }
+
+    /// 简易 JSONPath：$.a.b、a.b、$.a[0].b、$.a[*]（取全部展开一层）
+    static func jsonPathValue(_ path: String, root: Any?) -> Any? {
+        var p = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.hasPrefix("$.") { p = String(p.dropFirst(2)) }
+        else if p.hasPrefix("$") { p = String(p.dropFirst()) }
+        p = p.replacingOccurrences(of: "[*]", with: "")
+        // a[0].b → a.0.b
+        p = p.replacingOccurrences(of: "[", with: ".")
+             .replacingOccurrences(of: "]", with: "")
+        var current: Any? = root
+        for key in p.split(separator: ".").map(String.init) where !key.isEmpty {
             if let dict = current as? [String: Any] {
                 current = dict[key]
-            } else if let array = current as? [Any], let index = Int(key) {
-                current = index < array.count ? array[index] : nil
+            } else if let array = current as? [Any], let i = Int(key),
+                      array.indices.contains(i) {
+                current = array[i]
             } else {
-                break
+                return nil
             }
         }
-        
-        if let array = current as? [[String: Any]] {
-            return array.map { ElementContext(element: $0) }
-        } else if let array = current as? [Any] {
-            return array.map { ElementContext(element: $0) }
-        }
-        
-        return []
+        return current
     }
     
     // MARK: - 在元素上下文中提取字符串
     
     /// 从单个元素中提取字符串（用于从列表项中提取书名、作者等）
+    /// 支持 Legado 常用语法：&& / ||、规则##正则##替换、@js:/<js>、
+    /// {{@@规则}} / {{$.字段}} / {{JS}} 模板、@css:/@xpath:/@json: 前缀、
+    /// class./tag./id./text. 链式选择器（class.a@tag.span@text）。
     func getString(ruleStr: String?, elementContext: ElementContext, baseUrl: String? = nil) -> String {
-        guard let ruleStr = ruleStr, !ruleStr.isEmpty else { return "" }
-        
-        // 支持 && 连接（串联多个规则结果）
-        if ruleStr.contains("&&") {
-            let parts = ruleStr.components(separatedBy: "&&")
-            return parts.compactMap { getString(ruleStr: $0.trimmingCharacters(in: .whitespaces), elementContext: elementContext, baseUrl: baseUrl) }
-                       .filter { !$0.isEmpty }
-                       .joined(separator: "\n")
+        guard let rawRule = ruleStr else { return "" }
+        var rule = rawRule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rule.isEmpty else { return "" }
+        let base = baseUrl ?? elementContext.baseUrl
+
+        // 规则##正则##替换（替换可空，末尾可带 $1 引用）
+        var replacePattern: String?
+        var replaceWith = ""
+        if let range = rule.range(of: "##") {
+            let tail = String(rule[range.upperBound...])
+            rule = String(rule[..<range.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = tail.components(separatedBy: "##")
+            replacePattern = parts.first
+            replaceWith = parts.count > 1 ? parts[1] : ""
         }
-        
-        // 支持 || 连接（取第一个非空结果）
-        if ruleStr.contains("||") {
-            let parts = ruleStr.components(separatedBy: "||")
-            for part in parts {
-                let result = getString(ruleStr: part.trimmingCharacters(in: .whitespaces), elementContext: elementContext, baseUrl: baseUrl)
-                if !result.isEmpty { return result }
+
+        let result = getStringInner(rule: rule, elementContext: elementContext, baseUrl: base)
+
+        if let pattern = replacePattern, !pattern.isEmpty,
+           let regex = try? NSRegularExpression(pattern: pattern) {
+            return regex.stringByReplacingMatches(
+                in: result, range: NSRange(result.startIndex..., in: result),
+                withTemplate: replaceWith)
+        }
+        return result
+    }
+
+    private func getStringInner(rule: String, elementContext: ElementContext,
+                                baseUrl: String?) -> String {
+        // && 串联 / || 取第一个非空（模板/JS 内部的 && 不在此拆）
+        if !rule.contains("{{"), !rule.hasPrefix("@js:"), !rule.hasPrefix("<js>") {
+            if rule.contains("&&") {
+                return rule.components(separatedBy: "&&")
+                    .map { getString(ruleStr: $0, elementContext: elementContext, baseUrl: baseUrl) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
             }
-            return ""
+            if rule.contains("||") {
+                for part in rule.components(separatedBy: "||") {
+                    let r = getString(ruleStr: part, elementContext: elementContext, baseUrl: baseUrl)
+                    if !r.isEmpty { return r }
+                }
+                return ""
+            }
         }
-        
+
+        // @js: / <js>...</js>：result 为元素 HTML（JSON 元素为 JSON 文本）
+        if rule.hasPrefix("@js:") || rule.hasPrefix("<js>") {
+            let js = rule.hasPrefix("@js:")
+                ? String(rule.dropFirst(4))
+                : rule.replacingOccurrences(of: "<js>", with: "")
+                      .replacingOccurrences(of: "</js>", with: "")
+            return Self.evalJS(js, elementContext: elementContext, baseUrl: baseUrl)
+        }
+
+        // {{...}} 模板
+        if rule.contains("{{") {
+            return evalTemplate(rule, elementContext: elementContext, baseUrl: baseUrl)
+        }
+
+        var r = rule
+        let lower = r.lowercased()
+        for prefix in ["@css:", "@json:"] where lower.hasPrefix(prefix) {
+            r = String(r.dropFirst(prefix.count))
+            break
+        }
+        if lower.hasPrefix("@xpath:") {
+            r = String(r.dropFirst("@xpath:".count))
+        }
+
         do {
             if let element = elementContext.element as? Element {
-                return try getStringFromElement(ruleStr: ruleStr, element: element, baseUrl: baseUrl)
-            } else if let dict = elementContext.element as? [String: Any] {
-                return getStringFromJson(ruleStr: ruleStr, json: dict)
+                if r.hasPrefix("//") {
+                    let html = (try? element.outerHtml()) ?? ""
+                    return Self.xpathString(rule: r, html: html)
+                }
+                return try getStringFromElement(ruleStr: r, element: element, baseUrl: baseUrl)
+            } else if elementContext.element is [String: Any]
+                        || elementContext.element is [Any] {
+                return getStringFromJson(ruleStr: r, json: elementContext.element)
             } else if let html = elementContext.element as? String {
-                let context = ExecutionContext()
-                context.document = try SwiftSoup.parse(html)
-                context.baseURL = baseUrl.flatMap { URL(string: $0) }
-                let result = try executeSingle(rule: ruleStr, context: context)
-                return result.string ?? ""
+                if r.hasPrefix("//") {
+                    return Self.xpathString(rule: r, html: html)
+                }
+                // XPath 列表项是 HTML 片段：解析后按元素规则提取
+                let doc = try SwiftSoup.parse(html)
+                if let baseUrl { try? doc.setBaseUri(baseUrl) }
+                return try getStringFromElement(ruleStr: r, element: doc, baseUrl: baseUrl)
             }
         } catch {
-            print("getString 错误 [\(ruleStr)]: \(error)")
+            print("getString 错误 [\(rule)]: \(error)")
         }
-        
         return ""
+    }
+
+    private static func xpathString(rule: String, html: String) -> String {
+        guard let doc = try? HTML(html: html, encoding: .utf8) else { return "" }
+        // //a/@href 形式取属性，其余取文本
+        if let atRange = rule.range(of: "/@", options: .backwards) {
+            let xpath = String(rule[..<atRange.lowerBound])
+            let attr = String(rule[atRange.upperBound...])
+            return Array(doc.xpath(xpath)).first?[attr] ?? ""
+        }
+        return Array(doc.xpath(rule)).first?.text ?? ""
+    }
+
+    private static func elementText(_ elementContext: ElementContext) -> String {
+        if let el = elementContext.element as? Element {
+            return (try? el.outerHtml()) ?? ""
+        }
+        if let s = elementContext.element as? String { return s }
+        if let data = try? JSONSerialization.data(withJSONObject: elementContext.element),
+           let s = String(data: data, encoding: .utf8) { return s }
+        return ""
+    }
+
+    private static func evalJS(_ js: String, elementContext: ElementContext,
+                               baseUrl: String?) -> String {
+        guard let ctx = JSContext() else { return "" }
+        let resultText = elementText(elementContext)
+        ctx.setObject(resultText, forKeyedSubscript: "result" as NSString)
+        ctx.setObject(baseUrl ?? "", forKeyedSubscript: "baseUrl" as NSString)
+        if elementContext.element is [String: Any] || elementContext.element is [Any] {
+            ctx.evaluateScript("var $ = \(resultText.isEmpty ? "null" : resultText);")
+        }
+        // java.* 最小桩，避免脚本因未定义对象整段失败
+        ctx.evaluateScript("""
+        var java = {
+          log: function() {}, toast: function() {},
+          put: function(k, v) { return v; }, get: function() { return ""; },
+          ajax: function() { return ""; }, getString: function() { return ""; }
+        };
+        """)
+        let value = ctx.evaluateScript(js)
+        if let value, !value.isUndefined, !value.isNull {
+            let s = value.toString() ?? ""
+            if s != "undefined" { return s }
+        }
+        if let r = ctx.objectForKeyedSubscript("result"), !r.isUndefined {
+            let s = r.toString() ?? ""
+            return s == resultText ? "" : s
+        }
+        return ""
+    }
+
+    private func evalTemplate(_ rule: String, elementContext: ElementContext,
+                              baseUrl: String?) -> String {
+        var output = ""
+        var rest = rule[...]
+        while let open = rest.range(of: "{{") {
+            output += rest[..<open.lowerBound]
+            guard let close = rest.range(of: "}}", range: open.upperBound..<rest.endIndex) else {
+                output += rest[open.lowerBound...]
+                rest = rest[rest.endIndex...]
+                break
+            }
+            let expr = String(rest[open.upperBound..<close.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if expr.hasPrefix("@@") {
+                output += getString(ruleStr: String(expr.dropFirst(2)),
+                                    elementContext: elementContext, baseUrl: baseUrl)
+            } else if expr.hasPrefix("$.") {
+                output += getStringFromJson(ruleStr: expr, json: elementContext.element)
+            } else if expr.hasPrefix("@") {
+                output += getString(ruleStr: String(expr.dropFirst()),
+                                    elementContext: elementContext, baseUrl: baseUrl)
+            } else {
+                output += Self.evalJS(expr, elementContext: elementContext, baseUrl: baseUrl)
+            }
+            rest = rest[close.upperBound...]
+        }
+        output += rest
+        return output
     }
     
     /// 从 SwiftSoup Element 中提取字符串
+    /// Legado 链式：class.a@tag.span@text / tag.a.0@href / @href（当前元素属性）
+    /// 末段若是已知属性名（text/href/src/html/ownText/abs:href 等）按属性取，
+    /// 否则整段都是选择器、默认取 text。
     private func getStringFromElement(ruleStr: String, element: Element, baseUrl: String?) throws -> String {
-        // 解析 CSS 选择器和属性
-        var rule = ruleStr
+        let knownAttrs: Set<String> = ["text", "owntext", "textnodes", "html",
+                                       "innerhtml", "outerhtml", "all", "href",
+                                       "src", "data-src", "poster"]
+        var segments = ruleStr.components(separatedBy: "@")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
         var attr = "text"
-        
-        // 检查 @attr 后缀
-        if let atRange = rule.range(of: "@", options: .backwards) {
-            let possibleAttr = String(rule[atRange.upperBound...])
-            // 确保不是 CSS 选择器中的 @ 符号
-            if !possibleAttr.contains(" ") && !possibleAttr.contains(".") {
-                attr = possibleAttr
-                rule = String(rule[..<atRange.lowerBound])
+        if let last = segments.last {
+            let lowerLast = last.lowercased()
+            if knownAttrs.contains(lowerLast) || lowerLast.hasPrefix("abs:") {
+                attr = last
+                segments.removeLast()
+            } else if segments.count > 1, !last.contains(" "), !last.contains("."),
+                      !last.contains("("), !last.contains("[") {
+                // tag.img@data-original 这类自定义属性名
+                attr = last
+                segments.removeLast()
             }
         }
-        
-        // 空选择器直接从当前元素取
-        if rule.isEmpty {
-            return try extractAttr(element: element, attr: attr, baseUrl: baseUrl)
+
+        var current: [Element] = [element]
+        for segment in segments where !segment.isEmpty {
+            let (selector, index, exclude) = Self.parseLegadoSegment(segment)
+            var next: [Element] = []
+            for el in current {
+                if selector.isEmpty {
+                    next.append(el)
+                } else if selector == "\u{1}children" {
+                    next.append(contentsOf: el.children().array())
+                } else if let selected = try? el.select(selector) {
+                    next.append(contentsOf: selected.array())
+                }
+            }
+            current = Self.applyIndex(next, index: index, exclude: exclude)
+            if current.isEmpty { return "" }
         }
-        
-        // 执行选择器
-        guard let found = try element.select(rule).first() else {
-            return ""
-        }
-        
+
+        guard let found = current.first else { return "" }
         return try extractAttr(element: found, attr: attr, baseUrl: baseUrl)
     }
     
@@ -442,51 +713,37 @@ class RuleEngine {
         switch attr.lowercased() {
         case "text":
             return try element.text()
+        case "owntext":
+            return element.ownText()
         case "textnodes":
             return element.textNodes().map { $0.text() }.joined(separator: "\n")
         case "html", "innerhtml":
             return try element.html()
-        case "outerhtml":
+        case "outerhtml", "all":
             return try element.outerHtml()
-        case "href":
-            let href = try element.attr("href")
-            return resolveUrl(href, baseUrl: baseUrl)
-        case "src":
-            let src = try element.attr("src")
-            return resolveUrl(src, baseUrl: baseUrl)
-        case "abs:href":
-            return try element.attr("abs:href")
-        case "abs:src":
-            return try element.attr("abs:src")
+        case "href", "src", "data-src", "poster":
+            return resolveUrl(try element.attr(attr.lowercased()), baseUrl: baseUrl)
         default:
+            if attr.lowercased().hasPrefix("abs:") {
+                let name = String(attr.dropFirst(4))
+                let value = try element.attr(name)
+                return resolveUrl(value, baseUrl: baseUrl)
+            }
             return try element.attr(attr)
         }
     }
-    
-    /// 从 JSON 字典中提取字符串
-    private func getStringFromJson(ruleStr: String, json: [String: Any]) -> String {
-        let path = ruleStr.replacingOccurrences(of: "$.", with: "")
-        let keys = path.split(separator: ".").map { String($0) }
-        
-        var current: Any? = json
-        for key in keys {
-            if let dict = current as? [String: Any] {
-                current = dict[key]
-            } else {
-                return ""
-            }
-        }
-        
-        if let str = current as? String { return str }
-        if let num = current as? NSNumber { return num.stringValue }
+
+    /// 从 JSON 元素中提取字符串（$.a.b[0] / a.b / 纯字段名）
+    private func getStringFromJson(ruleStr: String, json: Any) -> String {
+        let value = Self.jsonPathValue(ruleStr, root: json)
+        if let str = value as? String { return str }
+        if let num = value as? NSNumber { return num.stringValue }
         return ""
     }
-    
-    /// 解析相对 URL
+
+    /// 解析相对 URL（含协议相对 //）
     private func resolveUrl(_ url: String, baseUrl: String?) -> String {
-        if url.hasPrefix("http") { return url }
-        guard let base = baseUrl, let baseURL = URL(string: base) else { return url }
-        return URL(string: url, relativeTo: baseURL)?.absoluteString ?? url
+        AnalyzeUrl.resolveRelative(url, baseUrl: baseUrl)
     }
     
     // MARK: - 获取字符串列表

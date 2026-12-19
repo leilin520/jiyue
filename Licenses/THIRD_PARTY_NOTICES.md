@@ -1,52 +1,34 @@
 # 第三方许可
 
-小浣熊阅读（项目仓库：<https://github.com/Aminark/legado-ios>）由 Aminark 维护。本项目的新增与修改部分以 GNU GPL v3 提供；第三方材料保留其原版权与适用许可。根目录 [LICENSE](LICENSE) 是完整 GPL v3 文本。
+己阅 v3（jiyue）是基于 oilycn/legado-ios 二创的 Gnoix 插件，非官方版。上游作者 chrn11，项目仓库：<https://github.com/oilycn/legado-ios>，许可为 GNU General Public License v3（GPL-3.0）；本插件整体按 GPL-3.0 分发，完整文本见 [LICENSE-GPL-3.0.txt](LICENSE-GPL-3.0.txt)。分发编译产物时须同时提供对应源码与本许可说明。第三方材料保留其原版权与适用许可。
 
-## 阅读 Legado
+## oilycn/legado-ios（上游）
 
-- 项目：<https://github.com/LegadoTeam/legado>。
-- 许可：GNU General Public License v3，完整文本见 [Legado-LICENSE.txt](App/Resources/Legado-LICENSE.txt)。
-- 材料：部分业务模块、默认 TXT 目录规则 [txtTocRule.json](App/Resources/txtTocRule.json) 和用于旧版数据迁移的 [retiredHttpTTS.json](App/Resources/retiredHttpTTS.json)。两份配置源自 `app/src/main/assets/defaultData/`，原作者署名保留在配置中。
+- 项目：<https://github.com/oilycn/legado-ios>，作者 chrn11。
+- 许可：GPL-3.0，完整文本见 [LICENSE-GPL-3.0.txt](LICENSE-GPL-3.0.txt)；Legado 相关许可见 [Legado-LICENSE.txt](Legado-LICENSE.txt)。
+- 材料：阅读器主体代码（书架、发现、订阅、搜索、阅读、听书、书源规则引擎等），经插件化改造后并入本插件 Sources/。
 
-## 离线中文语音
-
-- [sherpa-onnx 2.0.3](https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.3)（Apache-2.0）和 [ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT）用于设备上的语音合成。
-- [MeloTTS 中文模型](https://huggingface.co/csukuangfj/vits-melo-tts-zh_en)（MIT，Copyright 2024 MyShell.ai）由用户在 App 内下载，模型许可证随模型一并保存。
-- 许可文本见 [OfflineTTS-LICENSE.txt](App/Resources/OfflineTTS-LICENSE.txt)。
-
-## MsEdgeTTS
-
-- [MsEdgeTTS 2.1.1](https://github.com/Migushthe2nd/MsEdgeTTS) 的 `SecMsGec.js` 原样用于 Edge 在线朗读连接。许可见 [MsEdgeTTS-LICENSE.txt](App/Resources/MsEdgeTTS-LICENSE.txt)。
-- 版权归 Legado 原作者及其贡献者。Aminark 于 2026-10-13 起修改应用品牌、界面与公开文档；后续修改日期和内容见 [CHANGELOG](CHANGELOG.md) 与 Git 历史。
-
-## SwiftSoup
+## SwiftSoup（源码并入）
 
 - 项目：<https://github.com/scinfu/SwiftSoup>。
-- 用途：HTML 与 CSS 解析。
-- 许可：MIT，完整版权及许可见 [SwiftSoup-LICENSE.txt](App/Resources/SwiftSoup-LICENSE.txt)。
+- 用途：HTML 与 CSS 解析。源码并入本体（Sources/VendorSwiftSoup/），不静态链接，避免与宿主/其他插件重复 ObjC 类闪退。
+- 许可：MIT，完整版权及许可见 [SwiftSoup-LICENSE.txt](SwiftSoup-LICENSE.txt)。
 
-## Kanna
+## Kanna（源码并入）
 
 - 项目：<https://github.com/tid-kijyun/Kanna>。
-- 用途：XPath 解析。
-- 许可：MIT，完整版权及许可见 [Kanna-LICENSE.txt](App/Resources/Kanna-LICENSE.txt)。
+- 用途：XPath 解析，底层用 iOS SDK 自带 libxml2。源码并入本体（Sources/VendorKanna/），不静态链接。
+- 许可：MIT，完整版权及许可见 [Kanna-LICENSE.txt](Kanna-LICENSE.txt)。
 
-## ZIPFoundation
+## ZIPFoundation（源码并入）
 
-- 项目：<https://github.com/weichsel/ZIPFoundation>，固定版本 `0.9.20`；iOS 工程使用 [Vendor/LegadoZIPFoundation](Vendor/LegadoZIPFoundation/README.md) 中的原版源码，避免与 Readium 的异步 ZIP 分支产生 SwiftPM 包标识冲突。
-- 用途：按需读取 EPUB ZIP 容器与校验资源 CRC。
-- 许可：MIT，完整版权及许可见 [ZIPFoundation-LICENSE.txt](App/Resources/ZIPFoundation-LICENSE.txt)。
+- 项目：<https://github.com/weichsel/ZIPFoundation>。
+- 用途：EPUB ZIP 容器读取等。源码并入本体（Sources/VendorZIPFoundation/），不静态链接。
+- 许可：MIT，完整版权及许可见 [ZIPFoundation-LICENSE.txt](ZIPFoundation-LICENSE.txt)。
 
-## Readium EPUB 阅读组件
+## Kingfisher（只链接，不引用符号）
 
-- 项目：<https://github.com/readium/swift-toolkit>，固定版本 `3.11.1`，兼容 iOS 15。
-- 用途：渲染 EPUB 的 XHTML/CSS、SVG、内嵌插图、表格、目录与阅读位置。
-- 许可：BSD-3-Clause。随 App 使用的 Zip、Readium Fuzi、Readium ZIPFoundation、CryptoSwift、DifferenceKit 的完整版权及许可一并收录在 [Readium-LICENSE.txt](App/Resources/Readium-LICENSE.txt)，可在 App「关于 → 开源许可」中查看。
-- 随阅读组件分发的 OpenDyslexic、iA Writer Duospace、AccessibleDfA 字体保留原始资源，版权及许可说明一并收录在上述许可文件中。
-- iOS 依赖版本和来源由 Xcode 工程内的 `Package.resolved` 锁定；未使用 Readium LCP 或云端解密服务。
-
-## 测试数据与演示内容
-
-测试中的规则样本仅用于兼容验证，不打包为 App 默认书源。具体说明见 [测试样本说明](Tests/LegadoCoreTests/Fixtures/README.md)。演示模式使用虚构书籍元数据和项目内演示文本；发布截图不使用个人书架、登录信息或付费章节。
+- 项目：<https://github.com/onevcat/Kingfisher>（MIT）。
+- 用途：仅为满足 GnoixPluginKit 契约而链接；插件代码不引用 Kingfisher 符号（宿主 PluginKit 未导出其符号，直接引用会导致 dlopen 失败）。
 
 第三方材料继续遵循其各自许可。GPL 覆盖软件的使用和分发，不提供第三方网站、书籍、封面或服务的内容授权。

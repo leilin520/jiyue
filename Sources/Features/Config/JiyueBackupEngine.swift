@@ -321,6 +321,21 @@ enum JiyueBackupEngine {
 
     // MARK: 导出字典（安卓字段名）
 
+    /// Optional 值省略 nil 键再入字典：直接把 String?/Any? 赋给 [String: Any] 下标
+    /// 会存入装箱 Optional，JSONSerialization 抛 Invalid type in JSON write，导出必失败。
+    /// 注意 String? 传给 Any? 参数仍可能被装箱成 .some(nil)，光 if let 挡不住，
+    /// 故再用 Mirror 解一层 Optional：nil 省略键，非 nil 存解包后的原值。
+    private static func set(_ dict: inout [String: Any], _ key: String, _ value: Any?) {
+        guard let value = value else { return }
+        let mirror = Mirror(reflecting: value)
+        if mirror.displayStyle == .optional {
+            guard let unwrapped = mirror.children.first?.value else { return }
+            dict[key] = unwrapped
+        } else {
+            dict[key] = value
+        }
+    }
+
     private static func bookDict(_ book: Book, includeLoginInfo: Bool) -> [String: Any] {
         var dict: [String: Any] = [
             "bookUrl": book.bookUrl, "tocUrl": book.tocUrl,
@@ -337,20 +352,20 @@ enum JiyueBackupEngine {
             "originOrder": book.originOrder, "group": book.group,
             "type": book.type, "syncTime": book.syncTime
         ]
-        dict["kind"] = book.kind
-        dict["coverUrl"] = book.coverUrl
-        dict["customCoverUrl"] = book.customCoverUrl
-        dict["intro"] = book.intro
-        dict["customIntro"] = book.customIntro
-        dict["latestChapterTitle"] = book.latestChapterTitle
-        dict["durChapterTitle"] = book.durChapterTitle
-        dict["customTag"] = book.customTag
-        dict["wordCount"] = book.wordCount
-        dict["charset"] = book.charset
-        if includeLoginInfo { dict["variable"] = book.variable }
+        set(&dict, "kind", book.kind)
+        set(&dict, "coverUrl", book.coverUrl)
+        set(&dict, "customCoverUrl", book.customCoverUrl)
+        set(&dict, "intro", book.intro)
+        set(&dict, "customIntro", book.customIntro)
+        set(&dict, "latestChapterTitle", book.latestChapterTitle)
+        set(&dict, "durChapterTitle", book.durChapterTitle)
+        set(&dict, "customTag", book.customTag)
+        set(&dict, "wordCount", book.wordCount)
+        set(&dict, "charset", book.charset)
+        if includeLoginInfo { set(&dict, "variable", book.variable) }
         if let data = book.readConfigData,
            let config = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            dict["readConfig"] = config
+            set(&dict, "readConfig", config)
         }
         return dict
     }
@@ -368,27 +383,27 @@ enum JiyueBackupEngine {
             "respondTime": source.respondTime,
             "weight": source.weight
         ]
-        dict["bookSourceGroup"] = source.bookSourceGroup
-        dict["bookUrlPattern"] = source.bookUrlPattern
-        dict["concurrentRate"] = source.concurrentRate
-        dict["header"] = includeLoginInfo ? source.header : strippedHeader(source.header)
-        dict["loginUrl"] = source.loginUrl
-        dict["loginUi"] = source.loginUi
-        dict["loginCheckJs"] = source.loginCheckJs
-        dict["coverDecodeJs"] = source.coverDecodeJs
-        dict["jsLib"] = source.jsLib
-        dict["bookSourceComment"] = source.bookSourceComment
-        dict["variableComment"] = source.variableComment
-        dict["exploreUrl"] = source.exploreUrl
-        dict["exploreScreen"] = source.exploreScreen
-        dict["searchUrl"] = source.searchUrl
-        if includeLoginInfo { dict["variable"] = source.variable }
-        dict["ruleSearch"] = jsonObject(source.ruleSearchData)
-        dict["ruleExplore"] = jsonObject(source.ruleExploreData)
-        dict["ruleBookInfo"] = jsonObject(source.ruleBookInfoData)
-        dict["ruleToc"] = jsonObject(source.ruleTocData)
-        dict["ruleContent"] = jsonObject(source.ruleContentData)
-        dict["ruleReview"] = jsonObject(source.ruleReviewData)
+        set(&dict, "bookSourceGroup", source.bookSourceGroup)
+        set(&dict, "bookUrlPattern", source.bookUrlPattern)
+        set(&dict, "concurrentRate", source.concurrentRate)
+        set(&dict, "header", includeLoginInfo ? source.header : strippedHeader(source.header))
+        set(&dict, "loginUrl", source.loginUrl)
+        set(&dict, "loginUi", source.loginUi)
+        set(&dict, "loginCheckJs", source.loginCheckJs)
+        set(&dict, "coverDecodeJs", source.coverDecodeJs)
+        set(&dict, "jsLib", source.jsLib)
+        set(&dict, "bookSourceComment", source.bookSourceComment)
+        set(&dict, "variableComment", source.variableComment)
+        set(&dict, "exploreUrl", source.exploreUrl)
+        set(&dict, "exploreScreen", source.exploreScreen)
+        set(&dict, "searchUrl", source.searchUrl)
+        if includeLoginInfo { set(&dict, "variable", source.variable) }
+        set(&dict, "ruleSearch", jsonObject(source.ruleSearchData))
+        set(&dict, "ruleExplore", jsonObject(source.ruleExploreData))
+        set(&dict, "ruleBookInfo", jsonObject(source.ruleBookInfoData))
+        set(&dict, "ruleToc", jsonObject(source.ruleTocData))
+        set(&dict, "ruleContent", jsonObject(source.ruleContentData))
+        set(&dict, "ruleReview", jsonObject(source.ruleReviewData))
         return dict
     }
 
@@ -429,7 +444,7 @@ enum JiyueBackupEngine {
             "groupId": group.groupId, "groupName": group.groupName,
             "order": group.order, "enableRefresh": group.enableRefresh, "show": group.show
         ]
-        dict["cover"] = group.cover
+        set(&dict, "cover", group.cover)
         return dict
     }
 
@@ -451,12 +466,12 @@ enum JiyueBackupEngine {
             "id": tts.id, "name": tts.name, "url": tts.url,
             "enabled": tts.enabled, "order": tts.order
         ]
-        dict["header"] = tts.header
-        dict["loginUrl"] = tts.loginUrl
-        dict["loginUi"] = tts.loginUi
-        dict["loginCheckJs"] = tts.loginCheckJs
-        dict["contentType"] = tts.contentType
-        dict["concurrentRate"] = tts.concurrentRate
+        set(&dict, "header", tts.header)
+        set(&dict, "loginUrl", tts.loginUrl)
+        set(&dict, "loginUi", tts.loginUi)
+        set(&dict, "loginCheckJs", tts.loginCheckJs)
+        set(&dict, "contentType", tts.contentType)
+        set(&dict, "concurrentRate", tts.concurrentRate)
         return dict
     }
 

@@ -25,12 +25,9 @@ struct SettingsLegacyView: View {
                 }
 
                 Section(header: Text("数据")) {
+                    // 设置备份 / 数据迁移都在「数据」页内，外层不再重复放入口
                     NavigationLink("数据") {
                         DataSettingsView()
-                    }
-
-                    NavigationLink("设置备份") {
-                        BackupRestoreView()
                     }
 
                     NavigationLink("清理缓存") {

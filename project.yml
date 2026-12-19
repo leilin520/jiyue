@@ -1,10 +1,10 @@
-# 己阅 v2（jiyue）— 基于 Aminark/legado-ios（GPL-3.0）二创的 Gnoix 插件
+# 己阅 v3（jiyue）— 基于 oilycn/legado-ios（GPL-3.0）二创的 Gnoix 插件
 # 关键设置（实测踩坑结论，不要改）：
 # - GnoixPluginKit 必须 BUILD_LIBRARY_FOR_DISTRIBUTION=YES，否则 dlopen 符号找不到。
 # - 插件 target 必须显式 info.path 给 Info.plist。
 # - SwiftSoup/Kanna/ZIPFoundation 源码并入本体，绝不静态链接（重复 ObjC 类闪退）。
 # - Kingfisher 只链接满足 PluginKit 契约，代码绝不引用其符号。
-# - Kanna 需要 libxml2 模块映射（Modules/libxml2）+ -lxml2。
+# - Kanna 用 SDK 自带 libxml2：HEADER_SEARCH_PATHS 指向 $(SDKROOT)/usr/include/libxml2 + -lxml2（无 Modules/libxml2 模块映射）。
 
 name: Jiyue
 

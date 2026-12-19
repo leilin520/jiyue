@@ -30,46 +30,80 @@ struct WebChapter {
     var isVip: Bool = false
 }
 
+/// 书源字段快照：在主线程（CoreData 上下文所在队列）从 BookSource 拷出，
+/// 并发搜索/发现的子任务只用快照，不跨线程碰 NSManagedObject。
+struct WebSourceSnapshot {
+    var sourceId: UUID
+    var url: String
+    var name: String
+    var header: String?
+    var variable: String?
+    var searchUrl: String?
+    var exploreUrl: String?
+    var searchRule: BookSource.SearchRule?
+    var exploreRule: BookSource.ExploreRule?
+
+    init(source: BookSource) {
+        sourceId = source.sourceId
+        url = source.bookSourceUrl
+        name = source.bookSourceName
+        header = source.header
+        variable = source.variable
+        searchUrl = source.searchUrl
+        exploreUrl = source.exploreUrl
+        searchRule = source.getSearchRule()
+        exploreRule = source.getExploreRule()
+    }
+}
+
 /// WebBook 核心操作类
 class WebBook {
-    
+
     private static let ruleEngine = RuleEngine()
-    
+
     // MARK: - 搜索
-    
+
     /// 在指定书源中搜索书籍
     static func searchBook(
         source: BookSource,
         key: String,
         page: Int = 1
     ) async throws -> [SearchBookResult] {
-        guard let searchUrl = source.searchUrl, !searchUrl.isEmpty else {
+        try await searchBook(snapshot: WebSourceSnapshot(source: source),
+                             key: key, page: page)
+    }
+
+    static func searchBook(
+        snapshot: WebSourceSnapshot,
+        key: String,
+        page: Int = 1,
+        timeout: TimeInterval = 15
+    ) async throws -> [SearchBookResult] {
+        guard let searchUrl = snapshot.searchUrl, !searchUrl.isEmpty else {
             throw WebBookError.noSearchUrl
         }
-        
-        // 1. 构建搜索 URL
+        guard let searchRule = snapshot.searchRule,
+              let bookList = searchRule.bookList, !bookList.isEmpty else {
+            throw WebBookError.noRule("搜索规则")
+        }
+
         let analyzedUrl = AnalyzeUrl.analyze(
             ruleUrl: searchUrl,
             key: key,
             page: page,
-            baseUrl: source.bookSourceUrl,
-            source: source
+            baseUrl: snapshot.url,
+            sourceHeader: snapshot.header,
+            sourceVariable: snapshot.variable
         )
-        
-        // 2. 发起请求
-        let (body, redirectUrl) = try await AnalyzeUrl.getResponseBody(analyzedUrl: analyzedUrl)
-        
+        let (body, redirectUrl) = try await AnalyzeUrl.getResponseBody(
+            analyzedUrl: analyzedUrl, timeout: timeout)
         guard !body.isEmpty else {
             throw WebBookError.emptyResponse
         }
-        
-        // 3. 解析搜索结果
-        guard let searchRule = source.getSearchRule() else {
-            throw WebBookError.noRule("搜索规则")
-        }
-        
+
         return try parseBookList(
-            source: source,
+            sourceUrl: snapshot.url,
+            sourceName: snapshot.name,
             body: body,
             baseUrl: redirectUrl,
             bookListRule: searchRule.bookList,
@@ -80,6 +114,50 @@ class WebBook {
             introRule: searchRule.intro,
             lastChapterRule: searchRule.lastChapter,
             wordCountRule: searchRule.wordCount
+        )
+    }
+
+    // MARK: - 发现
+
+    /// 加载一个发现分类的书单。ruleUrl 是 exploreUrl 解析出的单个分类 URL
+    /// （可相对、可带 {{page}}、可带 ,{"method":"POST"} 配置）。
+    static func exploreBook(
+        snapshot: WebSourceSnapshot,
+        ruleUrl: String,
+        page: Int = 1,
+        timeout: TimeInterval = 20
+    ) async throws -> [SearchBookResult] {
+        guard let exploreRule = snapshot.exploreRule,
+              let exploreList = exploreRule.exploreList, !exploreList.isEmpty else {
+            throw WebBookError.noRule("发现规则")
+        }
+
+        let analyzedUrl = AnalyzeUrl.analyze(
+            ruleUrl: ruleUrl,
+            page: page,
+            baseUrl: snapshot.url,
+            sourceHeader: snapshot.header,
+            sourceVariable: snapshot.variable
+        )
+        let (body, redirectUrl) = try await AnalyzeUrl.getResponseBody(
+            analyzedUrl: analyzedUrl, timeout: timeout)
+        guard !body.isEmpty else {
+            throw WebBookError.emptyResponse
+        }
+
+        return try parseBookList(
+            sourceUrl: snapshot.url,
+            sourceName: snapshot.name,
+            body: body,
+            baseUrl: redirectUrl,
+            bookListRule: exploreRule.exploreList,
+            nameRule: exploreRule.name,
+            authorRule: exploreRule.author,
+            bookUrlRule: exploreRule.bookUrl,
+            coverUrlRule: exploreRule.coverUrl,
+            introRule: exploreRule.intro,
+            lastChapterRule: exploreRule.lastChapter,
+            wordCountRule: nil
         )
     }
     
@@ -358,7 +436,8 @@ class WebBook {
     
     /// 从 HTML/JSON 中解析书籍列表（搜索结果/发现列表通用）
     private static func parseBookList(
-        source: BookSource,
+        sourceUrl: String,
+        sourceName: String,
         body: String,
         baseUrl: String,
         bookListRule: String?,
@@ -375,29 +454,49 @@ class WebBook {
             body: body,
             baseUrl: baseUrl
         )
-        
+
         var books: [SearchBookResult] = []
-        
+
         for elementCtx in elements {
             var book = SearchBookResult()
-            book.sourceUrl = source.bookSourceUrl
-            book.sourceName = source.bookSourceName
-            
+            book.sourceUrl = sourceUrl
+            book.sourceName = sourceName
+
             book.name = ruleEngine.getString(ruleStr: nameRule, elementContext: elementCtx, baseUrl: baseUrl)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             book.author = ruleEngine.getString(ruleStr: authorRule, elementContext: elementCtx, baseUrl: baseUrl)
-            book.bookUrl = ruleEngine.getString(ruleStr: bookUrlRule, elementContext: elementCtx, baseUrl: baseUrl)
-            book.coverUrl = ruleEngine.getString(ruleStr: coverUrlRule, elementContext: elementCtx, baseUrl: baseUrl)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // JSON 规则取出的 bookUrl/coverUrl 常是相对路径，这里统一绝对化；
+            // 带 ,{...} 配置后缀的只绝对化 URL 部分，后缀保留给后续请求/封面加载
+            book.bookUrl = absolutize(
+                ruleEngine.getString(ruleStr: bookUrlRule, elementContext: elementCtx, baseUrl: baseUrl),
+                baseUrl: baseUrl)
+            let cover = absolutize(
+                ruleEngine.getString(ruleStr: coverUrlRule, elementContext: elementCtx, baseUrl: baseUrl),
+                baseUrl: baseUrl)
+            book.coverUrl = cover.isEmpty ? nil : cover
             book.intro = ruleEngine.getString(ruleStr: introRule, elementContext: elementCtx, baseUrl: baseUrl)
             book.lastChapter = ruleEngine.getString(ruleStr: lastChapterRule, elementContext: elementCtx, baseUrl: baseUrl)
             book.wordCount = ruleEngine.getString(ruleStr: wordCountRule, elementContext: elementCtx, baseUrl: baseUrl)
-            
+
             // 过滤无效结果
             if !book.name.isEmpty && !book.bookUrl.isEmpty {
                 books.append(book)
             }
         }
-        
+
         return books
+    }
+
+    private static func absolutize(_ raw: String, baseUrl: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        if let range = trimmed.range(of: ",{") {
+            let urlPart = String(trimmed[..<range.lowerBound])
+            let suffix = String(trimmed[range.lowerBound...])
+            return AnalyzeUrl.resolveRelative(urlPart, baseUrl: baseUrl) + suffix
+        }
+        return AnalyzeUrl.resolveRelative(trimmed, baseUrl: baseUrl)
     }
     
     // MARK: - 替换正则

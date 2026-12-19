@@ -8,6 +8,37 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// 顶栏右上角按钮（按当前页切换）：顶栏在 JiyueRootView（JiyueModule.swift），
+/// 书架/发现/订阅三页各自把自己的按钮注册进来，顶栏只显示与当前页匹配的那组。
+/// 页下标：0 书架 / 1 发现 / 2 订阅。注册走异步，避免在视图更新中发布变更；
+/// 带页下标校验，快速切页时旧页的迟到注册不会串到新页上。
+@MainActor
+final class JiyueTopBarState: ObservableObject {
+    static let shared = JiyueTopBarState()
+    @Published private(set) var trailingPage: Int = -1
+    @Published private(set) var trailing: AnyView?
+
+    func register(page: Int, trailing: AnyView) {
+        Task { @MainActor in
+            self.trailingPage = page
+            self.trailing = trailing
+        }
+    }
+}
+
+/// 墓碑模式：当前页是否激活。非当前页冻结（不刷新、不跑网络任务），
+/// 但视图保活，状态与滚动位置保留，切回解冻恢复。
+private struct JiyuePageActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var jiyuePageActive: Bool {
+        get { self[JiyuePageActiveKey.self] }
+        set { self[JiyuePageActiveKey.self] = newValue }
+    }
+}
+
 struct MainTabView: View {
     @State private var selectedTab = 0
     
@@ -49,7 +80,6 @@ struct MainTabView: View {
 struct SettingsView: View {
     @AppStorage("app_theme") private var appTheme: String = "system"
     @State private var showingAbout = false
-    @State private var showingQRScanner = false
     
     var body: some View {
         NavigationView {
@@ -79,18 +109,10 @@ struct SettingsView: View {
                         DataSettingsView()
                     }
 
-                    NavigationLink("设置备份") {
-                        BackupRestoreView()
-                    }
-
                     NavigationLink("阅读统计") {
                         ReadingStatisticsView()
                     }
 
-                    NavigationLink("数据迁移") {
-                        DataMigrationView()
-                    }
-                    
                     NavigationLink("词典规则") {
                         DictRuleView()
                     }
@@ -112,15 +134,6 @@ struct SettingsView: View {
 
                     NavigationLink("书源调试") {
                         SourceDebugView(viewModel: SourceDebugViewModel(source: nil))
-                    }
-                    
-                    Button(action: { showingQRScanner = true }) {
-                        HStack {
-                            Text("扫码导入书源")
-                            Spacer()
-                            Image(systemName: "qrcode.viewfinder")
-                                .foregroundColor(.secondary)
-                        }
                     }
                 }
                 
@@ -148,9 +161,6 @@ struct SettingsView: View {
             .preferredColorScheme(appTheme == "dark" ? .dark : (appTheme == "light" ? .light : nil))
             .sheet(isPresented: $showingAbout) {
                 AboutView()
-            }
-            .sheet(isPresented: $showingQRScanner) {
-                QRCodeScanView()
             }
         }
     }

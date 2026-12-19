@@ -191,7 +191,7 @@ struct ReadLayoutConfig: Codable, Equatable {
     var theme: ReaderThemePreset = .defaultWhite
     var customBackgroundHex: String = "#FFFFFF"
     var customTextHex: String = "#1A1A1A"
-    /// 阅读时启用背景图（图片本身存 ShelfBackgroundStore，与书架共用）
+    /// 阅读时启用背景图（图片本身存 ReaderBackgroundStore，与书架背景分开）
     var useBackgroundImage: Bool = true
 
     // 排版页 - 字体

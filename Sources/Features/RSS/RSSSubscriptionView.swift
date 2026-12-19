@@ -99,7 +99,7 @@ struct LegadoRssSource: Identifiable, Codable, Hashable {
     }
 }
 
-struct RssArticleItem: Identifiable {
+struct RssArticleItem: Identifiable, Hashable {
     let id = UUID()
     var title: String = ""
     var link: String = ""
@@ -439,11 +439,17 @@ enum LegadoRssNet {
 // MARK: - 订阅页（图册/列表）
 
 struct RSSSubscriptionView: View {
+    @Environment(\.jiyuePageActive) private var pageActive
     @ObservedObject private var store = LegadoRssStore.shared
     @AppStorage("jiyue_subscribe_grid") private var gridMode = false
     @State private var groupFilter: String?
     @State private var showingImport = false
     @State private var importMessage: String?
+    /// 状态驱动导航：旧图册模式是透明 EmptyView 的 NavigationLink（零尺寸，
+    /// 点不中），列表模式 NavigationLink 嵌 List + contextMenu 也不稳；
+    /// 改 Button + navigationDestination(item:)，退出后状态自动清零，
+    /// 马上能点下一个。
+    @State private var selectedSource: LegadoRssSource?
 
     private var groups: [String] {
         Array(Set(store.sources.compactMap { $0.sourceGroup }.filter { !$0.isEmpty })).sorted()
@@ -485,23 +491,17 @@ struct RSSSubscriptionView: View {
         }
         .scrollContentBackground(.hidden)
         .background { ShelfBackgroundLayer() }
-        .navigationTitle("订阅源（\(store.sources.count)）")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                HStack(spacing: 14) {
-                    Button {
-                        gridMode.toggle()
-                    } label: {
-                        Image(systemName: gridMode ? "list.bullet" : "square.grid.2x2")
-                    }
-                    .accessibilityLabel(gridMode ? "列表" : "图册")
-                    Button { showingImport = true } label: {
-                        Image(systemName: "square.and.arrow.down")
-                    }
-                    .accessibilityLabel("导入订阅源")
-                }
-            }
+        // 去掉「订阅源 (148)」标题行，列表上移；切换/导入按钮注册到顶栏右上角
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear { if pageActive { registerTopBar() } }
+        .onChange(of: gridMode) { _ in if pageActive { registerTopBar() } }
+        .onChange(of: pageActive) { active in
+            // 墓碑解冻重新注册顶栏按钮；冻结无事（列表页无网络任务，
+            // 文章列表/正文页各自按 pageActive 取消任务）
+            if active { registerTopBar() }
+        }
+        .navigationDestination(item: $selectedSource) { source in
+            RssSourceArticlesView(source: source)
         }
         .sheet(isPresented: $showingImport) {
             RssImportView { count in
@@ -512,6 +512,25 @@ struct RSSSubscriptionView: View {
             get: { importMessage != nil },
             set: { if !$0 { importMessage = nil } }
         )) { Button("好", role: .cancel) {} }
+    }
+
+    private func registerTopBar() {
+        JiyueTopBarState.shared.register(page: 2, trailing: AnyView(topBarButtons))
+    }
+
+    private var topBarButtons: some View {
+        HStack(spacing: 14) {
+            Button {
+                gridMode.toggle()
+            } label: {
+                Image(systemName: gridMode ? "list.bullet" : "square.grid.2x2")
+            }
+            .accessibilityLabel(gridMode ? "列表" : "图册")
+            Button { showingImport = true } label: {
+                Image(systemName: "square.and.arrow.down")
+            }
+            .accessibilityLabel("导入订阅源")
+        }
     }
 
     private func groupChip(_ title: String, value: String?) -> some View {
@@ -531,8 +550,8 @@ struct RSSSubscriptionView: View {
     private var plainList: some View {
         List {
             ForEach(filtered) { source in
-                NavigationLink {
-                    RssSourceArticlesView(source: source)
+                Button {
+                    selectedSource = source
                 } label: {
                     HStack(spacing: 12) {
                         RssSourceIcon(source: source)
@@ -542,8 +561,14 @@ struct RSSSubscriptionView: View {
                             Text(source.sourceGroup ?? source.sourceUrl)
                                 .font(.caption).foregroundColor(.secondary).lineLimit(1)
                         }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .listRowBackground(Color.clear)
                 .contextMenu {
                     Button(role: .destructive) { store.remove(source) } label: {
@@ -564,11 +589,9 @@ struct RSSSubscriptionView: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3),
                       spacing: 16) {
                 ForEach(filtered) { source in
-                    ZStack {
-                        NavigationLink {
-                            RssSourceArticlesView(source: source)
-                        } label: { EmptyView() }
-                        .opacity(0)
+                    Button {
+                        selectedSource = source
+                    } label: {
                         VStack(spacing: 6) {
                             RssSourceIcon(source: source, size: 56)
                             Text(source.name)
@@ -577,8 +600,9 @@ struct RSSSubscriptionView: View {
                                 .multilineTextAlignment(.center)
                         }
                         .frame(maxWidth: .infinity)
-                        .allowsHitTesting(false)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .contextMenu {
                         Button(role: .destructive) { store.remove(source) } label: {
                             Label("删除", systemImage: "trash")
@@ -699,6 +723,7 @@ struct RssImportView: View {
 // MARK: - 文章列表（分类 + 分页）
 
 struct RssSourceArticlesView: View {
+    @Environment(\.jiyuePageActive) private var pageActive
     let source: LegadoRssSource
     @State private var categoryIndex = 0
     @State private var articles: [RssArticleItem] = []
@@ -707,6 +732,7 @@ struct RssSourceArticlesView: View {
     @State private var isLoading = false
     @State private var errorText: String?
     @State private var loadTask: Task<Void, Never>?
+    @State private var selectedArticle: RssArticleItem?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -748,8 +774,8 @@ struct RssSourceArticlesView: View {
             } else {
                 List {
                     ForEach(articles) { article in
-                        NavigationLink {
-                            RssArticleContentView(source: source, article: article)
+                        Button {
+                            selectedArticle = article
                         } label: {
                             HStack(spacing: 10) {
                                 if !article.image.isEmpty, let url = URL(string: article.image) {
@@ -774,7 +800,9 @@ struct RssSourceArticlesView: View {
                                 }
                             }
                             .padding(.vertical, 2)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         .listRowBackground(Color.clear)
                     }
                     if nextPageUrl != nil || hasPageTemplate {
@@ -792,16 +820,37 @@ struct RssSourceArticlesView: View {
         .background { ShelfBackgroundLayer() }
         .navigationTitle(source.name)
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { if articles.isEmpty && !isLoading { reload() } }
+        .toolbar(.visible, for: .navigationBar)
+        .navigationDestination(item: $selectedArticle) { article in
+            RssArticleContentView(source: source, article: article)
+        }
+        .onAppear { if pageActive, articles.isEmpty && !isLoading { reload() } }
         .onDisappear { loadTask?.cancel() }
+        .onChange(of: pageActive) { active in
+            if active {
+                // 解冻：没抓完的补抓，已有文章直接保留不重抓
+                if articles.isEmpty && !isLoading && errorText == nil { reload() }
+            } else {
+                // 墓碑冻结：取消网络任务
+                loadTask?.cancel()
+                loadTask = nil
+                isLoading = false
+            }
+        }
+    }
+
+    private var currentCategoryUrl: String {
+        let cats = source.categories
+        guard cats.indices.contains(categoryIndex) else { return source.sourceUrl }
+        return cats[categoryIndex].url
     }
 
     private var hasPageTemplate: Bool {
-        source.categories[categoryIndex].url.contains("{{page}}")
+        currentCategoryUrl.contains("{{page}}")
     }
 
     private func categoryUrl(page: Int) -> String {
-        var url = source.categories[categoryIndex].url
+        var url = currentCategoryUrl
         url = url.replacingOccurrences(of: "{{page}}", with: "\(page)")
         url = url.replacingOccurrences(of: "{{page-1}}", with: "\(page - 1)")
         return LegadoRssRule.resolve(url, base: source.sourceUrl)
@@ -946,6 +995,7 @@ private final class RssFeedXMLParser: NSObject, XMLParserDelegate {
 // MARK: - 文章正文
 
 struct RssArticleContentView: View {
+    @Environment(\.jiyuePageActive) private var pageActive
     let source: LegadoRssSource
     let article: RssArticleItem
     @State private var contentHTML = ""
@@ -1005,8 +1055,18 @@ struct RssArticleContentView: View {
         .background { ShelfBackgroundLayer() }
         .navigationTitle(source.name)
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { load() }
+        .toolbar(.visible, for: .navigationBar)
+        .onAppear { if pageActive { load() } }
         .onDisappear { loadTask?.cancel() }
+        .onChange(of: pageActive) { active in
+            if active {
+                if contentHTML.isEmpty { load() }
+            } else {
+                loadTask?.cancel()
+                loadTask = nil
+                isLoading = false
+            }
+        }
     }
 
     private enum Block {
