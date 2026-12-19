@@ -95,12 +95,13 @@ class BackgroundCacheService {
             chapter: chapter
         )
         
+        guard !chapter.isDeleted, !book.isDeleted else { return }
         let cacheDir = FileManager.default.urls(
             for: .cachesDirectory,
             in: .userDomainMask
         ).first!.appendingPathComponent("ChapterCache")
         
-        let cachePath = cacheDir.appendingPathComponent("\(chapter.chapterId.uuidString).txt").path
+        let cachePath = cacheDir.appendingPathComponent("\(chapter.safeChapterId.uuidString).txt").path
         try content.write(to: URL(fileURLWithPath: cachePath), atomically: true, encoding: .utf8)
         
         chapter.contentHash = cachePath

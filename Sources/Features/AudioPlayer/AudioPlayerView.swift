@@ -193,7 +193,7 @@ struct AudioChapterListView: View {
     
     var body: some View {
         NavigationView {
-            List(chapters, id: \.chapterId) { chapter in
+            List(chapters, id: \.safeChapterId) { chapter in
                 Button {
                     Task {
                         await playerManager.jumpToChapter(Int(chapter.index))

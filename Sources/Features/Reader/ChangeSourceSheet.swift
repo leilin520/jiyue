@@ -33,12 +33,16 @@ class ChangeSourceViewModel: ObservableObject {
     @Published var results: [ChangeSourceResult] = []
     @Published var isSearching = false
     @Published var searchProgress: Double = 0
+    @Published var searchedCount = 0
+    @Published var totalCount = 0
     @Published var errorMessage: String?
     @Published var switchingSourceId: UUID?
 
     private var searchTask: Task<Void, Never>?
 
-    /// 搜索可用书源：滑动窗口并发 16、单源 8 秒超时、增量出结果。
+    /// 搜索可用书源：滑动窗口并发 32、单源 5 秒超时、增量出结果、
+    /// 找到 30 个即停（几千源不必全搜完）；按书类型过滤源
+    /// （小说不搜漫画源、漫画只搜漫画源），当前源排最前优先搜。
     /// 旧版每批 8 个串行 await 且无超时，几千个源永远搜不完，
     /// 表现为底栏换源点了没用；匹配也只认原文相等，标点/作者
     /// 写法不同就漏。现按归一化书名+作者匹配（作者任一为空可过）。
@@ -60,13 +64,28 @@ class ChangeSourceViewModel: ObservableObject {
             return
         }
 
-        // 主线程快照，子任务不碰 CoreData 对象
-        let snapshots = sources.map { WebSourceSnapshot(source: $0) }
-        let sourceById = Dictionary(uniqueKeysWithValues: sources.map { ($0.sourceId, $0) })
+        // 按类型过滤：小说书排除漫画源，漫画书只留漫画源
+        let isMangaBook = book.type == 2
+        let filtered = sources.filter { $0.isImage == isMangaBook }
+        let usableSources = filtered.isEmpty ? sources : filtered
+        // 主线程快照，子任务不碰 CoreData 对象；当前源排最前
+        let originNormEarly = Book.normalizedSourceURL(book.origin)
+        let ordered = usableSources.sorted { a, b in
+            let aCurrent = originNormEarly != nil
+                && Book.normalizedSourceURL(a.bookSourceUrl) == originNormEarly
+            let bCurrent = originNormEarly != nil
+                && Book.normalizedSourceURL(b.bookSourceUrl) == originNormEarly
+            if aCurrent != bCurrent { return aCurrent }
+            return a.weight > b.weight
+        }
+        let snapshots = ordered.map { WebSourceSnapshot(source: $0) }
+        let sourceById = Dictionary(uniqueKeysWithValues: ordered.map { ($0.sourceId, $0) })
         let bookName = book.name
         let bookAuthor = book.author
         let originNorm = Book.normalizedSourceURL(book.origin)
         let total = snapshots.count
+        searchedCount = 0
+        totalCount = total
 
         let task = Task { [weak self] in
             var completed = 0
@@ -77,7 +96,7 @@ class ChangeSourceViewModel: ObservableObject {
                     group.addTask {
                         if Task.isCancelled { return nil }
                         guard let found = try? await WebBook.searchBook(
-                            snapshot: snapshot, key: bookName, timeout: 8) else {
+                            snapshot: snapshot, key: bookName, timeout: 5) else {
                             return nil
                         }
                         let targetName = SearchViewModel.normalized(bookName)
@@ -104,14 +123,20 @@ class ChangeSourceViewModel: ObservableObject {
                             intro: matched.intro)
                     }
                 }
-                for _ in 0..<min(16, total) { enqueueNext() }
+                for _ in 0..<min(32, total) { enqueueNext() }
                 while let result = await group.next() {
                     completed += 1
                     if let result {
                         self?.results.append(result)
                         self?.sortResults()
                     }
+                    self?.searchedCount = completed
                     self?.searchProgress = Double(completed) / Double(total)
+                    // 找到足够结果就停，不必把几千源搜完
+                    if (self?.results.count ?? 0) >= 30 {
+                        group.cancelAll()
+                        break
+                    }
                     if Task.isCancelled {
                         group.cancelAll()
                         break
@@ -254,7 +279,7 @@ struct ChangeSourceSheet: View {
                         ProgressView(value: viewModel.searchProgress)
                             .accentColor(.blue)
                         
-                        Text("正在搜索可用书源... (\(Int(viewModel.searchProgress * 100))%)")
+                        Text("正在搜索可用书源... 已搜 \(viewModel.searchedCount)/\(viewModel.totalCount)，找到 \(viewModel.results.count) 个")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }

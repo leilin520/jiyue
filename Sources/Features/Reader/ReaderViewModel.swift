@@ -406,7 +406,7 @@ class ReaderViewModel: ObservableObject {
 
             for (position, web) in usable.enumerated() {
                 let chapter: BookChapter
-                if let old = existingByUrl[web.url], !reusedIds.contains(old.chapterId) {
+                if let old = existingByUrl[web.url], !reusedIds.contains(old.safeChapterId) {
                     chapter = old
                 } else {
                     chapter = BookChapter.create(
@@ -417,7 +417,7 @@ class ReaderViewModel: ObservableObject {
                         title: web.title
                     )
                 }
-                reusedIds.insert(chapter.chapterId)
+                reusedIds.insert(chapter.safeChapterId)
                 chapter.title = web.title
                 chapter.index = Int32(position)
                 chapter.isVIP = web.isVip
@@ -427,7 +427,7 @@ class ReaderViewModel: ObservableObject {
                 normalizeCacheFile(chapter)
             }
 
-            for chapter in existing where !reusedIds.contains(chapter.chapterId) {
+            for chapter in existing where !reusedIds.contains(chapter.safeChapterId) {
                 if let url = cacheFileURL(for: chapter) {
                     try? FileManager.default.removeItem(at: url)
                 }
@@ -582,7 +582,7 @@ class ReaderViewModel: ObservableObject {
         }
         let dir = JiyueStorage.documentsDirectory
             .appendingPathComponent("chapters", isDirectory: true)
-        let fileName = "\(chapter.chapterId.uuidString).txt"
+        let fileName = "\(chapter.safeChapterId.uuidString).txt"
         let target = dir.appendingPathComponent(fileName)
         if url.path != target.path {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -678,7 +678,7 @@ class ReaderViewModel: ObservableObject {
         return ReplaceEngineEnhanced.shared.applyForReader(
             text: text,
             bookId: book.bookId,
-            chapterId: chapter.chapterId,
+            chapterId: chapter.safeChapterId,
             context: CoreDataStack.shared.viewContext
         )
     }
@@ -838,6 +838,9 @@ class ReaderViewModel: ObservableObject {
     }
     
     private func cacheChapter(_ chapter: BookChapter, content: String) async throws {
+        // 换源/刷新目录会删旧章，异步缓存回来时章节可能已删：
+        // 访问已删对象非可选属性 signal 5，直接放弃缓存
+        guard !chapter.isDeleted, chapter.managedObjectContext != nil else { return }
         let documents = JiyueStorage.documentsDirectory
         let chapterDir = documents.appendingPathComponent("chapters", isDirectory: true)
         
@@ -846,10 +849,11 @@ class ReaderViewModel: ObservableObject {
         }
         
         // 文件名用 chapterId 而非序号：目录刷新改序号后不会与别的章撞名覆盖
-        let fileName = "\(chapter.chapterId.uuidString).txt"
+        let fileName = "\(chapter.safeChapterId.uuidString).txt"
         let fileURL = chapterDir.appendingPathComponent(fileName)
         try content.write(to: fileURL, atomically: true, encoding: .utf8)
-        
+
+        guard !chapter.isDeleted else { return }
         chapter.isCached = true
         chapter.cachePath = fileName
         try? CoreDataStack.shared.save()

@@ -56,6 +56,19 @@ extension BookChapter {
 
 // MARK: - 计算属性
 extension BookChapter {
+    /// 安全取 chapterId：旧数据/导入章节底层可能为 nil，非可选
+    /// @NSManaged UUID 直接访问会 signal 5 陷阱（cacheChapter 闪退）；
+    /// 已删除对象同理。nil 时生成并回填。
+    var safeChapterId: UUID {
+        if isDeleted { return UUID() }
+        if let existing = primitiveValue(forKey: "chapterId") as? UUID {
+            return existing
+        }
+        let generated = UUID()
+        setPrimitiveValue(generated, forKey: "chapterId")
+        return generated
+    }
+
     var displayTitle: String { title }
     
     var isPurchased: Bool {
@@ -67,7 +80,7 @@ extension BookChapter {
     }
     
     var cacheKey: String {
-        return "\(bookId.uuidString)_\(index)"
+        return "\(safeChapterId.uuidString)_\(index)"
     }
 }
 

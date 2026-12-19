@@ -107,7 +107,7 @@ struct ContentEditSheet: View {
             
             try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
             
-            let filePath = cacheDir.appendingPathComponent("\(chapter.chapterId.uuidString).txt").path
+            let filePath = cacheDir.appendingPathComponent("\(chapter.safeChapterId.uuidString).txt").path
             try? editedContent.write(toFile: filePath, atomically: true, encoding: .utf8)
             
             let context = chapter.managedObjectContext

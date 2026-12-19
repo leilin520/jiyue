@@ -216,6 +216,7 @@ final class ChapterCacheManager: ObservableObject {
             throw ReaderError.noSource
         }
         
+        guard !chapter.isDeleted, !book.isDeleted else { return }
         let content = try await WebBook.getContent(source: source, book: book, chapter: chapter)
         
         // 保存到文件

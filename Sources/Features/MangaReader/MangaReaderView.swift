@@ -9,6 +9,7 @@
 
 import SwiftUI
 import CoreData
+import ImageIO
 
 /// 阅读入口分流：漫画书走图片阅读，其余走文本阅读。
 struct JiyueReaderView: View {
@@ -284,12 +285,24 @@ class MangaReaderViewModel: ObservableObject {
         var urls: [String] = []
         // <img ... src="..."> / data-src
         if let regex = try? NSRegularExpression(
-            pattern: #"<img[^>]+(?:src|data-src)\s*=\s*["']([^"']+)["']"#,
+            pattern: #"<img[^>]+(?:data-original|data-lazy-src|data-src|src)\s*=\s*["']([^"']+)["']"#,
             options: [.caseInsensitive]) {
             let range = NSRange(content.startIndex..., in: content)
             for match in regex.matches(in: content, range: range) {
                 if let r = Range(match.range(at: 1), in: content) {
                     urls.append(String(content[r]))
+                }
+            }
+        }
+        if urls.isEmpty {
+            // JSON 数组/裸 URL 混排：正则捞所有 http(s) 链接
+            if let regex = try? NSRegularExpression(
+                pattern: #"https?://[^\s"'<>\\]+"#) {
+                let range = NSRange(content.startIndex..., in: content)
+                for match in regex.matches(in: content, range: range) {
+                    if let r = Range(match.range, in: content) {
+                        urls.append(String(content[r]))
+                    }
                 }
             }
         }
@@ -303,9 +316,12 @@ class MangaReaderViewModel: ObservableObject {
                 }
             }
         }
-        // 去重保序
+        // HTML 实体解码 + 去重保序，过滤 base64 占位图
         var seen = Set<String>()
-        return urls.filter { seen.insert($0).inserted }
+        return urls
+            .map { $0.replacingOccurrences(of: "&amp;", with: "&")
+                      .trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.hasPrefix("data:") && seen.insert($0).inserted }
     }
 }
 
@@ -351,10 +367,10 @@ struct ZoomableImageView: View {
                         .font(.largeTitle).foregroundColor(.gray)
                     Button("重试") { reloadToken += 1 }
                 }
-                .frame(height: 300)
+                .frame(height: 420)
             } else {
                 ProgressView()
-                    .frame(height: 300)
+                    .frame(height: 420)
             }
         }
         .frame(maxWidth: .infinity)
@@ -365,8 +381,31 @@ struct ZoomableImageView: View {
         }
     }
 
-    /// 按 url,{headers} 后缀带请求头加载（防盗链漫画图必需）
+    /// 并发限流：同时最多 4 张在下载/解码，防长章几十张大图爆内存
+    actor LoadLimiter {
+        static let shared = LoadLimiter()
+        private var running = 0
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        func acquire() async {
+            if running < 4 { running += 1; return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        func release() {
+            if waiters.isEmpty { running -= 1 }
+            else { waiters.removeFirst().resume() }
+        }
+    }
+
+    /// 按 url,{headers} 后缀带请求头加载（防盗链漫画图必需）；
+    /// ImageIO 降采样到最长边 1600px，不全尺寸解码（长图爆内存闪退）
     static func load(url raw: String, baseUrl: String?) async -> UIImage? {
+        await LoadLimiter.shared.acquire()
+        let image = await loadInternal(url: raw, baseUrl: baseUrl)
+        await LoadLimiter.shared.release()
+        return image
+    }
+
+    private static func loadInternal(url raw: String, baseUrl: String?) async -> UIImage? {
         let (urlPart, headers) = BookCoverView.splitOptions(raw)
         guard let url = BookCoverView.normalizedURL(urlPart, baseUrl: baseUrl)
         else { return nil }
@@ -384,10 +423,39 @@ struct ZoomableImageView: View {
            let baseUrl, !baseUrl.isEmpty {
             request.setValue(baseUrl, forHTTPHeaderField: "Referer")
         }
-        guard let (data, response) = try? await URLSession.shared.data(
-            for: request),
-              (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true
+        var (data, response) = (try? await URLSession.shared.data(
+            for: request)) ?? (Data(), URLResponse())
+        var status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 403 || status == 401 {
+            // 防盗链：换 Referer 为图片站 origin 再试一次
+            var retry = request
+            if let host = url.host, let scheme = url.scheme {
+                retry.setValue("\(scheme)://\(host)/",
+                               forHTTPHeaderField: "Referer")
+            }
+            if let second = try? await URLSession.shared.data(for: retry) {
+                data = second.0; response = second.1
+                status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            }
+        }
+        guard (200..<300).contains(status), !data.isEmpty,
+              data.count < 40 * 1024 * 1024 else { return nil }
+        return downsampled(data, maxPixel: 1600)
+    }
+
+    static func downsampled(_ data: Data, maxPixel: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil)
         else { return nil }
-        return UIImage(data: data)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, options as CFDictionary) else {
+            return UIImage(data: data)?.preparingForDisplay()
+        }
+        return UIImage(cgImage: cg)
     }
 }

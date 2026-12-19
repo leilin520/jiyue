@@ -29,7 +29,7 @@ struct ChapterListView: View {
     private struct RowItem: Identifiable {
         let index: Int
         let chapter: BookChapter
-        var id: UUID { chapter.chapterId }
+        var id: UUID { chapter.safeChapterId }
     }
 
     private var rows: [RowItem] {
@@ -160,7 +160,7 @@ struct ChapterListView: View {
         } else {
             List(rows) { row in
                 rowView(row)
-                    .id(row.chapter.chapterId)
+                    .id(row.chapter.safeChapterId)
                     .listRowBackground(
                         row.index == viewModel.currentChapterIndex
                             ? Color.accentColor.opacity(0.12)
@@ -261,7 +261,7 @@ struct ChapterListView: View {
 
     private func scrollToCurrent(proxy: ScrollViewProxy, animated: Bool = true) {
         guard viewModel.chapters.indices.contains(viewModel.currentChapterIndex) else { return }
-        let targetId = viewModel.chapters[viewModel.currentChapterIndex].chapterId
+        let targetId = viewModel.chapters[viewModel.currentChapterIndex].safeChapterId
         if animated {
             withAnimation {
                 proxy.scrollTo(targetId, anchor: .center)

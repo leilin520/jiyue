@@ -520,7 +520,7 @@ class BookDetailViewModel: ObservableObject {
         do {
             let chapters = try context.fetch(request)
             previewChapters = chapters.map { ChapterPreview(
-                id: $0.chapterId,
+                id: $0.safeChapterId,
                 index: Int($0.index),
                 title: $0.title,
                 isCached: $0.isCached
@@ -538,7 +538,7 @@ class BookDetailViewModel: ObservableObject {
                 if (try? await refreshChapterList(source: source)) != nil {
                     let chapters = (try? context.fetch(request)) ?? []
                     previewChapters = chapters.map { ChapterPreview(
-                        id: $0.chapterId,
+                        id: $0.safeChapterId,
                         index: Int($0.index),
                         title: $0.title,
                         isCached: $0.isCached
@@ -963,6 +963,7 @@ class BookDetailViewModel: ObservableObject {
     }
 
     private func cacheChapterToDisk(chapter: BookChapter, content: String) throws {
+        guard !chapter.isDeleted else { return }
         let dir = chapterCacheDir()
         if !FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

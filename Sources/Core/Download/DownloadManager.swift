@@ -77,12 +77,13 @@ class DownloadManager: ObservableObject {
         do {
             let content = try await WebBook.getContent(source: source, book: book, chapter: chapter)
             
+            guard !chapter.isDeleted, !book.isDeleted else { return }
             // 缓存内容
             let cacheDir = JiyueStorage.cachesDirectory
                 .appendingPathComponent("ChapterCache")
             try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
             
-            let fileURL = cacheDir.appendingPathComponent("\(chapter.chapterId.uuidString).txt")
+            let fileURL = cacheDir.appendingPathComponent("\(chapter.safeChapterId.uuidString).txt")
             try content.write(to: fileURL, atomically: true, encoding: .utf8)
             
             // 更新章节
