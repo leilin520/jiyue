@@ -15,6 +15,7 @@ struct BookDetailView: View {
     @StateObject private var viewModel: BookDetailViewModel
     @State private var showingChapterList = false
     @State private var showingSourceSelection = false
+    @State private var showingCoverPicker = false
     @State private var navigatingToReader = false
     @Environment(\.dismiss) var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -150,6 +151,11 @@ struct BookDetailView: View {
                     Task { await viewModel.switchToSource(source) }
                 })
         }
+        .sheet(isPresented: $showingCoverPicker) {
+            CoverPickerSheet(book: book, alternateSources: alternateSources) { cover, base in
+                viewModel.applyCoverOnly(cover, baseUrl: base)
+            }
+        }
         .fullScreenCover(isPresented: $navigatingToReader) {
             ReaderView(book: book)
         }
@@ -237,12 +243,27 @@ struct BookDetailView: View {
     private var bookHeader: some View {
         HStack(alignment: .top, spacing: 16) {
             // 封面 - 增强阴影效果
-            BookCoverView(url: book.displayCoverUrl)
-                .frame(width: 120, height: 160)
-                .background(Color.gray.opacity(0.1))
-                .cornerRadius(8)
-                .shadow(color: .black.opacity(0.3), radius: 8, x: 0, y: 4)
-                .shadow(color: .black.opacity(0.15), radius: 16, x: 0, y: 8)
+            // 点封面换封面：弹其他源的封面供选，只换封面不换源
+            Button {
+                showingCoverPicker = true
+            } label: {
+                BookCoverView(url: book.displayCoverUrl, baseUrl: book.coverBaseUrl)
+                    .frame(width: 120, height: 160)
+                    .background(Color.gray.opacity(0.1))
+                    .cornerRadius(8)
+                    .shadow(color: .black.opacity(0.3), radius: 8, x: 0, y: 4)
+                    .shadow(color: .black.opacity(0.15), radius: 16, x: 0, y: 8)
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.caption)
+                            .padding(5)
+                            .background(Circle().fill(Color.black.opacity(0.45)))
+                            .foregroundColor(.white)
+                            .padding(5)
+                    }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("更换封面")
             VStack(alignment: .leading, spacing: 8) {
                 Text(book.name)
                     .font(.title2)
@@ -660,6 +681,39 @@ class BookDetailViewModel: ObservableObject {
         }
     }
 
+    /// 只换封面：写 customCoverUrl（displayCoverUrl 优先取它），
+    /// 不动 bookUrl/origin/章节/进度。相对路径先按来源源解析成
+    /// 绝对 URL 再存，否则书架按当前源基准解析会串。带 headers
+    /// 后缀的封面把后缀原样拼回，防盗链封面才能继续加载。
+    func applyCoverOnly(_ rawCover: String, baseUrl: String?) {
+        let trimmed = rawCover.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var stored = trimmed
+        if !trimmed.hasPrefix("/") && !trimmed.hasPrefix("file://")
+            && !trimmed.hasPrefix("data:") {
+            let (urlPart, headers) = BookCoverView.splitOptions(trimmed)
+            if let absolute = BookCoverView.normalizedURL(urlPart, baseUrl: baseUrl) {
+                stored = absolute.absoluteString
+                if !headers.isEmpty,
+                   let data = try? JSONSerialization.data(
+                       withJSONObject: ["headers": headers]),
+                   let json = String(data: data, encoding: .utf8) {
+                    stored += "," + json
+                }
+            }
+        }
+        book.customCoverUrl = stored
+        do {
+            try CoreDataStack.shared.save()
+            showingAlert = true
+            alertMessage = "封面已更换"
+        } catch {
+            context.rollback()
+            showingAlert = true
+            alertMessage = "封面保存失败：\(error.localizedDescription)"
+        }
+    }
+
     /// 加入/移出书架：只有点这里才入架（打开详情/开始阅读都不
     /// 自动入架）。移出只是退回「仅阅读记录」，书与进度保留。
     func toggleBookshelf() {
@@ -906,6 +960,196 @@ struct ChapterPreview: Identifiable {
     let isCached: Bool
 }
 
+
+// MARK: - 换封面（点详情封面）
+
+/// 其他源的封面供选：搜索聚合已有数据优先展示，随后按书名+
+/// 作者搜其他启用源补齐（并发 8、单源 8 秒超时、最多搜 80 源，
+/// 增量上屏）。只换封面，选中回调后由 VM 写 customCoverUrl。
+struct CoverPickerSheet: View {
+    let book: Book
+    var alternateSources: [SearchViewModel.SearchResult] = []
+    let onSelect: (String, String?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var options: [CoverOption] = []
+    @State private var isSearching = false
+    @State private var searchedCount = 0
+
+    struct CoverOption: Identifiable, Hashable {
+        let coverUrl: String
+        let sourceName: String
+        let sourceUrl: String
+        var id: String { sourceUrl + "|" + coverUrl }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if options.isEmpty && !isSearching {
+                    VStack(spacing: 12) {
+                        Image(systemName: "photo.on.rectangle")
+                            .font(.system(size: 44))
+                            .foregroundColor(.secondary.opacity(0.5))
+                        Text("没找到其他源的封面")
+                            .font(.headline).foregroundColor(.secondary)
+                        Text("按书名在其他书源里没搜到同名同作者的书")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        if isSearching {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text("正在搜其他源的封面…（已搜 \(searchedCount) 源）")
+                                    .font(.caption).foregroundColor(.secondary)
+                            }
+                            .padding(.top, 10)
+                        }
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 92, maximum: 120),
+                                               spacing: 14)],
+                            spacing: 16
+                        ) {
+                            ForEach(options) { option in
+                                coverCell(option)
+                            }
+                        }
+                        .padding(16)
+                    }
+                }
+            }
+            .navigationTitle("更换封面")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .task { await loadCovers() }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func coverCell(_ option: CoverOption) -> some View {
+        let isCurrent = option.coverUrl == book.displayCoverUrl
+        return Button {
+            onSelect(option.coverUrl, option.sourceUrl)
+            dismiss()
+        } label: {
+            VStack(spacing: 6) {
+                BookCoverView(url: option.coverUrl, baseUrl: option.sourceUrl)
+                    .frame(width: 92, height: 123)
+                    .background(Color.gray.opacity(0.1))
+                    .cornerRadius(8)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(isCurrent ? Color.accentColor : Color.clear,
+                                    lineWidth: 2.5)
+                    )
+                    .overlay(alignment: .topTrailing) {
+                        if isCurrent {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundColor(.accentColor)
+                                .background(Circle().fill(Color(.systemBackground)))
+                                .padding(4)
+                        }
+                    }
+                Text(option.sourceName)
+                    .font(.caption)
+                    .foregroundColor(isCurrent ? .accentColor : .secondary)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("用「\(option.sourceName)」的封面")
+    }
+
+    private func appendOption(_ option: CoverOption) {
+        let cover = option.coverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cover.isEmpty else { return }
+        // 同一封面 URL 只留一张（多源共用同一图床时不刷屏）
+        guard !options.contains(where: { $0.coverUrl == cover }) else { return }
+        options.append(CoverOption(coverUrl: cover,
+                                   sourceName: option.sourceName,
+                                   sourceUrl: option.sourceUrl))
+    }
+
+    private func loadCovers() async {
+        // 聚合已有数据优先：当前封面 + 搜索聚合的同书多源封面
+        if let current = book.displayCoverUrl {
+            appendOption(CoverOption(coverUrl: current,
+                                     sourceName: book.originName ?? "当前封面",
+                                     sourceUrl: book.coverBaseUrl ?? book.origin))
+        }
+        for result in alternateSources {
+            if let cover = result.coverUrl {
+                appendOption(CoverOption(coverUrl: cover,
+                                         sourceName: result.sourceName,
+                                         sourceUrl: result.sourceUrl))
+            }
+        }
+
+        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+        request.predicate = NSPredicate(format: "enabled == YES")
+        let sources = ((try? CoreDataStack.shared.viewContext.fetch(request)) ?? [])
+            .filter { !($0.searchUrl ?? "").trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty }
+        // 已有聚合封面的源不用再搜；其余最多搜 80 源防失控
+        let knownUrls = Set(alternateSources.map(\.sourceUrl))
+        let snapshots = sources
+            .filter { !knownUrls.contains($0.bookSourceUrl) }
+            .prefix(80)
+            .map { WebSourceSnapshot(source: $0) }
+        guard !snapshots.isEmpty else { return }
+
+        isSearching = true
+        defer { isSearching = false }
+        let targetName = SearchViewModel.normalized(book.name)
+        let targetAuthor = SearchViewModel.normalized(book.author, isAuthor: true)
+        let keyword = book.name
+
+        var index = 0
+        while index < snapshots.count {
+            if Task.isCancelled { return }
+            let batch = Array(snapshots[index..<min(index + 8, snapshots.count)])
+            index += batch.count
+            let found: [CoverOption] = await withTaskGroup(
+                of: [CoverOption].self
+            ) { group in
+                for snapshot in batch {
+                    group.addTask {
+                        guard let results = try? await WebBook.searchBook(
+                            snapshot: snapshot, key: keyword, timeout: 8)
+                        else { return [] }
+                        return results.compactMap { result in
+                            guard SearchViewModel.normalized(result.name) == targetName,
+                                  let cover = result.coverUrl,
+                                  !cover.trimmingCharacters(
+                                      in: .whitespacesAndNewlines).isEmpty
+                            else { return nil }
+                            let author = SearchViewModel.normalized(
+                                result.author, isAuthor: true)
+                            guard author.isEmpty || targetAuthor.isEmpty
+                                    || author == targetAuthor else { return nil }
+                            return CoverOption(coverUrl: cover,
+                                               sourceName: snapshot.name,
+                                               sourceUrl: snapshot.url)
+                        }
+                    }
+                }
+                var all: [CoverOption] = []
+                for await part in group { all.append(contentsOf: part) }
+                return all
+            }
+            searchedCount += batch.count
+            for option in found { appendOption(option) }
+        }
+    }
+}
+
 // MARK: - 书源选择 Sheet
 struct SourceSelectionSheet: View {
     let book: Book
@@ -950,7 +1194,7 @@ struct SourceSelectionSheet: View {
                         }
                     }
                 } else {
-                    ForEach(sources, id: \.sourceId) { source in
+                    ForEach(sources, id: \.objectID) { source in
                         HStack {
                             VStack(alignment: .leading) {
                                 Text(source.bookSourceName)

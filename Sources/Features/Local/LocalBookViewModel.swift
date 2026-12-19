@@ -262,6 +262,8 @@ class LocalBookViewModel: ObservableObject {
     
     // MARK: - 删除本地书籍
     func deleteBook(_ book: Book) {
+        // 先摘数组再删对象，防 SwiftUI 访问已删对象闪退
+        localBooks.removeAll { $0.objectID == book.objectID }
         // 如果是本地文件，删除文件
         if book.origin == "local" {
             try? FileManager.default.removeItem(atPath: book.bookUrl)
@@ -308,7 +310,7 @@ struct LocalBookView: View {
                 )
             } else {
                 List {
-                    ForEach(viewModel.localBooks, id: \.bookId) { book in
+                    ForEach(viewModel.localBooks, id: \.objectID) { book in
                         HStack {
                             BookCoverView(url: book.coverUrl)
                                 .frame(width: 50, height: 70)

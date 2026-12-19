@@ -238,7 +238,7 @@ struct SourcePickerView: View {
     var body: some View {
         NavigationStack {
             List {
-                ForEach(sources, id: \.sourceId) { source in
+                ForEach(sources, id: \.objectID) { source in
                     HStack {
                         Text(source.displayName)
                             .lineLimit(1)

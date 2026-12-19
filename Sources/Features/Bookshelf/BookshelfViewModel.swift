@@ -235,8 +235,19 @@ final class BookshelfViewModel: ObservableObject {
         await loadBooks()
     }
     
-    func removeBook(_ book: Book) {
-        CoreDataStack.shared.viewContext.delete(book)
+    func removeBook(_ book: Book) { removeBooks([book]) }
+
+    /// 先把目标从 books 数组摘掉再删 CoreData 对象：顺序反了的话
+    /// SwiftUI 刷新时 ForEach 仍持有已删对象、按 keypath 取属性
+    /// （bookId 等）会访问失效对象 signal 5 闪退。
+    func removeBooks(_ targets: [Book]) {
+        guard !targets.isEmpty else { return }
+        let ids = Set(targets.map { $0.objectID })
+        books.removeAll { ids.contains($0.objectID) }
+        let context = CoreDataStack.shared.viewContext
+        for book in targets where !book.isDeleted {
+            context.delete(book)
+        }
         try? CoreDataStack.shared.save()
         refreshFilterCounts()
     }

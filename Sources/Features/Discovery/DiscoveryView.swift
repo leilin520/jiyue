@@ -503,6 +503,7 @@ struct DiscoveryView: View {
     @StateObject private var viewModel = DiscoveryViewModel()
     @Environment(\.jiyuePageActive) private var pageActive
     @State private var showSourceGallery = false
+    @State private var showCategoryGallery = false
     @State private var detailBook: Book?
 
     var body: some View {
@@ -548,6 +549,17 @@ struct DiscoveryView: View {
             ) { source in
                 viewModel.selectSource(source)
                 showSourceGallery = false
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showCategoryGallery) {
+            ExploreCategoryGalleryView(
+                categories: viewModel.categories,
+                selectedCategory: viewModel.selectedCategory
+            ) { category in
+                viewModel.selectCategory(category)
+                showCategoryGallery = false
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
@@ -599,17 +611,33 @@ struct DiscoveryView: View {
         }
     }
 
+    /// 分类行：横向 chip 滚动 + 最右边固定网格按钮，点开屏幕
+    /// 中下方分类面板（同书源图册样式），分类多时不用横滑找。
     private var categoryChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 8) {
-                ForEach(viewModel.categories) { category in
-                    CategoryTag(title: category.title,
-                                isSelected: viewModel.selectedCategory == category) {
-                        viewModel.selectCategory(category)
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(viewModel.categories) { category in
+                        CategoryTag(title: category.title,
+                                    isSelected: viewModel.selectedCategory == category) {
+                            viewModel.selectCategory(category)
+                        }
                     }
                 }
+                .padding(.vertical, 2)
             }
-            .padding(.vertical, 2)
+            Button {
+                showCategoryGallery = true
+            } label: {
+                Image(systemName: "square.grid.2x2")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(Color.secondary.opacity(0.15)))
+                    .foregroundColor(.primary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("图册切换发现分类")
+            .disabled(viewModel.categories.isEmpty)
         }
     }
 
@@ -864,6 +892,111 @@ struct ExploreSourceGalleryView: View {
             return String(char)
         }
         return "源"
+    }
+}
+
+/// 全部分类网格面板（底部弹出，同发现源图册样式）：当前分类
+/// 高亮带对勾，打开滚到当前分类，点选切换并由调用方关闭。
+struct ExploreCategoryGalleryView: View {
+    let categories: [ExploreCategory]
+    let selectedCategory: ExploreCategory?
+    let onSelect: (ExploreCategory) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("发现分类")
+                    .font(.headline)
+                Text("\(categories.count) 个")
+                    .font(.caption).foregroundColor(.secondary)
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 76, maximum: 110),
+                                           spacing: 12)],
+                        spacing: 12
+                    ) {
+                        ForEach(categories) { category in
+                            categoryCell(category)
+                                .id(category.id)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 20)
+                }
+                .onAppear {
+                    if let selectedCategory {
+                        proxy.scrollTo(selectedCategory.id, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+
+    private func categoryCell(_ category: ExploreCategory) -> some View {
+        let isSelected = category == selectedCategory
+        return Button {
+            onSelect(category)
+        } label: {
+            VStack(spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(isSelected ? Color.accentColor
+                                         : Color.secondary.opacity(0.15))
+                        .frame(width: 52, height: 52)
+                        .overlay(
+                            Text(String(category.title.prefix(1)))
+                                .font(.title3.weight(.semibold))
+                                .foregroundColor(isSelected ? .white : .primary)
+                        )
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundColor(.accentColor)
+                            .background(Circle().fill(Color(.systemBackground)))
+                            .offset(x: 5, y: -5)
+                    }
+                }
+                Text(category.title)
+                    .font(.caption)
+                    .foregroundColor(isSelected ? .accentColor : .primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .frame(minHeight: 30, alignment: .top)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .padding(.horizontal, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(isSelected ? Color.accentColor.opacity(0.12)
+                                     : Color.secondary.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(isSelected ? Color.accentColor : Color.clear,
+                            lineWidth: 1.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(category.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

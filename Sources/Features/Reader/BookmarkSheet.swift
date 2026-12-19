@@ -76,7 +76,7 @@ struct BookmarkSheet: View {
     
     private var bookmarkListView: some View {
         List {
-            ForEach(bookmarks, id: \.bookmarkId) { bookmark in
+            ForEach(bookmarks, id: \.objectID) { bookmark in
                 BookmarkRow(bookmark: bookmark) {
                     // 跳转到书签位置
                     viewModel.jumpToChapter(Int(bookmark.chapterIndex))
@@ -123,10 +123,12 @@ struct BookmarkSheet: View {
     }
     
     private func deleteBookmarks(at offsets: IndexSet) {
-        let context = CoreDataStack.shared.viewContext
-        for index in offsets {
-            context.delete(bookmarks[index])
+        let targets = offsets.compactMap {
+            bookmarks.indices.contains($0) ? bookmarks[$0] : nil
         }
+        bookmarks.removeAll { b in targets.contains { $0.objectID == b.objectID } }
+        let context = CoreDataStack.shared.viewContext
+        targets.forEach { context.delete($0) }
         
         do {
             try context.save()

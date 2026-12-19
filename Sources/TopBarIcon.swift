@@ -63,6 +63,22 @@ final class TopBarIconStore: ObservableObject {
         image = squared
     }
 
+    /// 保存裁剪编辑器产出的方形图（框内即显示部分，不再二次裁剪）
+    func save(cropped image: UIImage) {
+        let target: CGFloat = 256
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: target, height: target))
+        let squared = renderer.image { _ in
+            image.draw(in: CGRect(x: 0, y: 0, width: target, height: target))
+        }
+        guard let jpeg = squared.jpegData(compressionQuality: 0.9) else { return }
+        try? FileManager.default.createDirectory(
+            at: Self.fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        try? jpeg.write(to: Self.fileURL, options: .atomic)
+        self.image = squared
+    }
+
     func clear() {
         try? FileManager.default.removeItem(at: Self.fileURL)
         image = nil
@@ -78,6 +94,7 @@ struct TopBarIconView: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var showingPicker = false
     @State private var showingOffsetEditor = false
+    @State private var cropItem: TopBarIconCropItem?
 
     @ViewBuilder
     private var iconContent: some View {
@@ -128,13 +145,21 @@ struct TopBarIconView: View {
         .sheet(isPresented: $showingOffsetEditor) {
             offsetEditor
         }
+        .sheet(item: $cropItem) { item in
+            TopBarIconCropEditor(image: item.image) { cropped in
+                store.save(cropped: cropped)
+            }
+        }
         .photosPicker(isPresented: $showingPicker,
                       selection: $photoItem, matching: .images)
         .onChange(of: photoItem) { newItem in
             guard let newItem else { return }
             Task {
-                if let data = try? await newItem.loadTransferable(type: Data.self) {
-                    store.save(data: data)
+                // 选图后先进裁剪/位置调整，自由选显示区域，
+                // 不再固定中心裁剪、超出部分直接不显示
+                if let data = try? await newItem.loadTransferable(type: Data.self),
+                   let image = UIImage(data: data) {
+                    cropItem = TopBarIconCropItem(image: image)
                 }
                 photoItem = nil
             }
@@ -203,5 +228,154 @@ struct TopBarIconView: View {
             }
         }
         .presentationDetents([.medium])
+    }
+}
+
+
+struct TopBarIconCropItem: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
+/// 图标裁剪编辑器：方形框内即顶栏显示部分。拖动移位置、
+/// 双指缩放（或滑杆），图片始终盖满框不露边；确认后按框内
+/// 区域渲染方形图存入。初始为盖满框的居中显示。
+struct TopBarIconCropEditor: View {
+    let image: UIImage
+    let onConfirm: (UIImage) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    /// 相对「盖满框」基准的缩放（1 = 刚好盖满，最大 4）
+    @State private var scale: CGFloat = 1
+    @State private var baseScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var baseOffset: CGSize = .zero
+
+    private let frameSide: CGFloat = 280
+
+    /// 基准缩放：图片短边刚好等于框边（盖满）
+    private var fillScale: CGFloat {
+        frameSide / max(1, min(image.size.width, image.size.height))
+    }
+
+    private var displayedSize: CGSize {
+        CGSize(width: image.size.width * fillScale * scale,
+               height: image.size.height * fillScale * scale)
+    }
+
+    /// 偏移钳制：图片边缘不进框内（不露空白）
+    private func clamped(_ value: CGSize, scale: CGFloat) -> CGSize {
+        let w = image.size.width * fillScale * scale
+        let h = image.size.height * fillScale * scale
+        let maxX = max(0, (w - frameSide) / 2)
+        let maxY = max(0, (h - frameSide) / 2)
+        return CGSize(width: min(max(value.width, -maxX), maxX),
+                      height: min(max(value.height, -maxY), maxY))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Text("拖动图片、双指缩放，框内就是图标显示的部分")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+
+                ZStack {
+                    Image(uiImage: image)
+                        .resizable()
+                        .frame(width: displayedSize.width,
+                               height: displayedSize.height)
+                        .offset(offset)
+                }
+                .frame(width: frameSide, height: frameSide)
+                .clipShape(RoundedRectangle(cornerRadius: 24))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 24)
+                        .stroke(Color.accentColor, lineWidth: 2)
+                )
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture()
+                        .onChanged { value in
+                            offset = clamped(
+                                CGSize(width: baseOffset.width + value.translation.width,
+                                       height: baseOffset.height + value.translation.height),
+                                scale: scale)
+                        }
+                        .onEnded { _ in baseOffset = offset }
+                )
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            scale = min(max(baseScale * value, 1), 4)
+                            offset = clamped(offset, scale: scale)
+                        }
+                        .onEnded { _ in
+                            baseScale = scale
+                            baseOffset = offset
+                        }
+                )
+
+                HStack(spacing: 12) {
+                    Image(systemName: "minus.magnifyingglass")
+                        .foregroundColor(.secondary)
+                    Slider(value: Binding(
+                        get: { Double(scale) },
+                        set: { newValue in
+                            scale = CGFloat(newValue)
+                            baseScale = scale
+                            offset = clamped(offset, scale: scale)
+                            baseOffset = offset
+                        }), in: 1...4)
+                    Image(systemName: "plus.magnifyingglass")
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 24)
+
+                Button("重置位置") {
+                    scale = 1
+                    baseScale = 1
+                    offset = .zero
+                    baseOffset = .zero
+                }
+                .disabled(scale == 1 && offset == .zero)
+
+                Spacer()
+            }
+            .padding(.top, 20)
+            .navigationTitle("选择显示区域")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("使用") {
+                        onConfirm(renderCropped())
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.large])
+    }
+
+    /// 按框内区域渲染：把编辑器坐标（框 280pt）等比映射到
+    /// 输出 512px，图片位置/大小同比例换算。
+    private func renderCropped() -> UIImage {
+        let output: CGFloat = 512
+        let ratio = output / frameSide
+        let size = displayedSize
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: output, height: output))
+        return renderer.image { _ in
+            let rect = CGRect(
+                x: (frameSide / 2 - size.width / 2 + offset.width) * ratio,
+                y: (frameSide / 2 - size.height / 2 + offset.height) * ratio,
+                width: size.width * ratio,
+                height: size.height * ratio)
+            image.draw(in: rect)
+        }
     }
 }

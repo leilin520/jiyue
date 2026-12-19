@@ -371,10 +371,10 @@ struct BookshelfView: View {
 
     private func deleteSelected() {
         let targets = viewModel.books.filter { selectedBookIds.contains($0.bookId) }
-        for book in targets {
-            viewModel.removeBook(book)
-        }
+        // 先退出多选并清选中集，再删：删除后 SwiftUI 更新若仍按
+        // \.bookId 访问已删 CoreData 对象会 signal 5 闪退（lei 实测栈）
         exitOrganize()
+        viewModel.removeBooks(targets)
         Task { await viewModel.forceReload() }
     }
 
@@ -448,7 +448,7 @@ struct BookshelfView: View {
                 columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: gridColumnCount),
                 spacing: 18
             ) {
-                ForEach(viewModel.books, id: \.bookId) { book in
+                ForEach(viewModel.books, id: \.objectID) { book in
                     Button {
                         if organizing {
                             toggleSelection(book)
@@ -488,7 +488,7 @@ struct BookshelfView: View {
 
     private var bookListView: some View {
         List {
-            ForEach(viewModel.books, id: \.bookId) { book in
+            ForEach(viewModel.books, id: \.objectID) { book in
                 Button {
                     if organizing {
                         toggleSelection(book)
@@ -507,10 +507,11 @@ struct BookshelfView: View {
                 .listRowBackground(Color.clear)
             }
             .onDelete { indexSet in
-                if let index = indexSet.first {
-                    viewModel.removeBook(viewModel.books[index])
-                    Task { await viewModel.forceReload() }
+                let targets = indexSet.compactMap {
+                    viewModel.books.indices.contains($0) ? viewModel.books[$0] : nil
                 }
+                viewModel.removeBooks(targets)
+                Task { await viewModel.forceReload() }
             }
             // 列表模式同样分页加载（旧版只有书格有哨兵，列表
             // 超过一页 50 本永远看不到后面的）

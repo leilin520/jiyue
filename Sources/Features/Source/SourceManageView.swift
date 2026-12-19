@@ -35,7 +35,7 @@ struct SourceManageView: View {
                         imageName: "square.grid.2x2"
                     )
                 } else {
-                    ForEach(viewModel.sources, id: \.sourceId) { source in
+                    ForEach(viewModel.sources, id: \.objectID) { source in
                         SourceItemView(
                             source: source,
                             isSelected: selectedSources.contains(source.sourceId),

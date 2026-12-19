@@ -107,17 +107,22 @@ struct ReadingRecordView: View {
     }
 
     private func deleteRecords(at offsets: IndexSet) {
-        let context = CoreDataStack.shared.viewContext
-        for index in offsets {
-            context.delete(books[index])
+        // 先摘数组再删对象，防 SwiftUI 访问已删对象闪退
+        let targets = offsets.compactMap {
+            books.indices.contains($0) ? books[$0] : nil
         }
+        books.removeAll { book in targets.contains { $0.objectID == book.objectID } }
+        let context = CoreDataStack.shared.viewContext
+        targets.forEach { context.delete($0) }
         try? CoreDataStack.shared.save()
         reload()
     }
 
     private func clearAll() {
+        let targets = books
+        books = []
         let context = CoreDataStack.shared.viewContext
-        books.forEach { context.delete($0) }
+        targets.forEach { context.delete($0) }
         try? CoreDataStack.shared.save()
         reload()
     }
