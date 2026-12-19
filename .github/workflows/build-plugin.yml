@@ -12,6 +12,9 @@ name: Build jiyue plugin
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15
@@ -42,6 +45,12 @@ jobs:
 
       - name: Install xcodegen
         run: brew install xcodegen
+
+      - name: Restore app icon (stored as base64 text)
+        run: |
+          mkdir -p Resources/Assets.xcassets/AppIcon.appiconset
+          base64 -d -i Resources/AppIcon-1024.png.b64 -o Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          ls -lh Resources/Assets.xcassets/AppIcon.appiconset/
 
       - name: Generate Xcode project
         run: xcodegen generate
@@ -82,3 +91,45 @@ jobs:
         with:
           name: jiyue.gnoixplugin
           path: jiyue.gnoixplugin.zip
+
+      - name: Build standalone app (unsigned)
+        run: |
+          xcodebuild -project Jiyue.xcodeproj \
+            -scheme JiyueApp \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath DerivedDataApp \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO \
+            build
+          APP=DerivedDataApp/Build/Products/Release-iphoneos/Jiyue.app
+          test -f "$APP/Jiyue" || { echo "app binary missing"; exit 1; }
+          rm -rf Payload Jiyue.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          ditto -c -k Payload Jiyue.ipa
+          ls -lh Jiyue.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jiyue-ipa
+          path: Jiyue.ipa
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(python3 -c "import json;print(json.load(open('manifest.json'))['version'])")
+          TAG="v$VERSION"
+          NOTES="己阅 $VERSION
+
+          - Jiyue.ipa：独立 App 版（未签名，需 AltStore/自签工具签名后安装；数据与 Gnoix 插件版不互通，可用安卓备份导入迁移）
+          - jiyue.gnoixplugin.zip：Gnoix 插件版，解压后在 Gnoix 插件管理里导入 zip
+
+          基于 oilycn/legado-ios（GPL-3.0）二创，非官方版。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Jiyue.ipa jiyue.gnoixplugin.zip --clobber
+          else
+            gh release create "$TAG" Jiyue.ipa jiyue.gnoixplugin.zip --title "己阅 $TAG" --notes "$NOTES"
+          fi
+          gh release view "$TAG" --json url -q .url
