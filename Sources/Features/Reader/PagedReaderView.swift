@@ -52,8 +52,13 @@ struct PagedReaderView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let headerHeight: CGFloat = layout.isHeaderVisible ? 30 : 0
-            let footerHeight: CGFloat = layout.isFooterVisible ? 30 : 0
+            // 页眉栏高 = 上边距 + 文字行 21 + 分隔线 1（默认上边距 8 时
+            // 与旧版 30 等高）；页脚同理，下边距在文字下方。
+            // 边距变化会改变 pageArea 高度，onChange(pageArea) 触发重新分页。
+            let headerHeight: CGFloat = layout.isHeaderVisible
+                ? CGFloat(max(0, layout.headerTopMargin)) + 22 : 0
+            let footerHeight: CGFloat = layout.isFooterVisible
+                ? CGFloat(max(0, layout.footerBottomMargin)) + 22 : 0
             let pageArea = CGSize(
                 width: geometry.size.width,
                 height: max(0, geometry.size.height - headerHeight - footerHeight))
@@ -136,6 +141,7 @@ struct PagedReaderView: View {
 
     private var headerBar: some View {
         VStack(spacing: 0) {
+            Color.clear.frame(height: CGFloat(max(0, layout.headerTopMargin)))
             HStack(spacing: 0) {
                 if layout.headerAlignment == .center { Spacer() }
                 Text(viewModel.currentChapter?.title ?? viewModel.currentBook?.name ?? "")
@@ -145,9 +151,11 @@ struct PagedReaderView: View {
                 Spacer()
             }
             .padding(.horizontal, CGFloat(max(layout.marginLeft, layout.marginRight)))
-            .frame(maxHeight: .infinity)
+            .frame(height: 21)
             if layout.showHeaderFooterSeparator {
                 Divider().background(chromeTextColor.opacity(0.4))
+            } else {
+                Color.clear.frame(height: 1)
             }
         }
     }
@@ -156,6 +164,8 @@ struct PagedReaderView: View {
         VStack(spacing: 0) {
             if layout.showHeaderFooterSeparator {
                 Divider().background(chromeTextColor.opacity(0.4))
+            } else {
+                Color.clear.frame(height: 1)
             }
             HStack(spacing: 0) {
                 if layout.effectiveFooterAlignment == .center { Spacer() }
@@ -166,7 +176,8 @@ struct PagedReaderView: View {
                 Spacer()
             }
             .padding(.horizontal, CGFloat(max(layout.marginLeft, layout.marginRight)))
-            .frame(maxHeight: .infinity)
+            .frame(height: 21)
+            Color.clear.frame(height: CGFloat(max(0, layout.footerBottomMargin)))
         }
     }
 

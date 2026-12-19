@@ -445,6 +445,9 @@ struct ReaderLayoutSettingsView: View {
             }
 
             Section("章节标题") {
+                SegmentedRow(title: "标题对齐",
+                             selection: store.binding(\.titleAlignment),
+                             options: ReaderTitleAlignment.allCases.map { ($0, $0.displayName) })
                 LayoutSliderRow(title: "标题字号倍数",
                                 value: store.binding(\.titleFontScale),
                                 range: 1.0...2.0, step: 0.1,
@@ -517,6 +520,18 @@ struct ReaderHeaderFooterSection: View {
             Toggle("显示页眉", isOn: store.binding(\.showHeader))
             Toggle("显示页脚", isOn: store.binding(\.showFooter))
             Toggle("分隔线", isOn: store.binding(\.showHeaderFooterSeparator))
+            LayoutSliderRow(title: "页眉上边距",
+                            value: store.binding(\.headerTopMargin),
+                            range: 0...40, step: 2,
+                            format: { "\(Int($0))" })
+                .disabled(!layout.isHeaderVisible)
+                .opacity(layout.isHeaderVisible ? 1 : 0.4)
+            LayoutSliderRow(title: "页脚下边距",
+                            value: store.binding(\.footerBottomMargin),
+                            range: 0...40, step: 2,
+                            format: { "\(Int($0))" })
+                .disabled(!layout.isFooterVisible)
+                .opacity(layout.isFooterVisible ? 1 : 0.4)
         }
     }
 }

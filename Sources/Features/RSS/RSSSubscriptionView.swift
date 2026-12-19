@@ -8,6 +8,10 @@
 import SwiftUI
 import JavaScriptCore
 import UniformTypeIdentifiers
+import WebKit
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - 模型
 
@@ -86,16 +90,111 @@ struct LegadoRssSource: Identifiable, Codable, Hashable {
                 if t.isEmpty { continue }
                 if let range = t.range(of: "::") {
                     result.append((String(t[..<range.lowerBound]),
-                                   String(t[range.upperBound...])))
+                                   Self.cleanedLegadoURL(String(t[range.upperBound...]))))
                 } else {
-                    result.append((t, t))
+                    result.append((t, Self.cleanedLegadoURL(t)))
                 }
             }
         }
         if result.isEmpty {
-            result.append(("全部", sourceUrl))
+            result.append(("全部", cleanedSourceUrl))
         }
         return result
+    }
+
+    // MARK: - singleUrl（单 URL 源）
+
+    /// 是否有能抓文章列表的规则：ruleArticles，或 sortUrl 分类
+    /// （分类页按标准 RSS/Atom 解析）。样本 149 条里 singleUrl 67 条，
+    /// 其中 63 条无任何规则、4 条带 ruleArticles。
+    var hasArticleRules: Bool {
+        let articles = ruleArticles?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sort = sortUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !articles.isEmpty || !sort.isEmpty
+    }
+
+    /// Legado 语义：singleUrl 且无规则的源没有文章列表可抓，
+    /// 点开直接用浏览器打开 sourceUrl；有规则的仍走文章列表
+    /// （列表页右上角地球按钮可改用浏览器打开）。
+    var opensInBrowser: Bool { singleUrl && !hasArticleRules }
+
+    /// 去掉 Legado URL 选项后缀后的 sourceUrl，如
+    /// https://www.pixiv.net/novel,{"js":"java.longToast(...)"}
+    var cleanedSourceUrl: String { Self.cleanedLegadoURL(sourceUrl) }
+
+    /// 浏览器要打开的 URL：只认 http/https；中文域名等非 ASCII
+    /// 字符百分号编码后重试。yuedu:// 这类非网页链接返回 nil，
+    /// 由浏览器页给出提示而不是白屏。
+    var browserURL: URL? {
+        let cleaned = cleanedSourceUrl
+        guard cleaned.hasPrefix("http://") || cleaned.hasPrefix("https://") else {
+            return nil
+        }
+        if let url = URL(string: cleaned) { return url }
+        var encoded = ""
+        for scalar in cleaned.unicodeScalars {
+            if scalar.isASCII {
+                encoded.unicodeScalars.append(scalar)
+            } else {
+                for byte in String(scalar).utf8 {
+                    encoded += String(format: "%%%02X", byte)
+                }
+            }
+        }
+        return URL(string: encoded)
+    }
+
+    /// 首屏请求要带的请求头：source.header 的 JSON，加上 URL 选项
+    /// 后缀里 {"headers":{...}} 的部分（选项优先）。
+    var browserHeaders: [String: String] {
+        var headers: [String: String] = [:]
+        if let header, !header.isEmpty,
+           let data = header.data(using: .utf8),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (k, v) in dict { headers[k] = "\(v)" }
+        }
+        if let options = Self.legadoURLOptions(sourceUrl),
+           let optionHeaders = options["headers"] as? [String: Any] {
+            for (k, v) in optionHeaders { headers[k] = "\(v)" }
+        }
+        return headers
+    }
+
+    /// 剥 Legado URL 后缀：`url,{"js":...}` / `url,{"headers":...}` /
+    /// `url@js:...`。只剥能确认是选项的部分，URL 里正常的逗号不动：
+    /// `,{` 后能解析成 JSON 对象、或含 "js"/"method"/"headers" 键时才剥。
+    static func cleanedLegadoURL(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = s.range(of: "@js:") {
+            s = String(s[..<range.lowerBound])
+        }
+        var searchFrom = s.startIndex
+        while let range = s.range(of: ",{", range: searchFrom..<s.endIndex) {
+            let tail = String(s[range.lowerBound...].dropFirst())
+            if legadoURLOptions(s) != nil
+                || tail.contains("\"js\"") || tail.contains("'js'")
+                || tail.contains("\"method\"") || tail.contains("\"headers\"") {
+                return String(s[..<range.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            searchFrom = range.upperBound
+        }
+        return s
+    }
+
+    /// 取 `url,{...}` 后缀里的选项 JSON（解析不了返回 nil）
+    static func legadoURLOptions(_ raw: String) -> [String: Any]? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var searchFrom = s.startIndex
+        while let range = s.range(of: ",{", range: searchFrom..<s.endIndex) {
+            let tail = String(s[range.lowerBound...].dropFirst())
+            if let data = tail.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return obj
+            }
+            searchFrom = range.upperBound
+        }
+        return nil
     }
 }
 
@@ -296,7 +395,7 @@ enum LegadoRssRule {
             if key.isEmpty { continue }
             if let dict = current as? [String: Any] {
                 current = dict[key]
-            } else if let array = current as? [Any], let i = Int(key), i < array.count {
+            } else if let array = current as? [Any], let i = Int(key), array.indices.contains(i) {
                 current = array[i]
             } else {
                 return ""
@@ -340,6 +439,7 @@ enum LegadoRssRule {
     static func evalJS(_ js: String, result: String, baseUrl: String,
                        element: Any? = nil) -> String {
         guard let ctx = JSContext() else { return "" }
+        ctx.exceptionHandler = { _, _ in }
         ctx.setObject(result, forKeyedSubscript: "result" as NSString)
         ctx.setObject(baseUrl, forKeyedSubscript: "baseUrl" as NSString)
         // JSON 元素时把字段挂到 $ 上，方便 {{$.x}} 之外的 JS
@@ -375,7 +475,7 @@ enum LegadoRssRule {
             var current: Any? = json
             for key in path.split(separator: ".").map(String.init) where !key.isEmpty {
                 if let dict = current as? [String: Any] { current = dict[key] }
-                else if let array = current as? [Any], let i = Int(key), i < array.count {
+                else if let array = current as? [Any], let i = Int(key), array.indices.contains(i) {
                     current = array[i]
                 } else { return [] }
             }
@@ -447,9 +547,28 @@ struct RSSSubscriptionView: View {
     @State private var importMessage: String?
     /// 状态驱动导航：旧图册模式是透明 EmptyView 的 NavigationLink（零尺寸，
     /// 点不中），列表模式 NavigationLink 嵌 List + contextMenu 也不稳；
-    /// 改 Button + navigationDestination(isPresented:)，退出后状态清零，
-    /// 马上能点下一个。
-    @State private var selectedSource: LegadoRssSource?
+    /// 改 Button + navigationDestination(isPresented:)（部署目标 iOS 16，
+    /// item: 版是 iOS 17 API 不能用），退出后 destination 清零，
+    /// 马上能点下一个。singleUrl 无规则源进浏览器页，其余进文章列表；
+    /// 长按菜单可对任意源改走浏览器。
+    @State private var destination: RssDestination?
+
+    enum RssDestination {
+        case articles(LegadoRssSource)
+        case browser(LegadoRssSource)
+    }
+
+    /// destination 的 Bool 包装：非 nil 即推出，退出（置 false）时清零
+    private var destinationPresented: Binding<Bool> {
+        Binding(
+            get: { destination != nil },
+            set: { if !$0 { destination = nil } }
+        )
+    }
+
+    private func open(_ source: LegadoRssSource) {
+        destination = source.opensInBrowser ? .browser(source) : .articles(source)
+    }
 
     private var groups: [String] {
         Array(Set(store.sources.compactMap { $0.sourceGroup }.filter { !$0.isEmpty })).sorted()
@@ -489,6 +608,9 @@ struct RSSSubscriptionView: View {
                 }
             }
         }
+        // 内容先撑满整页，背景只挂 .background 不参与布局，
+        // 背景图再窄也不会把页面挤成竖条
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .scrollContentBackground(.hidden)
         .background { ShelfBackgroundLayer() }
         // 去掉「订阅源 (148)」标题行，列表上移；切换/导入按钮注册到顶栏右上角
@@ -500,12 +622,14 @@ struct RSSSubscriptionView: View {
             // 文章列表/正文页各自按 pageActive 取消任务）
             if active { registerTopBar() }
         }
-        .navigationDestination(isPresented: Binding(
-            get: { selectedSource != nil },
-            set: { if !$0 { selectedSource = nil } }
-        )) {
-            if let source = selectedSource {
-                RssSourceArticlesView(source: source)
+        .navigationDestination(isPresented: destinationPresented) {
+            if let destination {
+                switch destination {
+                case .articles(let source):
+                    RssSourceArticlesView(source: source)
+                case .browser(let source):
+                    RssSingleUrlBrowserView(source: source)
+                }
             }
         }
         .sheet(isPresented: $showingImport) {
@@ -556,7 +680,7 @@ struct RSSSubscriptionView: View {
         List {
             ForEach(filtered) { source in
                 Button {
-                    selectedSource = source
+                    open(source)
                 } label: {
                     HStack(spacing: 12) {
                         RssSourceIcon(source: source)
@@ -576,6 +700,11 @@ struct RSSSubscriptionView: View {
                 .buttonStyle(.plain)
                 .listRowBackground(Color.clear)
                 .contextMenu {
+                    if !source.opensInBrowser {
+                        Button { destination = .browser(source) } label: {
+                            Label("在浏览器打开", systemImage: "globe")
+                        }
+                    }
                     Button(role: .destructive) { store.remove(source) } label: {
                         Label("删除", systemImage: "trash")
                     }
@@ -595,7 +724,7 @@ struct RSSSubscriptionView: View {
                       spacing: 16) {
                 ForEach(filtered) { source in
                     Button {
-                        selectedSource = source
+                        open(source)
                     } label: {
                         VStack(spacing: 6) {
                             RssSourceIcon(source: source, size: 56)
@@ -609,6 +738,11 @@ struct RSSSubscriptionView: View {
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
+                        if !source.opensInBrowser {
+                            Button { destination = .browser(source) } label: {
+                                Label("在浏览器打开", systemImage: "globe")
+                            }
+                        }
                         Button(role: .destructive) { store.remove(source) } label: {
                             Label("删除", systemImage: "trash")
                         }
@@ -737,7 +871,24 @@ struct RssSourceArticlesView: View {
     @State private var isLoading = false
     @State private var errorText: String?
     @State private var loadTask: Task<Void, Never>?
-    @State private var selectedArticle: RssArticleItem?
+    @State private var loadGeneration = 0
+    /// 文章正文 / 浏览器共用一个 navigationDestination(isPresented:)，
+    /// 同一视图挂两个 isPresented 版目的地不可靠；部署目标 iOS 16，
+    /// item: 版是 iOS 17 API 不能用，枚举 destination 用 Bool 包装
+    @State private var destination: ArticlesDestination?
+
+    enum ArticlesDestination {
+        case article(RssArticleItem)
+        case browser
+    }
+
+    /// destination 的 Bool 包装：非 nil 即推出，退出（置 false）时清零
+    private var destinationPresented: Binding<Bool> {
+        Binding(
+            get: { destination != nil },
+            set: { if !$0 { destination = nil } }
+        )
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -773,14 +924,18 @@ struct RssSourceArticlesView: View {
                 VStack(spacing: 10) {
                     Text(errorText).font(.caption).foregroundColor(.secondary)
                         .multilineTextAlignment(.center).padding(.horizontal)
-                    Button("重试") { reload() }
+                    HStack(spacing: 16) {
+                        Button("重试") { reload() }
+                        Button("在浏览器打开") { destination = .browser }
+                    }
                 }
+                .frame(maxWidth: .infinity)
                 Spacer()
             } else {
                 List {
                     ForEach(articles) { article in
                         Button {
-                            selectedArticle = article
+                            destination = .article(article)
                         } label: {
                             HStack(spacing: 10) {
                                 if !article.image.isEmpty, let url = URL(string: article.image) {
@@ -822,20 +977,36 @@ struct RssSourceArticlesView: View {
                 .scrollContentBackground(.hidden)
             }
         }
+        // 内容撑满整页；背景图只挂 .background，不参与布局，
+        // 不会把文章列表挤成竖条
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { ShelfBackgroundLayer() }
         .navigationTitle(source.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
-        .navigationDestination(isPresented: Binding(
-            get: { selectedArticle != nil },
-            set: { if !$0 { selectedArticle = nil } }
-        )) {
-            if let article = selectedArticle {
-                RssArticleContentView(source: source, article: article)
+        .toolbar {
+            // 有规则的 singleUrl 源默认走文章列表，仍可改用浏览器打开原站
+            if source.singleUrl {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { destination = .browser } label: {
+                        Image(systemName: "globe")
+                    }
+                    .accessibilityLabel("在浏览器打开")
+                }
+            }
+        }
+        .navigationDestination(isPresented: destinationPresented) {
+            if let destination {
+                switch destination {
+                case .article(let article):
+                    RssArticleContentView(source: source, article: article)
+                case .browser:
+                    RssSingleUrlBrowserView(source: source)
+                }
             }
         }
         .onAppear { if pageActive, articles.isEmpty && !isLoading { reload() } }
-        .onDisappear { loadTask?.cancel() }
+        .onDisappear { loadTask?.cancel(); loadTask = nil; isLoading = false }
         .onChange(of: pageActive) { active in
             if active {
                 // 解冻：没抓完的补抓，已有文章直接保留不重抓
@@ -851,7 +1022,7 @@ struct RssSourceArticlesView: View {
 
     private var currentCategoryUrl: String {
         let cats = source.categories
-        guard cats.indices.contains(categoryIndex) else { return source.sourceUrl }
+        guard cats.indices.contains(categoryIndex) else { return source.cleanedSourceUrl }
         return cats[categoryIndex].url
     }
 
@@ -863,7 +1034,7 @@ struct RssSourceArticlesView: View {
         var url = currentCategoryUrl
         url = url.replacingOccurrences(of: "{{page}}", with: "\(page)")
         url = url.replacingOccurrences(of: "{{page-1}}", with: "\(page - 1)")
-        return LegadoRssRule.resolve(url, base: source.sourceUrl)
+        return LegadoRssRule.resolve(url, base: source.cleanedSourceUrl)
     }
 
     private func reload() {
@@ -874,17 +1045,18 @@ struct RssSourceArticlesView: View {
     }
 
     private func loadMore() {
+        // 页码成功后才推进：失败/冻结取消后重试不跳页
         if let nextPageUrl {
-            page += 1
-            load(url: nextPageUrl, append: true)
+            load(url: nextPageUrl, append: true, targetPage: page + 1)
         } else if hasPageTemplate {
-            page += 1
-            load(url: categoryUrl(page: page), append: true)
+            load(url: categoryUrl(page: page + 1), append: true, targetPage: page + 1)
         }
     }
 
-    private func load(url: String, append: Bool) {
+    private func load(url: String, append: Bool, targetPage: Int? = nil) {
         loadTask?.cancel()
+        loadGeneration += 1
+        let gen = loadGeneration
         isLoading = true
         errorText = nil
         loadTask = Task {
@@ -892,28 +1064,30 @@ struct RssSourceArticlesView: View {
                 let (body, finalUrl) = try await LegadoRssNet.fetch(url: url, source: source)
                 if Task.isCancelled { return }
                 let items = parseArticles(body: body, baseUrl: finalUrl)
+                // 下一页规则
+                var next: String?
+                if let nextRule = source.ruleNextPage, !nextRule.isEmpty,
+                   nextRule != "page" {
+                    let doc = try? SwiftSoup.parse(body)
+                    let parsed = LegadoRssRule.string(rule: nextRule, element: doc, baseUrl: finalUrl)
+                    next = parsed.isEmpty ? nil : parsed
+                }
                 await MainActor.run {
+                    // 旧分类/旧请求的迟到结果不写回（generation 校验）
+                    guard gen == loadGeneration else { return }
                     if append { articles.append(contentsOf: items) }
                     else { articles = items }
+                    if let targetPage { page = targetPage }
+                    nextPageUrl = next
                     if items.isEmpty && !append {
                         errorText = "没有抓到文章（规则可能不适配或站点拦截）"
                     }
                     isLoading = false
                 }
-                // 下一页规则
-                if let nextRule = source.ruleNextPage, !nextRule.isEmpty,
-                   nextRule != "page" {
-                    let doc = try? SwiftSoup.parse(body)
-                    let next = LegadoRssRule.string(rule: nextRule, element: doc, baseUrl: finalUrl)
-                    await MainActor.run {
-                        nextPageUrl = next.isEmpty ? nil : next
-                    }
-                } else {
-                    await MainActor.run { nextPageUrl = nil }
-                }
             } catch {
                 if Task.isCancelled { return }
                 await MainActor.run {
+                    guard gen == loadGeneration else { return }
                     errorText = "加载失败：\(error.localizedDescription)"
                     isLoading = false
                 }
@@ -1060,8 +1234,11 @@ struct RssArticleContentView: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
         }
+        // ScrollView 撑满整页，背景图只挂 .background 不参与布局
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { ShelfBackgroundLayer() }
         .navigationTitle(source.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -1168,5 +1345,318 @@ struct RssArticleContentView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - singleUrl 浏览器页（内置 WKWebView）
+
+/// singleUrl 无规则源的打开方式（Legado 语义）：直接浏览器打开
+/// sourceUrl（已剥 ,{"js":...} 等选项后缀）。带网页后退/前进/刷新，
+/// 系统导航返回回订阅列表。Cookie 走默认持久化存储，登录态保留。
+struct RssSingleUrlBrowserView: View {
+    let source: LegadoRssSource
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var controller: RssWebController
+
+    init(source: LegadoRssSource) {
+        self.source = source
+        _controller = StateObject(wrappedValue: RssWebController(source: source))
+    }
+
+    var body: some View {
+        Group {
+            if let url = source.browserURL {
+                VStack(spacing: 0) {
+                    if controller.isLoading {
+                        ProgressView(value: controller.progress)
+                            .progressViewStyle(.linear)
+                    }
+                    if let notice = controller.noticeText {
+                        HStack(spacing: 8) {
+                            Text(notice)
+                                .font(.caption)
+                                .lineLimit(2)
+                            Spacer()
+                            Button {
+                                controller.noticeText = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                            }
+                            .accessibilityLabel("关闭提示")
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.orange.opacity(0.15))
+                    }
+                    RssWebView(controller: controller, url: url)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 40))
+                        .foregroundColor(.secondary)
+                    Text("这个源的地址不是网页链接，无法在浏览器打开")
+                        .font(.subheadline)
+                        .multilineTextAlignment(.center)
+                    Text(source.cleanedSourceUrl)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.center)
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground))
+        .navigationTitle(source.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button {
+                    // 有网页历史先退网页，没有就退回订阅列表
+                    if controller.canGoBack {
+                        controller.goBack()
+                    } else {
+                        dismiss()
+                    }
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .accessibilityLabel("返回")
+                Button {
+                    controller.goForward()
+                } label: {
+                    Image(systemName: "chevron.right")
+                }
+                .disabled(!controller.canGoForward)
+                .accessibilityLabel("前进")
+                Button {
+                    if controller.isLoading {
+                        controller.stopLoading()
+                    } else {
+                        controller.reload()
+                    }
+                } label: {
+                    Image(systemName: controller.isLoading ? "xmark" : "arrow.clockwise")
+                }
+                .accessibilityLabel(controller.isLoading ? "停止加载" : "刷新")
+            }
+        }
+    }
+}
+
+/// 不标 @MainActor：WKNavigationDelegate/WKUIDelegate 回调本身就在主线程，
+/// 标了反而和协议的非隔离要求冲突。KVO 回调手动切主线程更新 @Published。
+final class RssWebController: NSObject, ObservableObject {
+    let source: LegadoRssSource
+    @Published var canGoBack = false
+    @Published var canGoForward = false
+    @Published var isLoading = false
+    @Published var progress: Double = 0
+    @Published var noticeText: String?
+
+    private weak var webView: WKWebView?
+    private var observations: [NSKeyValueObservation] = []
+
+    init(source: LegadoRssSource) {
+        self.source = source
+        super.init()
+    }
+
+    func makeWebView(url: URL) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = source.enableJs
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        self.webView = webView
+
+        observations = [
+            webView.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
+                let value = view.estimatedProgress
+                DispatchQueue.main.async { self?.progress = value }
+            },
+            webView.observe(\.canGoBack, options: [.new]) { [weak self] view, _ in
+                let value = view.canGoBack
+                DispatchQueue.main.async { self?.canGoBack = value }
+            },
+            webView.observe(\.canGoForward, options: [.new]) { [weak self] view, _ in
+                let value = view.canGoForward
+                DispatchQueue.main.async { self?.canGoForward = value }
+            },
+            webView.observe(\.isLoading, options: [.new]) { [weak self] view, _ in
+                let value = view.isLoading
+                DispatchQueue.main.async { self?.isLoading = value }
+            }
+        ]
+
+        var request = URLRequest(url: url)
+        let headers = source.browserHeaders
+        if !headers.keys.contains(where: { $0.lowercased() == "user-agent" }) {
+            request.setValue(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) "
+                    + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                    + "Version/16.5 Mobile/15E148 Safari/604.1",
+                forHTTPHeaderField: "User-Agent")
+        }
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        webView.load(request)
+        return webView
+    }
+
+    func teardown() {
+        observations.forEach { $0.invalidate() }
+        observations = []
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        webView?.uiDelegate = nil
+        webView = nil
+    }
+
+    func goBack() { webView?.goBack() }
+    func goForward() { webView?.goForward() }
+    func stopLoading() { webView?.stopLoading() }
+
+    func reload() {
+        if webView?.url == nil, let url = source.browserURL {
+            webView?.load(URLRequest(url: url))
+        } else {
+            webView?.reload()
+        }
+    }
+}
+
+extension RssWebController: WKNavigationDelegate, WKUIDelegate {
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let scheme = navigationAction.request.url?.scheme?.lowercased() ?? ""
+        if ["http", "https", "about", "data", "blob"].contains(scheme) {
+            decisionHandler(.allow)
+        } else {
+            // yuedu://、intent://、各 App scheme：不跳出插件，给个提示
+            decisionHandler(.cancel)
+            noticeText = "已拦截跳转到其他应用（\(scheme)://）"
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
+                 withError error: Error) {
+        reportLoadError(error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        reportLoadError(error)
+    }
+
+    private func reportLoadError(_ error: Error) {
+        let nsError = error as NSError
+        // -999 是主动取消（后退/刷新打断），不算失败
+        guard nsError.code != NSURLErrorCancelled else { return }
+        noticeText = "加载失败：\(error.localizedDescription)"
+    }
+
+    /// target=_blank 链接在当前页打开，不丢页面
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.targetFrame == nil || navigationAction.targetFrame?.isMainFrame == false {
+            webView.load(navigationAction.request)
+        }
+        return nil
+    }
+
+    // JS 弹窗：不实现的话站点 alert/confirm 会直接被吞，登录类页面会卡住
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping () -> Void) {
+        presentAlert(title: nil, message: message, actions: [
+            UIAlertAction(title: "好", style: .default) { _ in completionHandler() }
+        ]) {
+            completionHandler()
+        }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (Bool) -> Void) {
+        presentAlert(title: nil, message: message, actions: [
+            UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) },
+            UIAlertAction(title: "好", style: .default) { _ in completionHandler(true) }
+        ]) {
+            completionHandler(false)
+        }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+        alert.addTextField { $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+            completionHandler(nil)
+        })
+        alert.addAction(UIAlertAction(title: "好", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        present(alert) { completionHandler(nil) }
+    }
+
+    private func presentAlert(title: String?, message: String,
+                              actions: [UIAlertAction],
+                              onFailure: @escaping () -> Void) {
+        let alert = UIAlertController(title: title, message: message,
+                                      preferredStyle: .alert)
+        actions.forEach { alert.addAction($0) }
+        present(alert, onFailure: onFailure)
+    }
+
+    private func present(_ alert: UIAlertController,
+                         onFailure: @escaping () -> Void) {
+        guard let presenter = Self.topViewController() else {
+            onFailure()
+            return
+        }
+        presenter.present(alert, animated: true)
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        var top = scene?.windows.first { $0.isKeyWindow }?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+}
+
+private struct RssWebView: UIViewRepresentable {
+    let controller: RssWebController
+    let url: URL
+
+    func makeUIView(context: Context) -> WKWebView {
+        controller.makeWebView(url: url)
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        // 不在此处重载，避免 SwiftUI 刷新把网页打回首页
+    }
+
+    static func dismantleUIView(_ webView: WKWebView, coordinator: ()) {
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
     }
 }

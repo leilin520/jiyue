@@ -7,6 +7,9 @@
 
 import SwiftUI
 import CoreData
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct BookDetailView: View {
     @StateObject private var viewModel: BookDetailViewModel
@@ -14,6 +17,10 @@ struct BookDetailView: View {
     @State private var showingSourceSelection = false
     @State private var navigatingToReader = false
     @Environment(\.dismiss) var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    /// 封面图与平均亮度：决定背景罩与文字黑白（见下方调色板）
+    @State private var coverImage: UIImage?
+    @State private var coverLuminance: Double?
     
     let book: Book
     
@@ -22,6 +29,35 @@ struct BookDetailView: View {
         _viewModel = StateObject(wrappedValue: BookDetailViewModel(book: book))
     }
     
+    // MARK: - 文字自适应黑白
+    //
+    // 背景是封面模糊图 + 罩层：封面偏暗用黑罩 + 白字，偏亮用白罩 +
+    // 黑字（罩与字同侧）；没封面/封面没加载出来时跟随系统深浅色。
+    // 旧版罩层恒定黑 0.6、文字却跟随系统，浅色模式下黑字压暗背景看不清。
+
+    private var isDarkBackground: Bool {
+        if let coverLuminance {
+            return coverLuminance < 0.5
+        }
+        return colorScheme == .dark
+    }
+
+    private var primaryTextColor: Color { isDarkBackground ? .white : .black }
+    private var secondaryTextColor: Color {
+        isDarkBackground ? Color.white.opacity(0.72) : Color.black.opacity(0.6)
+    }
+    /// 卡片底：深色背景上提亮一档，浅色背景上压暗一档
+    private var cardBackgroundColor: Color {
+        isDarkBackground ? Color.white.opacity(0.14) : Color.black.opacity(0.05)
+    }
+    /// 链接/进度等强调色：深色背景上用亮蓝，纯 .blue 压暗背景对比不够
+    private var accentTextColor: Color {
+        isDarkBackground ? Color(red: 0.55, green: 0.8, blue: 1) : .blue
+    }
+    private var latestChapterColor: Color {
+        isDarkBackground ? Color(red: 1, green: 0.76, blue: 0.42) : .orange
+    }
+
     var body: some View {
         ZStack {
             ScrollView {
@@ -103,28 +139,77 @@ struct BookDetailView: View {
             ReaderView(book: book)
         }
         .background {
-            // 背景模糊效果
-            if let coverUrl = book.displayCoverUrl, !coverUrl.isEmpty {
-                AsyncImage(url: URL(string: coverUrl)) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .blur(radius: 30)
-                            .overlay(Color.black.opacity(0.6))
-                            .ignoresSafeArea()
-                    default:
-                        Color.clear
-                    }
+            // 背景模糊效果：封面图放 .background 不参与布局；
+            // 罩层与文字同侧（暗封面黑罩白字、亮封面白罩黑字）
+            ZStack {
+                Color(.systemBackground)
+                if let coverImage {
+                    Image(uiImage: coverImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .blur(radius: 30)
+                    (isDarkBackground ? Color.black : Color.white)
+                        .opacity(0.55)
                 }
             }
+            .ignoresSafeArea()
+            .clipped()
         }
         .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .task {
             await viewModel.loadChapters()
         }
+        .task(id: book.displayCoverUrl) {
+            await loadCoverForBackground()
+        }
+    }
+
+    /// 加载封面算平均亮度，定背景罩与文字黑白。封面 URL 可能带
+    /// ,{"headers":...} 选项后缀，复用书架封面的拆分/规范化。
+    private func loadCoverForBackground() async {
+        guard let raw = book.displayCoverUrl,
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var image: UIImage?
+        if trimmed.hasPrefix("/") {
+            image = UIImage(contentsOfFile: trimmed)
+        } else if trimmed.hasPrefix("file://"), let fileURL = URL(string: trimmed) {
+            image = UIImage(contentsOfFile: fileURL.path)
+        } else {
+            let (urlPart, optionHeaders) = BookCoverView.splitOptions(trimmed)
+            if let url = BookCoverView.normalizedURL(urlPart, baseUrl: book.coverBaseUrl) {
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 15
+                for (key, value) in optionHeaders {
+                    request.setValue(value, forHTTPHeaderField: key)
+                }
+                if let (data, _) = try? await URLSession.shared.data(for: request) {
+                    image = UIImage(data: data)
+                }
+            }
+        }
+        guard let image, !Task.isCancelled else { return }
+        coverImage = image
+        coverLuminance = Self.averageLuminance(of: image)
+    }
+
+    /// 缩到 1x1 取平均色算感知亮度（0 黑 ~ 1 白）
+    private static func averageLuminance(of image: UIImage) -> Double? {
+        guard let cgImage = image.cgImage else { return nil }
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        guard let context = CGContext(
+            data: &pixel, width: 1, height: 1, bitsPerComponent: 8,
+            bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let r = Double(pixel[0]) / 255
+        let g = Double(pixel[1]) / 255
+        let b = Double(pixel[2]) / 255
+        return 0.299 * r + 0.587 * g + 0.114 * b
     }
     
     // MARK: - 书籍头部
@@ -141,26 +226,27 @@ struct BookDetailView: View {
                 Text(book.name)
                     .font(.title2)
                     .fontWeight(.bold)
+                    .foregroundColor(primaryTextColor)
                     .lineLimit(2)
                 
                 Text(book.author)
                     .font(.body)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(secondaryTextColor)
                 
                 if let kind = book.kind, !kind.isEmpty {
                     Text(kind)
                         .font(.caption)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(Color.blue.opacity(0.1))
-                        .foregroundColor(.blue)
+                        .background(accentTextColor.opacity(0.15))
+                        .foregroundColor(accentTextColor)
                         .cornerRadius(4)
                 }
                 
                 if let wordCount = book.wordCount {
                     Label(wordCount, systemImage: "text.word.count")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(secondaryTextColor)
                 }
                 
                 Spacer()
@@ -170,15 +256,15 @@ struct BookDetailView: View {
                     HStack {
                         Text("阅读进度")
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(secondaryTextColor)
                         Spacer()
                         Text("\(Int(book.readProgress * 100))%")
                             .font(.caption)
-                            .foregroundColor(.blue)
+                            .foregroundColor(accentTextColor)
                     }
                     ProgressView(value: book.readProgress)
                         .progressViewStyle(.linear)
-                        .tint(.blue)
+                        .tint(accentTextColor)
                 }
             }
             
@@ -205,13 +291,16 @@ struct BookDetailView: View {
             }
             .buttonStyle(.bordered)
         }
+        .tint(accentTextColor)
     }
     
     // MARK: - 简介
     private var introductionSection: some View {
-        SectionCard(title: "简介") {
+        SectionCard(title: "简介", titleColor: primaryTextColor,
+                    backgroundColor: cardBackgroundColor) {
             Text(book.displayIntro ?? "")
                 .font(.body)
+                .foregroundColor(primaryTextColor)
                 .lineSpacing(4)
                 .lineLimit(viewModel.isIntroExpanded ? nil : 4)
             
@@ -219,7 +308,7 @@ struct BookDetailView: View {
                 Button(action: { viewModel.isIntroExpanded.toggle() }) {
                     Text(viewModel.isIntroExpanded ? "收起" : "展开")
                         .font(.caption)
-                        .foregroundColor(.blue)
+                        .foregroundColor(accentTextColor)
                 }
             }
         }
@@ -227,24 +316,26 @@ struct BookDetailView: View {
     
     // MARK: - 目录预览
     private var tocPreviewSection: some View {
-        SectionCard(title: "目录") {
+        SectionCard(title: "目录", titleColor: primaryTextColor,
+                    backgroundColor: cardBackgroundColor) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("共 \(book.totalChapterNum) 章")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(secondaryTextColor)
                     
                     Spacer()
                     
                     if let latest = book.latestChapterTitle {
                         Text("最新：\(latest)")
                             .font(.caption)
-                            .foregroundColor(.orange)
+                            .foregroundColor(latestChapterColor)
                     }
                 }
                 
                 if !viewModel.previewChapters.isEmpty {
                     Divider()
+                        .background(secondaryTextColor.opacity(0.35))
                     
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(viewModel.previewChapters) { chapter in
@@ -256,7 +347,7 @@ struct BookDetailView: View {
                                 HStack {
                                     Text("\(chapter.index + 1). \(chapter.title)")
                                         .font(.body)
-                                        .foregroundColor(.primary)
+                                        .foregroundColor(primaryTextColor)
                                         .lineLimit(1)
                                     
                                     Spacer()
@@ -275,7 +366,7 @@ struct BookDetailView: View {
                         Button(action: { showingChapterList = true }) {
                             Text("查看全部章节 →")
                                 .font(.caption)
-                                .foregroundColor(.blue)
+                                .foregroundColor(accentTextColor)
                         }
                     }
                 }
@@ -285,7 +376,8 @@ struct BookDetailView: View {
     
     // MARK: - 书籍信息
     private var bookInfoSection: some View {
-        SectionCard(title: "书籍信息") {
+        SectionCard(title: "书籍信息", titleColor: primaryTextColor,
+                    backgroundColor: cardBackgroundColor) {
             Grid {
                 GridRow {
                     Label("书源", systemImage: "link")
@@ -310,6 +402,7 @@ struct BookDetailView: View {
                 }
             }
             .font(.caption)
+            .foregroundColor(primaryTextColor)
         }
     }
 }
@@ -317,17 +410,20 @@ struct BookDetailView: View {
 // MARK: - Section Card
 struct SectionCard<Content: View>: View {
     let title: String
+    var titleColor: Color = .primary
+    var backgroundColor: Color = Color.gray.opacity(0.05)
     @ViewBuilder let content: Content
     
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title)
                 .font(.headline)
+                .foregroundColor(titleColor)
             
             content
         }
         .padding()
-        .background(Color.gray.opacity(0.05))
+        .background(backgroundColor)
         .cornerRadius(8)
     }
 }
@@ -481,23 +577,13 @@ class BookDetailViewModel: ObservableObject {
     }
 
     private func resolveSource() throws -> BookSource {
-        if let currentSource {
-            return currentSource
+        if let currentSource { return currentSource }
+        guard let source = book.resolveBookSource(in: context) else {
+            throw NSError(domain: "BookDetailViewModel", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "未找到书源，可在阅读页换源"])
         }
-
-        guard let sourceUUID = UUID(uuidString: book.origin) else {
-            throw NSError(domain: "BookDetailViewModel", code: 1, userInfo: [NSLocalizedDescriptionKey: "未找到书源"])
-        }
-
-        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
-        request.fetchLimit = 1
-        request.predicate = NSPredicate(format: "sourceId == %@", sourceUUID as CVarArg)
-        if let source = try context.fetch(request).first {
-            currentSource = source
-            return source
-        }
-
-        throw NSError(domain: "BookDetailViewModel", code: 2, userInfo: [NSLocalizedDescriptionKey: "未找到书源"])
+        currentSource = source
+        return source
     }
 
     private func refreshChapterList(source: BookSource) async throws -> Int {

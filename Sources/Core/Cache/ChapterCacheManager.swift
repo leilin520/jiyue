@@ -209,16 +209,10 @@ final class ChapterCacheManager: ObservableObject {
         // 从网络获取内容
         guard !book.isLocal else { return }
         
-        guard let sourceId = UUID(uuidString: book.origin) else {
-            throw ReaderError.noSource
-        }
-        
+        // origin 是书源 URL 不是 UUID，走共享解析器多键匹配
         let context = CoreDataStack.shared.viewContext
-        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
-        request.predicate = NSPredicate(format: "sourceId == %@", sourceId as CVarArg)
-        request.fetchLimit = 1
-        
-        guard let source = try context.fetch(request).first else {
+        guard let source = book.resolveBookSource(
+            in: context, chapterSourceId: chapter.sourceId) else {
             throw ReaderError.noSource
         }
         

@@ -61,13 +61,23 @@ class ChangeSourceViewModel: ObservableObject {
         
         let totalSources = sources.count
         var completedCount = 0
-        
-        // 并发搜索，限制并发数
-        let semaphore = DispatchSemaphore(value: 5) // 最多 5 个并发
-        
-        for source in sources {
-            let isCurrentSource = source.bookSourceUrl == book.origin
-            
+
+        // 分批并发搜索（每批 8 个源）：旧版建了信号量却没用，
+        // 源有几千个时等于同时发几千个请求，必被限流/拖死。
+        // 批次之间检查取消，「停止」/关页能真正停下来。
+        let batchSize = 8
+        var batchStart = 0
+        while batchStart < sources.count {
+            if Task.isCancelled { break }
+            let batch = Array(sources[batchStart..<min(batchStart + batchSize,
+                                                       sources.count)])
+            batchStart += batch.count
+            searchTasks = []
+            for source in batch {
+            let isCurrentSource = Book.normalizedSourceURL(source.bookSourceUrl)
+                == Book.normalizedSourceURL(book.origin)
+                && Book.normalizedSourceURL(book.origin) != nil
+
             let task = Task { [weak self] in
                 guard !Task.isCancelled else { return }
                 
@@ -110,14 +120,15 @@ class ChangeSourceViewModel: ObservableObject {
                 }
             }
             
-            searchTasks.append(task)
+                searchTasks.append(task)
+            }
+
+            // 等待本批搜索完成再发下一批
+            for task in searchTasks {
+                await task.value
+            }
         }
-        
-        // 等待所有搜索完成
-        for task in searchTasks {
-            await task.value
-        }
-        
+
         isSearching = false
         
         if results.isEmpty {
@@ -169,17 +180,18 @@ class ChangeSourceViewModel: ObservableObject {
             chapter.isVIP = web.isVip
         }
         
+        // 保持阅读进度（通过章节标题匹配）：比例分母要用换源前的总章数，
+        // 先存下来再覆盖 totalChapterNum（旧版覆盖后才算，比例是错的）
+        let oldTotal = max(1, Int(book.totalChapterNum))
         book.totalChapterNum = Int32(webChapters.count)
-        
-        // 保持阅读进度（通过章节标题匹配）
-        if let currentTitle = book.durChapterTitle {
-            if let matchedIndex = webChapters.firstIndex(where: { $0.title == currentTitle }) {
-                book.durChapterIndex = Int32(matchedIndex)
-            } else {
-                // 标题不匹配时，按比例定位
-                let progress = Double(book.durChapterIndex) / max(1, Double(book.totalChapterNum))
-                book.durChapterIndex = Int32(Double(webChapters.count) * progress)
-            }
+        if let currentTitle = book.durChapterTitle,
+           let matchedIndex = webChapters.firstIndex(where: { $0.title == currentTitle }) {
+            book.durChapterIndex = Int32(matchedIndex)
+        } else if !webChapters.isEmpty {
+            let progress = Double(book.durChapterIndex) / Double(oldTotal)
+            book.durChapterIndex = Int32(
+                min(Double(webChapters.count - 1),
+                    Double(webChapters.count) * progress))
         }
         
         try context.save()

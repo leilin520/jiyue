@@ -11,7 +11,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "3.0.1"
+        version: "3.1.2"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -105,37 +105,85 @@ struct JiyueRootView: View {
     }
 
     private var topBar: some View {
-        // HStack 一行排布（不用 ZStack 居中胶囊）：订阅页右上角有两颗按钮，
-        // 居中胶囊会压住搜索按钮拦截点击。
-        HStack(spacing: 10) {
-            Image(systemName: "books.vertical.fill")
-                .font(.title3)
-                .frame(width: 36, height: 44)
-            Picker("", selection: $selection) {
-                Text("书架").tag(0)
-                Text("发现").tag(1)
-                Text("订阅").tag(2)
+        // 三段居中：左右两区等宽（头像靠左、按钮靠右），中间分段
+        // 固定宽，右边按钮颗数随页面变（订阅 2 颗、其余 1 颗）也
+        // 不会把分段挤偏。整体比旧版放大：分段字号 17、高 42，
+        // 头像/按钮图标 20~26，胶囊总高 64（旧版约 56）。
+        GeometryReader { geometry in
+            let innerWidth = geometry.size.width - 24
+            // 两侧各预留约 92 给头像/按钮区；窄屏分段收窄保两侧，
+            // 宽屏分段封顶 216，不无限拉长
+            let segmentWidth = min(216, max(168, innerWidth - 184))
+            let sideWidth = max(0, (innerWidth - segmentWidth) / 2)
+            HStack(spacing: 0) {
+                Image(systemName: "books.vertical.fill")
+                    .font(.system(size: 26, weight: .semibold))
+                    .frame(width: 44, height: 48)
+                    .frame(width: sideWidth, alignment: .leading)
+                segmentControl
+                    .frame(width: segmentWidth)
+                HStack(spacing: 4) {
+                    Button {
+                        showsSearch = true
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 20, weight: .semibold))
+                            .frame(width: 32, height: 48)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("搜索书籍")
+                    // 当前页注册的右上角按钮（书架 ellipsis 菜单 / 发现刷新 /
+                    // 订阅切换与导入）；页下标不匹配时不显示，避免串页。
+                    // font 环境传进 AnyView，各页图标一并放大到 20。
+                    if topBarState.trailingPage == selection,
+                       let trailing = topBarState.trailing {
+                        trailing
+                            .font(.system(size: 20, weight: .medium))
+                    }
+                }
+                .frame(width: sideWidth, alignment: .trailing)
             }
-            .pickerStyle(.segmented)
-            .frame(width: 180)
-            Spacer(minLength: 0)
-            Button {
-                showsSearch = true
-            } label: {
-                Image(systemName: "magnifyingglass")
-            }
-            .accessibilityLabel("搜索书籍")
-            // 当前页注册的右上角按钮（书架 ellipsis 菜单 / 发现刷新 /
-            // 订阅切换与导入）；页下标不匹配时不显示，避免串页。
-            if topBarState.trailingPage == selection,
-               let trailing = topBarState.trailing {
-                trailing
-            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .frame(height: 64)
         .background(.ultraThinMaterial, in: Capsule())
         .padding(.horizontal, 10)
         .padding(.top, 6)
+    }
+
+    /// 书架/发现/订阅分段（自绘：系统 segmented 改不了字号和高度）
+    private var segmentControl: some View {
+        HStack(spacing: 2) {
+            ForEach([(0, "书架"), (1, "发现"), (2, "订阅")], id: \.0) { index, title in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        selection = index
+                    }
+                } label: {
+                    Text(title)
+                        .font(.system(size: 17,
+                                      weight: selection == index ? .semibold : .medium))
+                        .foregroundColor(.primary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background {
+                            if selection == index {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color(.systemBackground))
+                                    .shadow(color: .black.opacity(0.12),
+                                            radius: 2, x: 0, y: 1)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityAddTraits(selection == index ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(Color.secondary.opacity(0.18),
+                    in: RoundedRectangle(cornerRadius: 13))
     }
 }

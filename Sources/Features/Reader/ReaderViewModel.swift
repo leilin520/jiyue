@@ -19,6 +19,9 @@ class ReaderViewModel: ObservableObject {
     @Published var chapters: [BookChapter] = []
     @Published var isLoading = false
     @Published var errorMessage: String?
+    /// 本书书源实在找不到（已删除/未导入）：ReaderView 错误卡给「换源」入口，
+    /// 不再是只能点掉的死路报错
+    @Published var sourceMissing = false
     @Published var currentBook: Book?
     @Published var durChapterPos: Int32 = 0
     @Published var theme: ReaderTheme = .light
@@ -146,6 +149,8 @@ class ReaderViewModel: ObservableObject {
         loadTask?.cancel()
         currentBook = book
         isLoading = true
+        errorMessage = nil
+        sourceMissing = false
 
         loadTask = Task {
             do {
@@ -156,9 +161,11 @@ class ReaderViewModel: ObservableObject {
                 // 加载目录
                 try await loadChapters(book: book)
                 
-                // 加载当前章节
-                let chapterIndex = Int(book.durChapterIndex)
-                if chapterIndex < chapters.count {
+                // 加载当前章节（进度章号越界如换源后章数变少：夹到末章，
+                // 不要静默空白）
+                let chapterIndex = min(max(0, Int(book.durChapterIndex)),
+                                       max(0, chapters.count - 1))
+                if !chapters.isEmpty {
                     currentChapterIndex = chapterIndex
                     durChapterPos = book.durChapterPos
                     let restorePage = max(0, Int(book.durChapterPos))
@@ -169,7 +176,7 @@ class ReaderViewModel: ObservableObject {
             } catch is CancellationError {
                 isLoading = false
             } catch {
-                errorMessage = "加载失败：\(error.localizedDescription)"
+                presentError(error, prefix: "加载失败")
                 isLoading = false
             }
         }
@@ -183,14 +190,9 @@ class ReaderViewModel: ObservableObject {
         var chapters = try context.fetch(request)
 
         if chapters.isEmpty, !book.isLocal {
-            guard let sourceId = UUID(uuidString: book.origin) else {
-                throw ReaderError.noSource
-            }
-
-            let sourceRequest: NSFetchRequest<BookSource> = BookSource.fetchRequest()
-            sourceRequest.fetchLimit = 1
-            sourceRequest.predicate = NSPredicate(format: "sourceId == %@", sourceId as CVarArg)
-            guard let source = try context.fetch(sourceRequest).first else {
+            // origin 存的是书源 URL（安卓备份/搜索/发现/换源一致），
+            // 按 URL 多键匹配，见 Book.resolveBookSource
+            guard let source = book.resolveBookSource(in: context) else {
                 throw ReaderError.noSource
             }
 
@@ -232,38 +234,32 @@ class ReaderViewModel: ObservableObject {
             throw ReaderError.invalidChapterIndex
         }
         
+        // 先拉正文、成功后再切章号/标题/页码。旧版先切状态再拉取：
+        // 加载期间旧正文配新标题重新分页、页码 100000 越界整页空白；
+        // 拉取失败时进度已落盘到没读到的章。失败则状态原样不动。
         isLoading = true
-        currentChapterIndex = index
-        currentChapter = chapters[index]
-        if let restorePageIndex {
-            currentPageIndex = max(0, restorePageIndex)
-            durChapterPos = Int32(currentPageIndex)
-        } else {
-            currentPageIndex = 0
-            durChapterPos = 0
-        }
-        
+        let target = chapters[index]
+
         do {
-            // 尝试从缓存加载
-            if let cachedContent = try? await loadCachedChapter(chapters[index]) {
-                rawChapterContent = cachedContent
-                chapterContent = applyReplaceRulesIfNeeded(cachedContent, chapter: chapters[index])
-                updateWordCount(chapters[index], content: cachedContent)
-                isLoading = false
-                return
+            let content: String
+            if let cachedContent = try? await loadCachedChapter(target) {
+                content = cachedContent
+            } else {
+                content = try await fetchChapterContent(target)
+                // 缓存写失败不该让已拉到的正文整章失败
+                try? await cacheChapter(target, content: content)
             }
 
-            // 从网络加载
-            let content = try await fetchChapterContent(chapters[index])
+            currentChapterIndex = index
+            currentChapter = target
             rawChapterContent = content
-            chapterContent = applyReplaceRulesIfNeeded(content, chapter: chapters[index])
-            updateWordCount(chapters[index], content: content)
-            
-            // 缓存章节
-            try await cacheChapter(chapters[index], content: content)
-            
+            chapterContent = applyReplaceRulesIfNeeded(content, chapter: target)
+            updateWordCount(target, content: content)
+            currentPageIndex = max(0, restorePageIndex ?? 0)
+            durChapterPos = Int32(currentPageIndex)
             isLoading = false
-            
+            saveProgress()
+
             // 预加载前后章节
             if let book = currentBook {
                 cacheManager.preloadAroundChapter(
@@ -273,7 +269,7 @@ class ReaderViewModel: ObservableObject {
                 )
             }
         } catch {
-            errorMessage = "加载章节失败：\(error.localizedDescription)"
+            presentError(error, prefix: "加载章节失败")
             isLoading = false
             throw error
         }
@@ -286,20 +282,20 @@ class ReaderViewModel: ObservableObject {
             try await loadChapter(at: currentChapterIndex - 1)
             saveProgress()
         } catch {
-            errorMessage = "加载章节失败：\(error.localizedDescription)"
+            presentError(error, prefix: "加载章节失败")
         }
     }
-    
+
     func nextChapter() async {
         guard currentChapterIndex < totalChapters - 1 else { return }
         do {
             try await loadChapter(at: currentChapterIndex + 1)
             saveProgress()
         } catch {
-            errorMessage = "加载章节失败：\(error.localizedDescription)"
+            presentError(error, prefix: "加载章节失败")
         }
     }
-    
+
     func jumpToChapter(_ index: Int) {
         guard index >= 0 && index < totalChapters else { return }
         
@@ -337,7 +333,7 @@ class ReaderViewModel: ObservableObject {
                 }
             }
         } catch {
-            errorMessage = "加载目录失败：\(error.localizedDescription)"
+            presentError(error, prefix: "加载目录失败")
         }
     }
 
@@ -361,7 +357,7 @@ class ReaderViewModel: ObservableObject {
             currentPageIndex = page
             showStatus("本章已刷新")
         } catch {
-            errorMessage = "刷新本章失败：\(error.localizedDescription)"
+            presentError(error, prefix: "刷新本章失败")
         }
         isLoading = false
     }
@@ -462,7 +458,7 @@ class ReaderViewModel: ObservableObject {
             }
             showStatus("目录已刷新，共\(totalChapters)章")
         } catch {
-            errorMessage = "刷新目录失败：\(error.localizedDescription)"
+            presentError(error, prefix: "刷新目录失败")
         }
     }
 
@@ -597,19 +593,26 @@ class ReaderViewModel: ObservableObject {
         }
     }
 
-    /// 按 book.origin（书源 UUID）找书源。book.source 关系不一定有值，
-    /// origin 才是各处写入的准绳。
-    private func resolveSource(for book: Book) throws -> BookSource {
-        guard let sourceId = UUID(uuidString: book.origin) else {
-            throw ReaderError.noSource
-        }
-        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
-        request.predicate = NSPredicate(format: "sourceId == %@", sourceId as CVarArg)
-        request.fetchLimit = 1
-        guard let source = try CoreDataStack.shared.viewContext.fetch(request).first else {
+    /// 找本书书源：origin 是书源 URL 不是 UUID，按 origin/sourceUrl/
+    /// bookSourceUrl 多键 + URL 规范化匹配（共享层 Book.resolveBookSource，
+    /// 含关系、章节 sourceId、唯一同名兜底），找不到抛 noSource，
+    /// ReaderView 据此给换源入口。
+    private func resolveSource(for book: Book,
+                               chapterSourceId: String? = nil) throws -> BookSource {
+        guard let source = book.resolveBookSource(
+            in: CoreDataStack.shared.viewContext,
+            chapterSourceId: chapterSourceId) else {
             throw ReaderError.noSource
         }
         return source
+    }
+
+    /// 统一错误出口：noSource 时置 sourceMissing，错误卡显示换源按钮
+    private func presentError(_ error: Error, prefix: String) {
+        if let readerError = error as? ReaderError, case .noSource = readerError {
+            sourceMissing = true
+        }
+        errorMessage = "\(prefix)：\(error.localizedDescription)"
     }
     
     // MARK: - 阅读配置
@@ -725,8 +728,8 @@ class ReaderViewModel: ObservableObject {
                                   restorePageIndex: 100000)
             saveProgress()
         } catch {
-            errorMessage = "加载章节失败：\(error.localizedDescription)"
-            currentPageIndex = 0
+            // 加载失败状态未动（仍在原章原页），不要重置页码
+            presentError(error, prefix: "加载章节失败")
         }
     }
 
@@ -780,8 +783,9 @@ class ReaderViewModel: ObservableObject {
             return try await loadLocalChapterContent(chapter)
         }
         
-        // 网络书籍：通过 WebBook 从书源获取
-        let source = try resolveSource(for: book)
+        // 网络书籍：通过 WebBook 从书源获取（带章节记录的 sourceId 兜底匹配）
+        let source = try resolveSource(for: book,
+                                       chapterSourceId: chapter.sourceId)
         return try await WebBook.getContent(source: source, book: book, chapter: chapter)
     }
     
@@ -899,7 +903,7 @@ enum ReaderError: LocalizedError {
         case .notCached: return "章节未缓存"
         case .networkFailure: return "网络加载失败"
         case .noBook: return "未找到书籍"
-        case .noSource: return "未找到书源"
+        case .noSource: return "未找到书源（本书关联的书源不存在或已删除，可换源后继续阅读）"
         case .parseFailed(let reason): return "解析失败：\(reason)"
         }
     }

@@ -29,6 +29,8 @@ struct ReaderView: View {
     @State private var showingDownload = false
     @State private var showingClearCacheConfirm = false
     @State private var showUI = true
+    /// 延迟隐藏插件顶栏的任务（见 onAppear 说明）
+    @State private var hideChromeTask: Task<Void, Never>?
 
     /// 章节滑杆拖动中的目标章（松手才跳章，拖动中只预览标题）
     @State private var sliderChapter: Double = 0
@@ -117,17 +119,39 @@ struct ReaderView: View {
                         .cornerRadius(10)
                 }
 
-                // 错误提示（点按关闭）
+                // 错误提示：书源找不到时给「换源」入口（换源成功自动重载本书），
+                // 其余错误点按关闭
                 if let error = viewModel.errorMessage {
-                    VStack {
+                    VStack(spacing: 12) {
                         Text(error)
                             .foregroundColor(.white)
-                            .padding()
-                            .background(Color.red.opacity(0.8))
-                            .cornerRadius(8)
+                            .multilineTextAlignment(.center)
+                        if viewModel.sourceMissing && !book.isLocal {
+                            HStack(spacing: 12) {
+                                Button("换源") {
+                                    viewModel.errorMessage = nil
+                                    showingChangeSource = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                Button("关闭") {
+                                    viewModel.errorMessage = nil
+                                    viewModel.sourceMissing = false
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(.white)
+                            }
+                        }
                     }
                     .padding()
-                    .onTapGesture { viewModel.errorMessage = nil }
+                    .background(Color.red.opacity(0.85))
+                    .cornerRadius(8)
+                    .padding()
+                    .onTapGesture {
+                        // 有换源按钮时不靠点按关闭，避免误触把入口点没
+                        if !viewModel.sourceMissing {
+                            viewModel.errorMessage = nil
+                        }
+                    }
                 }
             }
             // 容器严格等于安全区尺寸；背景色 + 阅读背景图只放 background
@@ -226,8 +250,25 @@ struct ReaderView: View {
         }
         .navigationBarHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        .onAppear { JiyueChrome.shared.readerActive = true }
-        .onDisappear { JiyueChrome.shared.readerActive = false }
+        .onAppear {
+            // 延迟到 cover 滑入动画结束再隐藏顶栏：立即隐藏会让书架在
+            // 滑入过程中（尚未被盖住的部分）当场上移，同样闪一下。
+            // 快速进出时返回按钮/onDisappear 会取消本任务并恢复。
+            hideChromeTask?.cancel()
+            hideChromeTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard !Task.isCancelled else { return }
+                if !JiyueChrome.shared.readerActive {
+                    JiyueChrome.shared.readerActive = true
+                }
+            }
+        }
+        .onDisappear {
+            hideChromeTask?.cancel()
+            if JiyueChrome.shared.readerActive {
+                JiyueChrome.shared.readerActive = false
+            }
+        }
         .statusBar(hidden: !showUI)
     }
 
@@ -236,6 +277,15 @@ struct ReaderView: View {
     private var topBar: some View {
         HStack {
             Button(action: {
+                // 先恢复插件顶栏再 dismiss：顶栏是根视图 VStack 的条件子视图，
+                // 插入/移除会让书架整体上下移位。趁阅读 cover 还盖满屏幕时
+                // 先恢复，书架在 cover 底下完成移位，dismiss 揭开时已稳定，
+                // 不再「回书架闪一下」。旧版在 onDisappear（dismiss 动画结束）
+                // 才恢复，移位正好发生在揭开之后。
+                hideChromeTask?.cancel()
+                if JiyueChrome.shared.readerActive {
+                    JiyueChrome.shared.readerActive = false
+                }
                 viewModel.saveProgress()
                 dismiss()
             }) {

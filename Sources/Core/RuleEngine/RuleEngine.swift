@@ -10,9 +10,14 @@ import JavaScriptCore
 
 // MARK: - 元素上下文（用于列表项提取）
 class ElementContext {
-    var element: Any      // Element, JSON dict, 或 String
+    var element: Any      // Element, JSON dict/array/标量, 或 String
     var baseUrl: String?
-    
+    /// 书源 jsLib：@js:/<js> 规则里调用的自定义函数（如 T9_search、
+    /// cfx.books）都定义在这里，不注入脚本直接 ReferenceError
+    var jsLib: String?
+    var sourceUrl: String?
+    var sourceName: String?
+
     init(element: Any, baseUrl: String? = nil) {
         self.element = element
         self.baseUrl = baseUrl
@@ -48,6 +53,11 @@ class ExecutionContext {
     
     lazy var jsContext: JSContext = {
         let context = JSContext()!
+        // 必须设 exceptionHandler：规则脚本抛 JS 异常时只记录不往上抛，
+        // 否则异常可能以 NSException 形式 abort 整个插件
+        context.exceptionHandler = { _, exception in
+            print("[JS] 规则脚本异常: \(exception?.toString() ?? "unknown")")
+        }
 
         let bridge = JSBridge()
         bridge.context = self
@@ -228,7 +238,9 @@ class RuleEngine {
             return template.replacingOccurrences(of: "{{result}}", with: value)
         }
         if template.contains("%@") {
-            return String(format: template, value)
+            // 不能用 String(format:)：模板来自书源规则，含其它 % 说明符
+            // （%d/%s 等）时会读不存在的变参直接崩
+            return template.replacingOccurrences(of: "%@", with: value)
         }
         if template.contains("%s") {
             return template.replacingOccurrences(of: "%s", with: value)
@@ -246,7 +258,7 @@ class RuleEngine {
             throw RuleError.invalidRule("无效替换正则：\(replace.pattern)")
         }
 
-        let replacement = replace.replacement
+        let replacement = Self.safeReplacementTemplate(replace.replacement)
 
         switch result {
         case .string(let value):
@@ -278,6 +290,76 @@ class RuleEngine {
     private func isEmpty(_ result: RuleResult) -> Bool {
         flatten(result).isEmpty
     }
+
+    // MARK: - JS / 正则安全工具（规则来自书源，任何异常都不能 abort）
+
+    /// 带 exceptionHandler 的 JSContext：脚本抛异常只记录，evaluateScript
+    /// 返回 undefined，调用方按空结果处理。
+    static func makeJSContext() -> JSContext? {
+        guard let ctx = JSContext() else { return nil }
+        ctx.exceptionHandler = { _, exception in
+            print("[JS] 规则脚本异常: \(exception?.toString() ?? "unknown")")
+        }
+        return ctx
+    }
+
+    /// JSValue → 字符串：数组/普通对象走 JSON.stringify（发现分类、
+    /// JS 列表规则常直接 return 数组，toString 只会得到
+    /// "[object Object],[object Object]"）；undefined/null/循环引用
+    /// 等一律返回空串，绝不抛异常。
+    static func jsValueString(_ value: JSValue) -> String {
+        if value.isUndefined || value.isNull { return "" }
+        if value.isArray || (value.isObject && value.toObject() is NSDictionary) {
+            if let json = value.context.objectForKeyedSubscript("JSON"),
+               let text = json.invokeMethod("stringify", withArguments: [value]),
+               !text.isUndefined, !text.isNull {
+                return text.toString() ?? ""
+            }
+            return ""
+        }
+        let text = value.toString() ?? ""
+        if text == "[object Object]" || text == "undefined"
+            || text.hasPrefix("function ") || text.hasPrefix("function(") {
+            return ""
+        }
+        return text
+    }
+
+    /// NSRegularExpression 替换模板消毒：模板来自书源规则，裸 $（后面
+    /// 不是数字/{）和末尾单个 \ 会让 ICU 抛 NSException，try? 抓不住
+    /// ObjC 异常直接 abort。转义成字面量，$1/${name} 引用保持不变。
+    static func safeReplacementTemplate(_ template: String) -> String {
+        var output = ""
+        var index = template.startIndex
+        while index < template.endIndex {
+            let char = template[index]
+            let next = template.index(after: index)
+            if char == "\\" {
+                if next == template.endIndex {
+                    output += "\\\\"
+                    index = next
+                } else {
+                    output.append(char)
+                    output.append(template[next])
+                    index = template.index(after: next)
+                }
+                continue
+            }
+            if char == "$" {
+                if next < template.endIndex,
+                   template[next].isNumber || template[next] == "{" {
+                    output.append(char)
+                } else {
+                    output += "\\$"
+                }
+                index = next
+                continue
+            }
+            output.append(char)
+            index = next
+        }
+        return output
+    }
     
     // MARK: - 从 HTML/JSON 中提取元素列表
     
@@ -287,16 +369,85 @@ class RuleEngine {
     ///   - body: HTML 或 JSON 字符串
     ///   - baseUrl: 基础 URL
     /// - Returns: 元素上下文数组
-    func getElements(ruleStr: String?, body: String, baseUrl: String?) throws -> [ElementContext] {
+    func getElements(ruleStr: String?, body: String, baseUrl: String?,
+                     jsLib: String? = nil, sourceUrl: String? = nil,
+                     sourceName: String? = nil) throws -> [ElementContext] {
         guard let rawRule = ruleStr else { return [] }
         var rule = rawRule.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rule.isEmpty else { return [] }
 
-        // @css:/@xpath:/@json: 前缀；@js:/正则列表规则暂不支持，返回空而不是抛错整源失败
-        let lower = rule.lowercased()
-        if lower.hasPrefix("@js:") || lower.hasPrefix("<js>") || rule.hasPrefix(":") {
+        func stamp(_ contexts: [ElementContext]) -> [ElementContext] {
+            for context in contexts {
+                context.jsLib = jsLib
+                context.sourceUrl = sourceUrl
+                context.sourceName = sourceName
+            }
+            return contexts
+        }
+        func bodyContext() -> ElementContext {
+            let context = ElementContext(element: body, baseUrl: baseUrl)
+            context.jsLib = jsLib
+            context.sourceUrl = sourceUrl
+            context.sourceName = sourceName
+            return context
+        }
+
+        // <js>...</js>后续规则：JS 先变换 result（解密/繁简转换等），
+        // 再对变换后的内容执行后续选择器/JSONPath（样本里很常见，
+        // 如 </js>\n$.data、</js>\n.newbox li||.mybox li）
+        if rule.hasPrefix("<js>"), let close = rule.range(of: "</js>") {
+            let js = String(rule[rule.index(rule.startIndex, offsetBy: 4)..<close.lowerBound])
+            let rest = String(rule[close.upperBound...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let transformed = Self.evalJS(js, elementContext: bodyContext(),
+                                          baseUrl: baseUrl, fallbackToResult: true)
+            if rest.isEmpty {
+                return stamp(Self.elementsFromJSResult(transformed, baseUrl: baseUrl))
+            }
+            guard !transformed.isEmpty else { return [] }
+            return try getElements(ruleStr: rest, body: transformed, baseUrl: baseUrl,
+                                   jsLib: jsLib, sourceUrl: sourceUrl,
+                                   sourceName: sourceName)
+        }
+
+        // @js: 列表规则：脚本 return 数组/JSON 字符串/HTML 片段
+        // （<js> 无闭合标签时同样整段按 JS 处理）
+        if rule.lowercased().hasPrefix("@js:") || rule.hasPrefix("<js>") {
+            let js = String(rule.dropFirst(4))
+            let transformed = Self.evalJS(js, elementContext: bodyContext(),
+                                          baseUrl: baseUrl)
+            return stamp(Self.elementsFromJSResult(transformed, baseUrl: baseUrl))
+        }
+
+        // 正则列表规则（:开头）暂不支持，返回空而不是抛错整源失败
+        if rule.hasPrefix(":") {
             return []
         }
+
+        // 列表规则 || 取第一个非空、&& 合并（模板内的不拆）
+        if !rule.contains("{{") {
+            if rule.contains("||") {
+                for part in rule.components(separatedBy: "||") {
+                    let elements = try getElements(
+                        ruleStr: part, body: body, baseUrl: baseUrl,
+                        jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName)
+                    if !elements.isEmpty { return elements }
+                }
+                return []
+            }
+            if rule.contains("&&") {
+                var merged: [ElementContext] = []
+                for part in rule.components(separatedBy: "&&") {
+                    merged.append(contentsOf: try getElements(
+                        ruleStr: part, body: body, baseUrl: baseUrl,
+                        jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName))
+                }
+                return merged
+            }
+        }
+
+        // @css:/@xpath:/@json: 前缀
+        let lower = rule.lowercased()
         for prefix in ["@css:", "@xpath:", "@json:"] where lower.hasPrefix(prefix) {
             rule = String(rule.dropFirst(prefix.count))
             break
@@ -306,10 +457,28 @@ class RuleEngine {
                      body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[")
 
         if isJson && !rule.hasPrefix("//") {
-            return try getJsonElements(ruleStr: rule, body: body, baseUrl: baseUrl)
+            return stamp(try getJsonElements(ruleStr: rule, body: body, baseUrl: baseUrl))
         } else {
-            return try getHtmlElements(ruleStr: rule, body: body, baseUrl: baseUrl)
+            return stamp(try getHtmlElements(ruleStr: rule, body: body, baseUrl: baseUrl))
         }
+    }
+
+    /// JS 列表规则的返回值 → 元素列表：JSON 数组逐项成元素（字典/标量
+    /// 都保留，后续 getString/@js 再取字段），JSON 对象单元素，
+    /// 其余非空字符串按单个 HTML 片段处理。
+    private static func elementsFromJSResult(_ text: String,
+                                             baseUrl: String?) -> [ElementContext] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if trimmed.hasPrefix("[") || trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            if let array = json as? [Any] {
+                return array.map { ElementContext(element: $0, baseUrl: baseUrl) }
+            }
+            return [ElementContext(element: json, baseUrl: baseUrl)]
+        }
+        return [ElementContext(element: trimmed, baseUrl: baseUrl)]
     }
     
     /// 从 HTML 提取元素列表
@@ -510,7 +679,7 @@ class RuleEngine {
            let regex = try? NSRegularExpression(pattern: pattern) {
             return regex.stringByReplacingMatches(
                 in: result, range: NSRange(result.startIndex..., in: result),
-                withTemplate: replaceWith)
+                withTemplate: Self.safeReplacementTemplate(replaceWith))
         }
         return result
     }
@@ -535,12 +704,32 @@ class RuleEngine {
         }
 
         // @js: / <js>...</js>：result 为元素 HTML（JSON 元素为 JSON 文本）
-        if rule.hasPrefix("@js:") || rule.hasPrefix("<js>") {
-            let js = rule.hasPrefix("@js:")
-                ? String(rule.dropFirst(4))
-                : rule.replacingOccurrences(of: "<js>", with: "")
-                      .replacingOccurrences(of: "</js>", with: "")
-            return Self.evalJS(js, elementContext: elementContext, baseUrl: baseUrl)
+        // <js>...</js> 后面还可跟后续规则：JS 变换 result 后再按后续
+        // 规则提取（旧版把后续选择器一起当 JS 执行，语法错误返回空）
+        if rule.hasPrefix("<js>"), let close = rule.range(of: "</js>") {
+            let js = String(rule[rule.index(rule.startIndex, offsetBy: 4)..<close.lowerBound])
+            let rest = String(rule[close.upperBound...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if rest.isEmpty {
+                return Self.evalJS(js, elementContext: elementContext, baseUrl: baseUrl)
+            }
+            let transformed = Self.evalJS(js, elementContext: elementContext,
+                                          baseUrl: baseUrl, fallbackToResult: true)
+            guard !transformed.isEmpty else { return "" }
+            let subContext = ElementContext(element: transformed, baseUrl: baseUrl)
+            subContext.jsLib = elementContext.jsLib
+            subContext.sourceUrl = elementContext.sourceUrl
+            subContext.sourceName = elementContext.sourceName
+            return getString(ruleStr: rest, elementContext: subContext, baseUrl: baseUrl)
+        }
+        if rule.hasPrefix("@js:") {
+            return Self.evalJS(String(rule.dropFirst(4)),
+                               elementContext: elementContext, baseUrl: baseUrl)
+        }
+        if rule.hasPrefix("<js>") {
+            // 无闭合标签：整段按 JS 处理
+            return Self.evalJS(String(rule.dropFirst(4)),
+                               elementContext: elementContext, baseUrl: baseUrl)
         }
 
         // {{...}} 模板
@@ -576,6 +765,16 @@ class RuleEngine {
                 let doc = try SwiftSoup.parse(html)
                 if let baseUrl { try? doc.setBaseUri(baseUrl) }
                 return try getStringFromElement(ruleStr: r, element: doc, baseUrl: baseUrl)
+            } else if elementContext.element is NSNull {
+                return ""
+            } else if let number = elementContext.element as? NSNumber {
+                // JSON 列表项是标量（数字/布尔）：直接给文本，
+                // 类型不对的规则也只返回空/标量，绝不抛异常
+                let lowerRule = r.lowercased()
+                if lowerRule == "text" || lowerRule == "$" || lowerRule.isEmpty {
+                    return Self.scalarText(number)
+                }
+                return ""
             }
         } catch {
             print("getString 错误 [\(rule)]: \(error)")
@@ -594,43 +793,138 @@ class RuleEngine {
         return Array(doc.xpath(rule)).first?.text ?? ""
     }
 
-    private static func elementText(_ elementContext: ElementContext) -> String {
-        if let el = elementContext.element as? Element {
-            return (try? el.outerHtml()) ?? ""
+    static func scalarText(_ number: NSNumber) -> String {
+        // JSON 布尔的 objCType 是 "c"，与数字区分
+        if String(cString: number.objCType) == "c" {
+            return number.boolValue ? "true" : "false"
         }
-        if let s = elementContext.element as? String { return s }
-        if let data = try? JSONSerialization.data(withJSONObject: elementContext.element),
-           let s = String(data: data, encoding: .utf8) { return s }
-        return ""
+        return number.stringValue
     }
 
+    /// 元素 → 给 JS 的 result 文本。闪退根因（v3.1.1 栈
+    /// elementText ← evalJS ← getStringInner ← 搜索解析）：
+    /// JSON 列表项是标量（NSNumber/NSNull）时旧版直接
+    /// JSONSerialization.data(withJSONObject: 标量)，顶层类型非法抛
+    /// NSException，try? 抓不住 ObjC 异常 → abort。现按类型逐个处理：
+    /// 字典/数组先 isValidJSONObject 再序列化，其余类型返回标量文本
+    /// 或空串，绝不抛异常。
+    private static func elementText(_ elementContext: ElementContext) -> String {
+        switch elementContext.element {
+        case let element as Element:
+            return (try? element.outerHtml()) ?? ""
+        case let elements as Elements:
+            return elements.array()
+                .compactMap { try? $0.outerHtml() }
+                .joined(separator: "\n")
+        case let text as String:
+            return text
+        case is NSNull:
+            return ""
+        case let number as NSNumber:
+            return scalarText(number)
+        case let dict as [String: Any]:
+            return jsonText(dict)
+        case let array as [Any]:
+            return jsonText(array)
+        default:
+            return ""
+        }
+    }
+
+    private static func jsonText(_ object: Any) -> String {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object),
+              let text = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return text
+    }
+
+    /// 执行书源 JS 规则。任何脚本异常都只返回空串（或变换模式下返回
+    /// 原 result），不抛 ObjC 异常，单源失败不影响整组搜索。
+    /// - fallbackToResult: <js>...</js>后续规则 的变换模式，脚本没
+    ///   返回值且没改 result 时把原 result 交给后续规则继续提取。
     private static func evalJS(_ js: String, elementContext: ElementContext,
-                               baseUrl: String?) -> String {
-        guard let ctx = JSContext() else { return "" }
+                               baseUrl: String?,
+                               fallbackToResult: Bool = false) -> String {
+        guard let ctx = makeJSContext() else { return "" }
         let resultText = elementText(elementContext)
         ctx.setObject(resultText, forKeyedSubscript: "result" as NSString)
-        ctx.setObject(baseUrl ?? "", forKeyedSubscript: "baseUrl" as NSString)
-        if elementContext.element is [String: Any] || elementContext.element is [Any] {
-            ctx.evaluateScript("var $ = \(resultText.isEmpty ? "null" : resultText);")
+        ctx.setObject(baseUrl ?? elementContext.baseUrl ?? "",
+                      forKeyedSubscript: "baseUrl" as NSString)
+        if (elementContext.element is [String: Any]
+                || elementContext.element is [Any]),
+           resultText.hasPrefix("{") || resultText.hasPrefix("[") {
+            ctx.evaluateScript("var $ = \(resultText);")
         }
-        // java.* 最小桩，避免脚本因未定义对象整段失败
+        // java.* / source.* 最小桩，避免脚本因未定义对象整段失败
         ctx.evaluateScript("""
         var java = {
           log: function() {}, toast: function() {},
+          longToast: function() {},
           put: function(k, v) { return v; }, get: function() { return ""; },
-          ajax: function() { return ""; }, getString: function() { return ""; }
+          ajax: function() { return ""; }, getString: function() { return ""; },
+          base64Decode: function(s) { return s; },
+          base64Encode: function(s) { return s; },
+          t2s: function(s) { return s; }, s2t: function(s) { return s; },
+          encodeURI: function(s) { return encodeURIComponent(s); },
+          getCookie: function() { return ""; },
+          connect: function() { return { body: function() { return ""; }, url: function() { return ""; } }; }
+        };
+        var cookie = {
+          getCookie: function() { return ""; },
+          removeCookie: function() {}, setCookie: function() {}
+        };
+        var source = {
+          bookSourceUrl: \(jsStringLiteral(elementContext.sourceUrl ?? "")),
+          bookSourceName: \(jsStringLiteral(elementContext.sourceName ?? "")),
+          getVariable: function() { return ""; },
+          putVariable: function() {}, setVariable: function() {},
+          getKey: function() { return ""; },
+          getLoginInfo: function() { return ""; },
+          getLoginInfoMap: function() { return {}; }
+        };
+        var cache = {
+          get: function() { return ""; }, put: function() {},
+          delete: function() {}, getFile: function() { return ""; }
         };
         """)
-        let value = ctx.evaluateScript(js)
+        // 书源 jsLib：自定义函数库，先于规则脚本执行
+        if let jsLib = elementContext.jsLib,
+           !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ctx.evaluateScript(Self.sanitizeJSDeclarations(jsLib))
+        }
+        let value = ctx.evaluateScript(Self.sanitizeJSDeclarations(js))
         if let value, !value.isUndefined, !value.isNull {
-            let s = value.toString() ?? ""
-            if s != "undefined" { return s }
+            return jsValueString(value)
         }
-        if let r = ctx.objectForKeyedSubscript("result"), !r.isUndefined {
-            let s = r.toString() ?? ""
-            return s == resultText ? "" : s
+        // 脚本可能只给 result 赋值而不 return
+        if let reassigned = ctx.objectForKeyedSubscript("result"),
+           !reassigned.isUndefined, !reassigned.isNull {
+            let text = jsValueString(reassigned)
+            if text != resultText { return text }
+            if fallbackToResult { return resultText }
         }
-        return ""
+        return fallbackToResult ? resultText : ""
+    }
+
+    /// 脚本/jsLib 里 `let result`、`const baseUrl` 等声明会与我们注入的
+    /// 全局同名变量冲突，JSC 直接 SyntaxError 整段不执行（样本 jsLib
+    /// 里 let/const result 有 32 个）。把这几个注入名的 let/const
+    /// 降为 var（Rhino 里本就允许重声明）。
+    static func sanitizeJSDeclarations(_ js: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\b(?:let|const)\s+(result|baseUrl|source|java|cookie|cache)\b"#)
+        else { return js }
+        return regex.stringByReplacingMatches(
+            in: js, range: NSRange(js.startIndex..., in: js),
+            withTemplate: "var $1")
+    }
+
+    static func jsStringLiteral(_ text: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [text]),
+              let json = String(data: data, encoding: .utf8) else { return "\"\"" }
+        return String(json.dropFirst().dropLast())
     }
 
     private func evalTemplate(_ rule: String, elementContext: ElementContext,
@@ -737,7 +1031,9 @@ class RuleEngine {
     private func getStringFromJson(ruleStr: String, json: Any) -> String {
         let value = Self.jsonPathValue(ruleStr, root: json)
         if let str = value as? String { return str }
-        if let num = value as? NSNumber { return num.stringValue }
+        if let num = value as? NSNumber { return Self.scalarText(num) }
+        if let dict = value as? [String: Any] { return Self.jsonText(dict) }
+        if let array = value as? [Any] { return Self.jsonText(array) }
         return ""
     }
 
@@ -856,9 +1152,9 @@ class JSONPathParser: RuleExecutor {
     }
     
     func execute(_ rule: String, context: ExecutionContext) throws -> RuleResult {
-        if context.jsonDict == nil, let jsonString = context.jsonString {
-            let data = jsonString.data(using: .utf8)!
-            context.jsonDict = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if context.jsonDict == nil, let jsonString = context.jsonString,
+           let data = jsonString.data(using: .utf8) {
+            context.jsonDict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         }
         
         guard let dict = context.jsonDict else {
@@ -888,9 +1184,12 @@ class JSONPathParser: RuleExecutor {
             if let bracketRange = key.range(of: "["), key.hasSuffix("]") {
                 let arrayKey = String(key[..<bracketRange.lowerBound])
                 let indexStr = String(key[bracketRange.upperBound...].dropLast())
-                guard let index = Int(indexStr),
-                      let array = dict[arrayKey] as? [[String: Any]],
-                      index < array.count else { return nil }
+                guard let rawIndex = Int(indexStr),
+                      let array = dict[arrayKey] as? [[String: Any]] else { return nil }
+                // Legado 负下标取末尾（$.data[-1] 常见写法），旧版只查
+                // 上界，负下标直接越界崩
+                let index = rawIndex < 0 ? array.count + rawIndex : rawIndex
+                guard array.indices.contains(index) else { return nil }
                 current = array[index]
             } else {
                 current = dict[key]
@@ -949,17 +1248,17 @@ class JavaScriptParser: RuleExecutor {
     
     func execute(_ rule: String, context: ExecutionContext) throws -> RuleResult {
         let jsCode = extractJS(rule)
-        
-        context.jsContext.setValue(context.lastResult.string, forKey: "result")
-        context.jsContext.setValue(context.baseURL?.absoluteString, forKey: "baseUrl")
-        
-        let jsValue = context.jsContext.evaluateScript(jsCode)
-        
-        if let string = jsValue?.toString() {
-            return .string(string)
+
+        context.jsContext.setValue(context.lastResult.string ?? "", forKey: "result")
+        context.jsContext.setValue(context.baseURL?.absoluteString ?? "", forKey: "baseUrl")
+
+        // jsContext 已设 exceptionHandler，脚本异常返回 undefined 按空处理
+        guard let jsValue = context.jsContext.evaluateScript(jsCode),
+              !jsValue.isUndefined, !jsValue.isNull else {
+            return .none
         }
-        
-        return .none
+        let string = RuleEngine.jsValueString(jsValue)
+        return string.isEmpty ? .none : .string(string)
     }
     
     private func extractJS(_ rule: String) -> String {

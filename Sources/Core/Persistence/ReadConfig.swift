@@ -166,6 +166,22 @@ enum ReaderTextAlignment: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// 章节标题对齐：居中 / 靠左 / 靠右（独立于正文对齐）
+enum ReaderTitleAlignment: String, Codable, CaseIterable, Identifiable {
+    case center
+    case left
+    case right
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .center: return "居中"
+        case .left: return "靠左"
+        case .right: return "靠右"
+        }
+    }
+}
+
 /// 页眉/页脚位置：靠左 / 居中 / 隐藏
 enum ReaderBarAlignment: String, Codable, CaseIterable, Identifiable {
     case left
@@ -220,6 +236,7 @@ struct ReadLayoutConfig: Codable, Equatable {
     var marginRight: Double = 16
 
     // 排版页 - 章节标题
+    var titleAlignment: ReaderTitleAlignment = .left // 章节标题对齐（默认靠左，与旧版一致）
     var titleFontScale: Double = 1.4     // 标题字号倍数
     var titleBottomSpacing: Double = 16  // 标题下距
     var chapterBeforeSpacing: Double = 12 // 章前距（标题上方）
@@ -233,6 +250,10 @@ struct ReadLayoutConfig: Codable, Equatable {
     var showHeader: Bool = true
     var showFooter: Bool = true
     var showHeaderFooterSeparator: Bool = true
+    /// 页眉上边距 (pt)：页眉文字上方留白，默认 8 与旧版 30pt 页眉栏等高
+    var headerTopMargin: Double = 8
+    /// 页脚下边距 (pt)：页脚文字下方留白，默认 8 与旧版 30pt 页脚栏等高
+    var footerBottomMargin: Double = 8
 
     init() {}
 
@@ -279,6 +300,7 @@ struct ReadLayoutConfig: Codable, Equatable {
         marginBottom = try c.decodeIfPresent(Double.self, forKey: .marginBottom) ?? d.marginBottom
         marginLeft = try c.decodeIfPresent(Double.self, forKey: .marginLeft) ?? d.marginLeft
         marginRight = try c.decodeIfPresent(Double.self, forKey: .marginRight) ?? d.marginRight
+        titleAlignment = try c.decodeIfPresent(ReaderTitleAlignment.self, forKey: .titleAlignment) ?? d.titleAlignment
         titleFontScale = try c.decodeIfPresent(Double.self, forKey: .titleFontScale) ?? d.titleFontScale
         titleBottomSpacing = try c.decodeIfPresent(Double.self, forKey: .titleBottomSpacing) ?? d.titleBottomSpacing
         chapterBeforeSpacing = try c.decodeIfPresent(Double.self, forKey: .chapterBeforeSpacing) ?? d.chapterBeforeSpacing
@@ -289,6 +311,8 @@ struct ReadLayoutConfig: Codable, Equatable {
         showHeader = try c.decodeIfPresent(Bool.self, forKey: .showHeader) ?? d.showHeader
         showFooter = try c.decodeIfPresent(Bool.self, forKey: .showFooter) ?? d.showFooter
         showHeaderFooterSeparator = try c.decodeIfPresent(Bool.self, forKey: .showHeaderFooterSeparator) ?? d.showHeaderFooterSeparator
+        headerTopMargin = try c.decodeIfPresent(Double.self, forKey: .headerTopMargin) ?? d.headerTopMargin
+        footerBottomMargin = try c.decodeIfPresent(Double.self, forKey: .footerBottomMargin) ?? d.footerBottomMargin
     }
 
     // MARK: 排版预设

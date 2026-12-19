@@ -435,7 +435,7 @@ enum JiyueBackupEngine {
             "chapterIndex": mark.chapterIndex, "chapterPos": 0,
             "chapterName": mark.chapterTitle, "bookText": mark.content,
             "content": mark.content,
-            "time": Int64(mark.createDate.timeIntervalSince1970 * 1000)
+            "time": millis(Int64(min(max(mark.createDate.timeIntervalSince1970, 0), 4_102_444_800)))
         ]
     }
 
@@ -812,13 +812,16 @@ enum JiyueBackupEngine {
 
     /// 本地时间戳按秒存，安卓按毫秒：导出转毫秒
     private static func millis(_ value: Int64) -> Int64 {
-        if value == 0 { return 0 }
-        return value < 100_000_000_000 ? value * 1000 : value
+        // 钳制到 2100 年：损坏/恶意备份的极端时间戳 value*1000 会溢出 trap
+        let clamped = min(max(value, 0), 4_102_444_800_000)
+        if clamped == 0 { return 0 }
+        return clamped < 100_000_000_000 ? clamped * 1000 : clamped
     }
 
-    /// 导入归一到秒
+    /// 导入归一到秒（同样钳制，防导入极端值后导出溢出）
     private static func seconds(_ value: Int64) -> Int64 {
-        value >= 100_000_000_000 ? value / 1000 : value
+        let s = value >= 100_000_000_000 ? value / 1000 : value
+        return min(max(s, 0), 4_102_444_800)
     }
 }
 

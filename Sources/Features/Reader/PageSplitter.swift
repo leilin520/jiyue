@@ -291,8 +291,8 @@ final class PageSplitter {
                                      color: textColor))
             }
             let titleStyle = NSMutableParagraphStyle()
-            titleStyle.alignment = layout.textAlignment == .justified
-                ? .left : layout.textAlignment.nsAlignment
+            // 标题对齐独立设置（居中/靠左/靠右），不再跟随正文对齐
+            titleStyle.alignment = layout.titleAlignment.nsAlignment
             titleStyle.lineSpacing = CGFloat(layout.lineSpacing)
             titleStyle.paragraphSpacing = CGFloat(layout.titleBottomSpacing)
             titleStyle.lineBreakMode = .byWordWrapping
@@ -674,6 +674,16 @@ final class PageSplitter {
     }
 }
 
+extension ReaderTitleAlignment {
+    var nsAlignment: NSTextAlignment {
+        switch self {
+        case .center: return .center
+        case .left: return .left
+        case .right: return .right
+        }
+    }
+}
+
 extension ReaderTextAlignment {
     var nsAlignment: NSTextAlignment {
         switch self {
@@ -747,6 +757,7 @@ final class PageSplitCache {
         hasher.combine(layout.marginBottom)
         hasher.combine(layout.marginLeft)
         hasher.combine(layout.marginRight)
+        hasher.combine(layout.titleAlignment.rawValue)
         hasher.combine(layout.titleFontScale)
         hasher.combine(layout.titleBottomSpacing)
         hasher.combine(layout.chapterBeforeSpacing)

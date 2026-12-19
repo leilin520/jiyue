@@ -67,17 +67,40 @@ enum ExploreUrlParser {
             return parse(evaluated, snapshot: snapshot)
         }
 
-        // JSON 数组
-        if trimmed.hasPrefix("["),
-           let data = trimmed.data(using: .utf8),
-           let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-            let cats = array.compactMap { item -> ExploreCategory? in
-                let url = (item["url"] as? String ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !url.isEmpty else { return nil }
-                let title = (item["title"] as? String) ?? (item["name"] as? String) ?? "发现"
-                return ExploreCategory(title: title.isEmpty ? "发现" : title, url: url)
+        // JSON 数组（宽容解析：样本 577 个 JSON 型 exploreUrl 里 46 个
+        // 带尾逗号/单引号，安卓 Gson 能读、JSONSerialization 不能，
+        // 先修尾逗号再试，仍失败用正则抠 title/url 对）
+        if trimmed.hasPrefix("[") {
+            if let array = parseJSONArray(trimmed) {
+                let cats = array.compactMap { item -> ExploreCategory? in
+                    var url = (item["url"] as? String ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !url.isEmpty else { return nil }
+                    // 个别源把 method/body 放在分类对象里，转成
+                    // AnalyzeUrl 认的 ,{配置} 后缀
+                    var config: [String: Any] = [:]
+                    if let method = item["method"] as? String, !method.isEmpty {
+                        config["method"] = method
+                    }
+                    if let body = item["body"] as? String, !body.isEmpty {
+                        config["body"] = body
+                    }
+                    if let headers = item["headers"] as? [String: Any], !headers.isEmpty {
+                        config["headers"] = headers
+                    }
+                    if !config.isEmpty,
+                       JSONSerialization.isValidJSONObject(config),
+                       let data = try? JSONSerialization.data(withJSONObject: config),
+                       let text = String(data: data, encoding: .utf8) {
+                        url += "," + text
+                    }
+                    let title = (item["title"] as? String)
+                        ?? (item["name"] as? String) ?? "发现"
+                    return ExploreCategory(title: title.isEmpty ? "发现" : title, url: url)
+                }
+                if !cats.isEmpty { return cats }
             }
+            let cats = extractTitleUrlPairs(trimmed)
             if !cats.isEmpty { return cats }
         }
 
@@ -108,6 +131,44 @@ enum ExploreUrlParser {
         return categories
     }
 
+    private static func parseJSONArray(_ text: String) -> [[String: Any]]? {
+        func decode(_ candidate: String) -> [[String: Any]]? {
+            guard let data = candidate.data(using: .utf8) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+        }
+        if let array = decode(text) { return array }
+        // 去掉 ] / } 前的尾逗号（样本 JSON 型失败的主因）
+        if let regex = try? NSRegularExpression(pattern: #",\s*([\]}])"#) {
+            let repaired = regex.stringByReplacingMatches(
+                in: text, range: NSRange(text.startIndex..., in: text),
+                withTemplate: "$1")
+            if let array = decode(repaired) { return array }
+        }
+        return nil
+    }
+
+    /// JSON 实在解析不了（单引号等）时按顺序抠 "title"/'title' 与
+    /// "url"/'url' 配对，顺序与原文一致。
+    private static func extractTitleUrlPairs(_ text: String) -> [ExploreCategory] {
+        let pattern = #"(?:title|name)["']?\s*:\s*(?:"([^"]*)"|'([^']*)')\s*,\s*["']?url["']?\s*:\s*(?:"([^"]*)"|'([^']*)')"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        var categories: [ExploreCategory] = []
+        for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            func group(_ index: Int) -> String? {
+                guard match.numberOfRanges > index,
+                      let range = Range(match.range(at: index), in: text) else { return nil }
+                return String(text[range])
+            }
+            let title = group(1) ?? group(2) ?? "发现"
+            guard let url = (group(3) ?? group(4))?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !url.isEmpty else { continue }
+            categories.append(ExploreCategory(
+                title: title.isEmpty ? "发现" : title, url: url))
+        }
+        return categories
+    }
+
     static func isJS(_ exploreUrl: String?) -> Bool {
         guard let exploreUrl else { return false }
         let t = exploreUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -115,35 +176,57 @@ enum ExploreUrlParser {
     }
 
     private static func evalJS(_ js: String, snapshot: WebSourceSnapshot) -> String {
-        guard let ctx = JSContext() else { return "" }
+        // 带 exceptionHandler：脚本异常只返回空，不 abort
+        guard let ctx = RuleEngine.makeJSContext() else { return "" }
         ctx.setObject(snapshot.url, forKeyedSubscript: "baseUrl" as NSString)
+        ctx.setObject("", forKeyedSubscript: "result" as NSString)
         ctx.evaluateScript("""
         var source = {
-          bookSourceUrl: \(jsString(snapshot.url)),
-          bookSourceName: \(jsString(snapshot.name)),
+          bookSourceUrl: \(RuleEngine.jsStringLiteral(snapshot.url)),
+          bookSourceName: \(RuleEngine.jsStringLiteral(snapshot.name)),
           getVariable: function() { return ""; },
-          putVariable: function() {}
+          putVariable: function() {}, setVariable: function() {},
+          getKey: function() { return ""; },
+          getLoginInfo: function() { return ""; },
+          getLoginInfoMap: function() { return {}; }
+        };
+        var cache = {
+          get: function() { return ""; }, put: function() {},
+          delete: function() {}, getFile: function() { return ""; }
         };
         var java = {
-          log: function() {}, toast: function() {},
+          log: function() {}, toast: function() {}, longToast: function() {},
           put: function(k, v) { return v; }, get: function() { return ""; },
           ajax: function() { return ""; }, getString: function() { return ""; },
           base64Decode: function(s) { return s; },
-          encodeURI: function(s) { return encodeURIComponent(s); }
+          base64Encode: function(s) { return s; },
+          t2s: function(s) { return s; }, s2t: function(s) { return s; },
+          encodeURI: function(s) { return encodeURIComponent(s); },
+          getCookie: function() { return ""; },
+          connect: function() { return { body: function() { return ""; }, url: function() { return ""; } }; }
+        };
+        var cookie = {
+          getCookie: function() { return ""; },
+          removeCookie: function() {}, setCookie: function() {}
         };
         """)
-        let value = ctx.evaluateScript(js)
+        // 书源 jsLib 定义了 exploreUrl 里调用的函数（如 T9_HOST），必须先执行
+        if let jsLib = snapshot.jsLib,
+           !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ctx.evaluateScript(RuleEngine.sanitizeJSDeclarations(jsLib))
+        }
+        let value = ctx.evaluateScript(RuleEngine.sanitizeJSDeclarations(js))
         if let value, !value.isUndefined, !value.isNull {
-            let s = value.toString() ?? ""
-            if s != "undefined" { return s }
+            // 脚本可直接 return 数组/对象（样本 211 个 JS 型里 17 个
+            // 没做 JSON.stringify），统一转 JSON 文本再解析
+            return RuleEngine.jsValueString(value)
+        }
+        // 脚本也可能只给 result 赋值
+        if let assigned = ctx.objectForKeyedSubscript("result"),
+           !assigned.isUndefined, !assigned.isNull {
+            return RuleEngine.jsValueString(assigned)
         }
         return ""
-    }
-
-    private static func jsString(_ s: String) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: [s]),
-              let json = String(data: data, encoding: .utf8) else { return "\"\"" }
-        return String(json.dropFirst().dropLast())
     }
 }
 
@@ -175,11 +258,17 @@ final class DiscoveryViewModel: ObservableObject {
         hasMore && !isLoading && !isLoadingMore
     }
 
-    /// 首次进入发现页时加载书源列表并自动打开第一个源的第一个分类。
-    /// 只认「有 exploreUrl 且有发现规则」的源，不再被 enabledExplore
-    /// 误杀（备份导入的源该字段常缺失/为假，橘阅版能出发现靠的就是 exploreUrl）。
+    /// 首次进入发现页时加载书源列表并自动打开一个源的第一个分类。
+    /// 只认「已启用 + 有 exploreUrl + 有有效发现规则」的源：有效规则
+    /// 是 ruleExplore.bookList，为空时回退搜索规则（样本 1121 个有
+    /// exploreUrl 的源里 724 个带发现规则、396 个靠搜索规则回退）。
+    /// 不看 enabledExplore（样本里有 exploreUrl 的源 293 个该字段为
+    /// 假，认它会误杀；安卓靠 exploreUrl 本身判断有没有发现）。
+    /// 旧版「暂无发现源」根因：ExploreRule 按 exploreList 键解码，
+    /// 而安卓 JSON 键名是 bookList，列表规则恒为 nil 全被滤掉。
     func loadSourcesIfNeeded() {
-        guard !didLoadSources else { return }
+        // 列表为空时每次切回都重试：可能上次进来时书源还没导入完
+        guard !didLoadSources || sources.isEmpty else { return }
         didLoadSources = true
         reloadSources()
     }
@@ -193,11 +282,12 @@ final class DiscoveryViewModel: ObservableObject {
         let all = (try? context.fetch(request)) ?? []
         sources = all.compactMap { source in
             guard let exploreUrl = source.exploreUrl,
-                  !exploreUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let rule = source.getExploreRule(),
-                  let list = rule.exploreList, !list.isEmpty
+                  !exploreUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return nil }
             let snapshot = WebSourceSnapshot(source: source)
+            guard let list = snapshot.exploreRule?.exploreList,
+                  !list.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return nil }
             let js = ExploreUrlParser.isJS(exploreUrl)
             return ExploreSource(
                 snapshot: snapshot,
@@ -205,8 +295,19 @@ final class DiscoveryViewModel: ObservableObject {
                 needsJSEval: js)
         }
         if selectedSourceId == nil || selectedSource == nil {
-            if let first = sources.first {
-                selectSource(first)
+            // 首选能直接出分类、列表规则非 JS 的源打开，避免第一屏就
+            // 撞上 JS 分类解析失败/空分类；列表顺序本身不变
+            let preferred = sources.first {
+                !$0.needsJSEval && !$0.categories.isEmpty
+                    && !($0.snapshot.exploreRule?.exploreList?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased().hasPrefix("@js:") ?? false)
+                    && !($0.snapshot.exploreRule?.exploreList?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .hasPrefix("<js>") ?? false)
+            } ?? sources.first
+            if let preferred {
+                selectSource(preferred)
             }
         }
     }
@@ -283,7 +384,11 @@ final class DiscoveryViewModel: ObservableObject {
     }
 
     var needsReloadOnThaw: Bool {
-        books.isEmpty && selectedCategory != nil && errorMessage == nil
+        guard errorMessage == nil else { return false }
+        // JS 分类求值中途被冻结：categories/selectedCategory 都还是空，
+        // 只查 selectedCategory 会让切回变成无分类无报错的死页
+        if categories.isEmpty && selectedSource != nil { return true }
+        return books.isEmpty && selectedCategory != nil
     }
 
     private func loadCurrentPage(append: Bool) {
@@ -320,7 +425,10 @@ final class DiscoveryViewModel: ObservableObject {
                 }
             } catch {
                 guard gen == generation, !Task.isCancelled else { return }
-                if !append {
+                if append {
+                    // 加载更多失败/被冻结取消：页码回退，切回再加载不跳页
+                    page = max(1, currentPage - 1)
+                } else {
                     errorMessage = "加载失败：\(error.localizedDescription)"
                 }
             }
@@ -386,6 +494,7 @@ struct DiscoveryView: View {
         .jiyuePageBackground()
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
+            guard pageActive else { return }
             registerTopBar()
             viewModel.loadSourcesIfNeeded()
         }
@@ -500,7 +609,7 @@ struct DiscoveryView: View {
                 .foregroundColor(.secondary.opacity(0.5))
             Text("暂无发现源")
                 .font(.headline).foregroundColor(.secondary)
-            Text("需要已启用、带 exploreUrl 和发现规则的书源。导入书源后点刷新。")
+            Text("需要已启用、带 exploreUrl 和发现规则（或搜索规则）的书源。导入书源后点刷新。")
                 .font(.caption).foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
             Button("刷新") { viewModel.refresh() }

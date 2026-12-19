@@ -59,7 +59,10 @@ struct BookshelfView: View {
         // ellipsis.circle 菜单注册到顶栏右上角，搜索用顶栏搜索按钮。
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
-            if pageActive {
+            // 从阅读返回也会触发 onAppear：顶栏已是书架菜单时不重复注册，
+            // 避免异步替换 AnyView 让按钮重建闪一下。菜单内容变化
+            // （布局/排序/背景等）由下面的 onChange 各自重注册。
+            if pageActive && JiyueTopBarState.shared.trailingPage != 0 {
                 JiyueTopBarState.shared.register(page: 0, trailing: AnyView(functionMenu))
             }
         }
@@ -69,6 +72,14 @@ struct BookshelfView: View {
                 JiyueTopBarState.shared.register(page: 0, trailing: AnyView(functionMenu))
             }
         }
+        // 菜单是注册时快照：布局/列数/卡片/百分比/排序/背景图变化后
+        // 必须重新注册，否则勾选与「清除背景」等状态永远过期
+        .onChange(of: shelfLayout) { _ in reregisterMenuIfActive() }
+        .onChange(of: shelfColumns) { _ in reregisterMenuIfActive() }
+        .onChange(of: shelfCardSize) { _ in reregisterMenuIfActive() }
+        .onChange(of: shelfShowPercent) { _ in reregisterMenuIfActive() }
+        .onChange(of: shelfSort) { _ in reregisterMenuIfActive() }
+        .onChange(of: shelfBackground.image == nil) { _ in reregisterMenuIfActive() }
         .sheet(isPresented: $showingSettings) {
             SettingsView()
         }
@@ -113,6 +124,11 @@ struct BookshelfView: View {
         .refreshable {
             await viewModel.refreshBooks()
         }
+    }
+
+    private func reregisterMenuIfActive() {
+        guard pageActive else { return }
+        JiyueTopBarState.shared.register(page: 0, trailing: AnyView(functionMenu))
     }
 
     // MARK: - 右上角功能菜单
@@ -553,8 +569,24 @@ struct BookCoverView: View {
     var baseUrl: String? = nil
     @Environment(\.jiyuePageActive) private var pageActive
     @State private var image: UIImage?
+    /// 当前 image 对应的封面键，url 变化时据此判断是否要换图
+    @State private var loadedKey: String?
 
-    private static let memoryCache = NSCache<NSString, UIImage>()
+    init(url: String?, baseUrl: String? = nil) {
+        self.url = url
+        self.baseUrl = baseUrl
+        // 同步命中内存缓存：LazyVGrid 单元格重建（回书架布局移位/滚动回收）
+        // 时首帧就是封面，不再先闪一帧占位图标再异步补上
+        _image = State(initialValue: Self.cachedImage(url: url, baseUrl: baseUrl))
+        _loadedKey = State(initialValue: Self.cacheKey(url: url, baseUrl: baseUrl))
+    }
+
+    private static let memoryCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 200
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
 
     var body: some View {
         Group {
@@ -574,11 +606,37 @@ struct BookCoverView: View {
         .clipped()
         // 墓碑冻结时不跑封面加载任务；解冻后补加载。已加载的不清掉。
         .task(id: "\(url ?? "")|\(pageActive)") {
+            // 视图被复用给另一本书时先同步换上新封面的缓存图（没有就占位），
+            // 不让旧封面挂着等网络回来
+            let key = Self.cacheKey(url: url, baseUrl: baseUrl)
+            if key != loadedKey {
+                loadedKey = key
+                image = Self.cachedImage(url: url, baseUrl: baseUrl)
+            }
             guard pageActive else { return }
             if let loaded = await Self.load(url: url, baseUrl: baseUrl) {
                 image = loaded
             }
         }
+    }
+
+    /// 封面缓存键（规范化后的绝对 URL）；本地文件/data 封面用原文，
+    /// 空封面返回 nil。与 load() 里写缓存用的键必须一致。
+    static func cacheKey(url raw: String?, baseUrl: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("file://")
+            || trimmed.hasPrefix("data:") {
+            return trimmed
+        }
+        let (urlPart, _) = splitOptions(trimmed)
+        return normalizedURL(urlPart, baseUrl: baseUrl)?.absoluteString
+    }
+
+    static func cachedImage(url: String?, baseUrl: String?) -> UIImage? {
+        guard let key = cacheKey(url: url, baseUrl: baseUrl) else { return nil }
+        return memoryCache.object(forKey: key as NSString)
     }
 
     /// 把 Legado coverUrl 拆成 (真实 URL, headers)：
@@ -626,25 +684,35 @@ struct BookCoverView: View {
         guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
 
-        // 本地文件封面（本地书提取的封面路径 / file://）
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("/") {
-            return UIImage(contentsOfFile: trimmed)
-        }
-        if trimmed.hasPrefix("file://"), let fileURL = URL(string: trimmed) {
-            return UIImage(contentsOfFile: fileURL.path)
-        }
-        if trimmed.hasPrefix("data:"),
-           let comma = trimmed.firstIndex(of: ","),
-           let data = Data(base64Encoded: String(trimmed[trimmed.index(after: comma)...])) {
-            return UIImage(data: data)
+        // 先查内存缓存（含本地/data 封面），与 init 同步命中同一套键
+        if let cached = cachedImage(url: raw, baseUrl: baseUrl) { return cached }
+        let cacheKey = Self.cacheKey(url: raw, baseUrl: baseUrl).map { $0 as NSString }
+
+        // 本地文件封面（本地书提取的封面路径 / file://）
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("file://")
+            || trimmed.hasPrefix("data:") {
+            let local: UIImage?
+            if trimmed.hasPrefix("/") {
+                local = UIImage(contentsOfFile: trimmed)
+            } else if trimmed.hasPrefix("file://"),
+                      let fileURL = URL(string: trimmed) {
+                local = UIImage(contentsOfFile: fileURL.path)
+            } else if let comma = trimmed.firstIndex(of: ","),
+                      let data = Data(base64Encoded: String(
+                        trimmed[trimmed.index(after: comma)...])) {
+                local = UIImage(data: data)
+            } else {
+                local = nil
+            }
+            if let local, let cacheKey {
+                memoryCache.setObject(local, forKey: cacheKey)
+            }
+            return local
         }
 
         let (urlPart, optionHeaders) = splitOptions(trimmed)
         guard let url = normalizedURL(urlPart, baseUrl: baseUrl) else { return nil }
-
-        let cacheKey = url.absoluteString as NSString
-        if let cached = memoryCache.object(forKey: cacheKey) { return cached }
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
@@ -665,7 +733,9 @@ struct BookCoverView: View {
               (200..<300).contains(http.statusCode),
               let image = UIImage(data: data)
         else { return nil }
-        memoryCache.setObject(image, forKey: cacheKey)
+        if let cacheKey {
+            memoryCache.setObject(image, forKey: cacheKey)
+        }
         return image
     }
 }

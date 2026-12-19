@@ -186,3 +186,213 @@ extension Book {
         return book
     }
 }
+
+// MARK: - 书源解析（共享层，阅读/详情/缓存共用）
+//
+// 背景：book.origin 的实际写入值是书源 URL（bookSourceUrl）——搜索、发现、
+// 换源、安卓备份导入全是这么写的（与安卓 Legado 一致），originName 是书源名，
+// book.source 关系只有搜索/发现/换源加入时才绑，备份导入的书没有关系。
+// 旧代码却把 origin 当书源 UUID 解析（UUID(uuidString: book.origin)），
+// URL 永远解析失败，凡是需要联网拉目录/正文的书都报「未找到书源」，
+// 只有已缓存章节能掩盖过去。这里按多键分级匹配：
+//   1. origin 是 UUID 时按 sourceId（兼容万一存在的旧数据）
+//   2. origin 与 bookSourceUrl 精确相等
+//   3. URL 规范化后相等（协议/域名大小写、默认端口、尾斜杠、fragment）
+//   4. 协议不敏感（http/https 互换）
+//   5. www 前缀不敏感（叠加协议不敏感）
+//   6. 章节上记录的 sourceId（UUID）
+//   7. book.source 关系（与 origin 不矛盾时优先于 6/8，见下）
+//   8. originName 与 bookSourceName 相等且全库唯一（源换域名后靠名字找回）
+// 命中后回填 book.source 关系自愈（不主动 save，随调用方下一次保存落盘）。
+extension Book {
+
+    /// 解析本书当前书源；本地书或实在找不到时返回 nil。
+    /// - Parameter chapterSourceId: 章节上记录的 sourceId（BookChapter.sourceId），可空。
+    func resolveBookSource(in context: NSManagedObjectContext,
+                           chapterSourceId: String? = nil) -> BookSource? {
+        let trimmedOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isLocal, trimmedOrigin != "local" else { return nil }
+
+        // 关系已绑且与 origin 不矛盾（origin 为空 / 是该源 UUID /
+        // 规范化后与该源 URL 相等）：直接用，免查询。
+        // origin 是别的 URL 时关系视为过期（备份重导/换源中断），走下面匹配，
+        // 匹配不到再回退到关系，总比报错强。
+        if let related = source {
+            if trimmedOrigin.isEmpty
+                || UUID(uuidString: trimmedOrigin) == related.sourceId
+                || Self.normalizedSourceURL(trimmedOrigin)
+                    == Self.normalizedSourceURL(related.bookSourceUrl) {
+                return related
+            }
+        }
+
+        if let found = matchBookSource(in: context,
+                                       origin: trimmedOrigin,
+                                       chapterSourceId: chapterSourceId) {
+            if source?.objectID != found.objectID {
+                source = found
+            }
+            // origin 是 UUID/空时回填成书源 URL，与安卓格式对齐，
+            // 之后封面相对路径解析、换源当前源判断都靠它。
+            if trimmedOrigin.isEmpty || UUID(uuidString: trimmedOrigin) != nil {
+                origin = found.bookSourceUrl
+                if originName.isEmpty { originName = found.bookSourceName }
+            }
+            return found
+        }
+
+        return source
+    }
+
+    private func matchBookSource(in context: NSManagedObjectContext,
+                                 origin: String,
+                                 chapterSourceId: String?) -> BookSource? {
+        // 1. origin / 章节 sourceId 是 UUID
+        for candidate in [origin, chapterSourceId ?? ""] {
+            guard let uuid = UUID(uuidString: candidate) else { continue }
+            if let hit = fetchSource(in: context,
+                                     predicate: NSPredicate(format: "sourceId == %@",
+                                                            uuid as CVarArg)) {
+                return hit
+            }
+        }
+
+        // 2~5. 先按变体集合走谓词快查（尾斜杠/协议/www 互换的组合），
+        // 命中再按匹配等级排序；源有几千个，不能每次全表扫。
+        if !origin.isEmpty {
+            let variants = Self.sourceURLVariants(origin)
+            let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+            request.predicate = NSPredicate(format: "bookSourceUrl IN %@", variants)
+            if let candidates = try? context.fetch(request), !candidates.isEmpty,
+               let best = Self.bestMatch(candidates, origin: origin) {
+                return best
+            }
+        }
+
+        // 快查没中（源 URL 带路径大小写/编码差异等变体覆盖不到的写法，
+        // 或只能靠名字找）：轻量全表扫，只取匹配需要的列，不加载规则数据。
+        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+        request.propertiesToFetch = ["sourceId", "bookSourceUrl",
+                                     "bookSourceName", "enabled", "weight"]
+        guard let all = try? context.fetch(request), !all.isEmpty else { return nil }
+
+        if !origin.isEmpty, let best = Self.bestMatch(all, origin: origin) {
+            return best
+        }
+
+        // 8. 名字唯一才认，避免同名多源时 silently 选错源
+        let name = originName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty {
+            let named = all.filter {
+                $0.bookSourceName.trimmingCharacters(in: .whitespacesAndNewlines) == name
+            }
+            if named.count == 1 { return named[0] }
+        }
+        return nil
+    }
+
+    private func fetchSource(in context: NSManagedObjectContext,
+                             predicate: NSPredicate) -> BookSource? {
+        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+        request.predicate = predicate
+        request.fetchLimit = 1
+        return try? context.fetch(request).first
+    }
+
+    /// 在候选里按匹配等级挑最优：等级低者胜，同级启用优先、权重高优先。
+    private static func bestMatch(_ candidates: [BookSource],
+                                  origin: String) -> BookSource? {
+        let ranked = candidates.compactMap { candidate -> (Int, BookSource)? in
+            guard let tier = matchTier(origin: origin,
+                                       sourceUrl: candidate.bookSourceUrl)
+            else { return nil }
+            return (tier, candidate)
+        }
+        return ranked.sorted { lhs, rhs in
+            if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
+            if lhs.1.enabled != rhs.1.enabled { return lhs.1.enabled }
+            return lhs.1.weight > rhs.1.weight
+        }.first?.1
+    }
+
+    /// 0 精确 / 1 规范化相等 / 2 协议不敏感 / 3 www+协议不敏感；不匹配 nil
+    private static func matchTier(origin: String, sourceUrl: String) -> Int? {
+        let source = sourceUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if origin == source { return 0 }
+        guard let lhs = normalizedSourceURL(origin),
+              let rhs = normalizedSourceURL(source) else { return nil }
+        if lhs == rhs { return 1 }
+        if schemeInsensitive(lhs) == schemeInsensitive(rhs) { return 2 }
+        if hostInsensitive(lhs) == hostInsensitive(rhs) { return 3 }
+        return nil
+    }
+
+    /// 规范化书源 URL：小写协议/域名、去默认端口、去尾斜杠、去 fragment。
+    /// 路径与查询保留原样（大小写敏感）；不是 http(s) URL 时返回 nil。
+    static func normalizedSourceURL(_ raw: String) -> String? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.hasPrefix("//") { text = "https:" + text }
+        guard var components = URLComponents(string: text),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host?.lowercased(), !host.isEmpty
+        else { return nil }
+        components.scheme = scheme
+        components.host = host
+        if (scheme == "http" && components.port == 80)
+            || (scheme == "https" && components.port == 443) {
+            components.port = nil
+        }
+        components.fragment = nil
+        var path = components.path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        if path == "/" { path = "" }
+        components.path = path
+        return components.string
+    }
+
+    private static func schemeInsensitive(_ normalized: String) -> String {
+        if normalized.hasPrefix("https://") {
+            return "http://" + normalized.dropFirst("https://".count)
+        }
+        return normalized
+    }
+
+    private static func hostInsensitive(_ normalized: String) -> String {
+        let text = schemeInsensitive(normalized)
+        if text.hasPrefix("http://www.") {
+            return "http://" + text.dropFirst("http://www.".count)
+        }
+        return text
+    }
+
+    /// origin 的写法变体（尾斜杠 × 协议 × www），供谓词 IN 快查。
+    private static func sourceURLVariants(_ origin: String) -> [String] {
+        var bases: Set<String> = [origin]
+        if origin.hasSuffix("/") {
+            bases.insert(String(origin.dropLast()))
+        } else {
+            bases.insert(origin + "/")
+        }
+        var variants: Set<String> = []
+        for base in bases {
+            variants.insert(base)
+            if base.hasPrefix("https://") {
+                variants.insert("http://" + base.dropFirst("https://".count))
+            } else if base.hasPrefix("http://") {
+                variants.insert("https://" + base.dropFirst("http://".count))
+            }
+        }
+        for variant in Array(variants) {
+            if let range = variant.range(of: "://www.") {
+                variants.insert(variant.replacingCharacters(
+                    in: range, with: "://"))
+            } else if let range = variant.range(of: "://") {
+                variants.insert(variant.replacingCharacters(
+                    in: range, with: "://www."))
+            }
+        }
+        return Array(variants)
+    }
+}

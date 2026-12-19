@@ -138,12 +138,16 @@ struct CoverPageView: View {
                 // 位移不大但轻扫预测落点够远也翻页；否则回弹。
                 // 旧版拿 predictedEndTranslation 差值当速度且阈值 300，
                 // 轻扫几乎永远触发不了。
+                // 判定用手指原始位移，不用阻尼后的 dragOffset：
+                // 章首/章末 dragOffset 只有原始位移 0.3 倍，拿它比阈值
+                // 等于慢拖跨章要拖屏宽一半以上才触发。
                 let threshold = min(90, max(48, width * 0.16))
+                let rawDx = value.translation.width
                 let predicted = value.predictedEndTranslation.width
-                let goNext = dragOffset < -threshold
-                    || (dragOffset < -24 && predicted < -width * 0.45)
-                let goPrev = dragOffset > threshold
-                    || (dragOffset > 24 && predicted > width * 0.45)
+                let goNext = rawDx < -threshold
+                    || (rawDx < -24 && predicted < -width * 0.45)
+                let goPrev = rawDx > threshold
+                    || (rawDx > 24 && predicted > width * 0.45)
 
                 if goNext, currentPage + 1 < pages.count {
                     animateTo(targetPage: currentPage + 1, width: width)

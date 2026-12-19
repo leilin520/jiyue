@@ -94,6 +94,12 @@ extension BookSource {
 // MARK: - 规则结构体
 extension BookSource {
     /// 发现规则
+    /// 注意：安卓 Legado 的 JSON 里列表规则键名是 `bookList`（与 ruleSearch
+    /// 一致），不是 `exploreList`。旧版按 exploreList 解码，导入源的发现
+    /// 列表永远为 nil，发现页筛选把全部源滤掉（样本 1673 源实测：
+    /// ruleExplore.bookList 非空 742 个，exploreList 键 0 个）。
+    /// 编码写回 bookList 保持安卓兼容；解码同时认旧版在应用内编辑保存
+    /// 写下的 exploreList 键，已导入数据无需重新导入即可恢复。
     struct ExploreRule: Codable {
         var exploreList: String?
         var name: String?
@@ -102,6 +108,62 @@ extension BookSource {
         var bookUrl: String?
         var coverUrl: String?
         var lastChapter: String?
+        var kind: String?
+        var wordCount: String?
+
+        enum CodingKeys: String, CodingKey {
+            case exploreList = "bookList"
+            case legacyExploreList = "exploreList"
+            case name, author, intro, bookUrl, coverUrl, lastChapter
+            case kind, wordCount
+        }
+
+        init(exploreList: String? = nil, name: String? = nil,
+             author: String? = nil, intro: String? = nil,
+             bookUrl: String? = nil, coverUrl: String? = nil,
+             lastChapter: String? = nil, kind: String? = nil,
+             wordCount: String? = nil) {
+            self.exploreList = exploreList
+            self.name = name
+            self.author = author
+            self.intro = intro
+            self.bookUrl = bookUrl
+            self.coverUrl = coverUrl
+            self.lastChapter = lastChapter
+            self.kind = kind
+            self.wordCount = wordCount
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            // 容错：个别源规则字段不是字符串（数字/布尔），按缺失处理，
+            // 不要让整个规则解码失败
+            func string(_ key: CodingKeys) -> String? {
+                (try? container.decodeIfPresent(String.self, forKey: key)) ?? nil
+            }
+            exploreList = string(.exploreList) ?? string(.legacyExploreList)
+            name = string(.name)
+            author = string(.author)
+            intro = string(.intro)
+            bookUrl = string(.bookUrl)
+            coverUrl = string(.coverUrl)
+            lastChapter = string(.lastChapter)
+            kind = string(.kind)
+            wordCount = string(.wordCount)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encodeIfPresent(exploreList, forKey: .exploreList)
+            try container.encodeIfPresent(name, forKey: .name)
+            try container.encodeIfPresent(author, forKey: .author)
+            try container.encodeIfPresent(intro, forKey: .intro)
+            try container.encodeIfPresent(bookUrl, forKey: .bookUrl)
+            try container.encodeIfPresent(coverUrl, forKey: .coverUrl)
+            try container.encodeIfPresent(lastChapter, forKey: .lastChapter)
+            try container.encodeIfPresent(kind, forKey: .kind)
+            try container.encodeIfPresent(wordCount, forKey: .wordCount)
+        }
     }
     
     /// 搜索规则
@@ -173,6 +235,34 @@ extension BookSource {
     func getExploreRule() -> ExploreRule? {
         guard let data = ruleExploreData else { return nil }
         return try? JSONDecoder().decode(ExploreRule.self, from: data)
+    }
+
+    /// 实际用于发现抓取的规则：ruleExplore 列表规则为空时逐字段回退到
+    /// 搜索规则（安卓 Legado 的约定，样本里 397 个有 exploreUrl 的源
+    /// ruleExplore 为空/全空对象，其中 396 个带搜索规则，靠回退出书单）。
+    func getEffectiveExploreRule() -> ExploreRule? {
+        let explore = getExploreRule()
+        func nonEmpty(_ value: String?) -> String? {
+            guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return nil }
+            return value
+        }
+        if nonEmpty(explore?.exploreList) != nil {
+            return explore
+        }
+        guard let search = getSearchRule(), nonEmpty(search.bookList) != nil else {
+            return explore
+        }
+        return ExploreRule(
+            exploreList: search.bookList,
+            name: nonEmpty(explore?.name) ?? search.name,
+            author: nonEmpty(explore?.author) ?? search.author,
+            intro: nonEmpty(explore?.intro) ?? search.intro,
+            bookUrl: nonEmpty(explore?.bookUrl) ?? search.bookUrl,
+            coverUrl: nonEmpty(explore?.coverUrl) ?? search.coverUrl,
+            lastChapter: nonEmpty(explore?.lastChapter) ?? search.lastChapter,
+            kind: nonEmpty(explore?.kind) ?? search.kind,
+            wordCount: nonEmpty(explore?.wordCount) ?? search.wordCount)
     }
     
     func setExploreRule(_ rule: ExploreRule) {

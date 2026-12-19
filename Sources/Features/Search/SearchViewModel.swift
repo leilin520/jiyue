@@ -187,30 +187,38 @@ final class SearchViewModel: ObservableObject {
     private nonisolated static func searchOne(
         snapshot: WebSourceSnapshot, key: String, timeout: TimeInterval
     ) async -> SourceOutcome {
+        // 取消必须传播到底层：旧版内层是非结构化 Task，退出搜索/到时限
+        // 后最多 16 个源仍跑满超时才释放，新旧两组搜索叠加并发。
         let box = ResumeOnceBox<SourceOutcome>()
-        return await withCheckedContinuation { continuation in
-            let work = Task {
-                do {
-                    let results = try await WebBook.searchBook(
-                        snapshot: snapshot, key: key, timeout: timeout)
-                    box.resume(continuation, with: .results(results.map {
-                        SearchResult(name: $0.name, author: $0.author,
-                                     coverUrl: $0.coverUrl, intro: $0.intro,
-                                     sourceName: snapshot.name,
-                                     sourceId: snapshot.sourceId,
-                                     sourceUrl: snapshot.url,
-                                     bookUrl: $0.bookUrl)
-                    }))
-                } catch {
-                    box.resume(continuation, with: .failed)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.setContinuation(continuation)
+                let work = Task {
+                    do {
+                        let results = try await WebBook.searchBook(
+                            snapshot: snapshot, key: key, timeout: timeout)
+                        box.resume(with: .results(results.map {
+                            SearchResult(name: $0.name, author: $0.author,
+                                         coverUrl: $0.coverUrl, intro: $0.intro,
+                                         sourceName: snapshot.name,
+                                         sourceId: snapshot.sourceId,
+                                         sourceUrl: snapshot.url,
+                                         bookUrl: $0.bookUrl)
+                        }))
+                    } catch {
+                        box.resume(with: .failed)
+                    }
                 }
-            }
-            Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                if box.resume(continuation, with: .timedOut) {
-                    work.cancel()
+                let timer = Task {
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    if box.resume(with: .timedOut) {
+                        work.cancel()
+                    }
                 }
+                box.setTasks(work: work, timer: timer)
             }
+        } onCancel: {
+            box.cancel(with: .failed)
         }
     }
 
@@ -279,20 +287,59 @@ final class SearchViewModel: ObservableObject {
     }
 }
 
-/// continuation 只恢复一次的竞速盒子
+/// continuation 只恢复一次的竞速盒子；同时持有 work/timer 任务，
+/// 外层取消时一并取消底层并立即恢复，不等超时。取消可能早于
+/// continuation 就绪，先存 pendingValue，就绪时补恢复。
 private final class ResumeOnceBox<Value> {
     private let lock = NSLock()
     private var resumed = false
+    private var cancelled = false
+    private var pendingValue: Value?
+    private var continuation: CheckedContinuation<Value, Never>?
+    private var work: Task<Void, Never>?
+    private var timer: Task<Void, Never>?
+
+    func setContinuation(_ continuation: CheckedContinuation<Value, Never>) {
+        lock.lock()
+        self.continuation = continuation
+        let pending = pendingValue
+        pendingValue = nil
+        lock.unlock()
+        if let pending { continuation.resume(returning: pending) }
+    }
+
+    func setTasks(work: Task<Void, Never>, timer: Task<Void, Never>) {
+        lock.lock()
+        self.work = work
+        self.timer = timer
+        let shouldCancel = cancelled
+        lock.unlock()
+        if shouldCancel { work.cancel(); timer.cancel() }
+    }
 
     @discardableResult
-    func resume(_ continuation: CheckedContinuation<Value, Never>,
-                with value: Value) -> Bool {
+    func resume(with value: Value) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        guard !resumed else { return false }
+        guard !resumed else { lock.unlock(); return false }
         resumed = true
-        continuation.resume(returning: value)
+        let continuation = self.continuation
+        if continuation == nil { pendingValue = value }
+        let timer = self.timer
+        lock.unlock()
+        timer?.cancel()
+        continuation?.resume(returning: value)
         return true
+    }
+
+    func cancel(with value: Value) {
+        lock.lock()
+        cancelled = true
+        let work = self.work
+        let timer = self.timer
+        lock.unlock()
+        work?.cancel()
+        timer?.cancel()
+        resume(with: value)
     }
 }
 

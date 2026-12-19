@@ -55,12 +55,9 @@ struct SearchResultView: View {
             Text(viewModel.errorMessage ?? "未知错误")
         }
         .onDisappear {
-            // 退出搜索：立即取消搜索任务并释放结果缓存
-            // （进书籍详情时本页也会 disappear，但那时搜索多半已结束；
-            //   若还在搜，取消也符合预期，返回后可重新搜索）
-            if !navigatingToBookDetail {
-                viewModel.cancelSearch(clearResults: true)
-            }
+            // 退出搜索（含进书籍详情）：立即取消搜索任务；
+            // 真退出时释放结果缓存，进详情保留结果供返回查看
+            viewModel.cancelSearch(clearResults: !navigatingToBookDetail)
         }
     }
 

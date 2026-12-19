@@ -38,6 +38,7 @@ struct WebSourceSnapshot {
     var name: String
     var header: String?
     var variable: String?
+    var jsLib: String?
     var searchUrl: String?
     var exploreUrl: String?
     var searchRule: BookSource.SearchRule?
@@ -49,10 +50,12 @@ struct WebSourceSnapshot {
         name = source.bookSourceName
         header = source.header
         variable = source.variable
+        jsLib = source.jsLib
         searchUrl = source.searchUrl
         exploreUrl = source.exploreUrl
         searchRule = source.getSearchRule()
-        exploreRule = source.getExploreRule()
+        // 有效发现规则：ruleExplore 为空时回退搜索规则（见 BookSource）
+        exploreRule = source.getEffectiveExploreRule()
     }
 }
 
@@ -113,7 +116,8 @@ class WebBook {
             coverUrlRule: searchRule.coverUrl,
             introRule: searchRule.intro,
             lastChapterRule: searchRule.lastChapter,
-            wordCountRule: searchRule.wordCount
+            wordCountRule: searchRule.wordCount,
+            jsLib: snapshot.jsLib
         )
     }
 
@@ -157,13 +161,17 @@ class WebBook {
             coverUrlRule: exploreRule.coverUrl,
             introRule: exploreRule.intro,
             lastChapterRule: exploreRule.lastChapter,
-            wordCountRule: nil
+            wordCountRule: exploreRule.wordCount,
+            jsLib: snapshot.jsLib
         )
     }
     
     // MARK: - 获取书籍详情
     
     /// 获取书籍详细信息
+    // @MainActor：入参是 viewContext 的 CoreData 对象，await 网络后
+    // 必须回主线程读写，否则跨队列访问偶发崩/数据竞争
+    @MainActor
     static func getBookInfo(
         source: BookSource,
         book: Book
@@ -201,7 +209,10 @@ class WebBook {
                      (try SwiftSoup.parse(body) as Any),
             baseUrl: redirectUrl
         )
-        
+        elementCtx.jsLib = source.jsLib
+        elementCtx.sourceUrl = source.bookSourceUrl
+        elementCtx.sourceName = source.bookSourceName
+
         // 3. 填充书籍信息
         if let name = infoRule.name {
             let parsed = ruleEngine.getString(ruleStr: name, elementContext: elementCtx, baseUrl: redirectUrl)
@@ -232,6 +243,9 @@ class WebBook {
     // MARK: - 获取目录
     
     /// 获取书籍章节目录
+    // @MainActor：入参是 viewContext 的 CoreData 对象，await 网络后
+    // 必须回主线程读写，否则跨队列访问偶发崩/数据竞争
+    @MainActor
     static func getChapterList(
         source: BookSource,
         book: Book
@@ -260,7 +274,10 @@ class WebBook {
         let elements = try ruleEngine.getElements(
             ruleStr: tocRule.chapterList,
             body: body,
-            baseUrl: redirectUrl
+            baseUrl: redirectUrl,
+            jsLib: source.jsLib,
+            sourceUrl: source.bookSourceUrl,
+            sourceName: source.bookSourceName
         )
         
         for (index, elementCtx) in elements.enumerated() {
@@ -293,8 +310,12 @@ class WebBook {
         if let nextTocUrlRule = tocRule.nextTocUrl, !nextTocUrlRule.isEmpty {
             var nextBody = body
             var nextRedirectUrl = redirectUrl
-            
+            var visitedTocUrls: Set<String> = [nextRedirectUrl]
+            var tocPageCount = 0
+
             while true {
+                tocPageCount += 1
+                if tocPageCount > 100 { break }
                 let context = ExecutionContext()
                 context.document = try SwiftSoup.parse(nextBody)
                 context.baseURL = URL(string: nextRedirectUrl)
@@ -303,9 +324,15 @@ class WebBook {
                     element: try SwiftSoup.parse(nextBody),
                     baseUrl: nextRedirectUrl
                 )
+                elementCtx.jsLib = source.jsLib
+                elementCtx.sourceUrl = source.bookSourceUrl
+                elementCtx.sourceName = source.bookSourceName
                 let nextUrl = ruleEngine.getString(ruleStr: nextTocUrlRule, elementContext: elementCtx, baseUrl: nextRedirectUrl)
                 
-                guard !nextUrl.isEmpty, nextUrl != nextRedirectUrl else { break }
+                // nextUrl 在两页间来回跳、或每页章节全被过滤时，
+                // 章节数永不增长，只查章节数挡不住死循环发请求
+                guard !nextUrl.isEmpty, !visitedTocUrls.contains(nextUrl) else { break }
+                visitedTocUrls.insert(nextUrl)
                 
                 let nextAnalyzedUrl = AnalyzeUrl.analyze(
                     ruleUrl: nextUrl,
@@ -319,7 +346,10 @@ class WebBook {
                 let nextElements = try ruleEngine.getElements(
                     ruleStr: tocRule.chapterList,
                     body: nextBody,
-                    baseUrl: nextRedirectUrl
+                    baseUrl: nextRedirectUrl,
+                    jsLib: source.jsLib,
+                    sourceUrl: source.bookSourceUrl,
+                    sourceName: source.bookSourceName
                 )
                 
                 for elementCtx in nextElements {
@@ -333,7 +363,6 @@ class WebBook {
                     }
                 }
                 
-                // 防止无限循环，最多 100 页
                 if chapters.count > 10000 { break }
             }
         }
@@ -344,6 +373,9 @@ class WebBook {
     // MARK: - 获取正文
     
     /// 获取章节正文内容
+    // @MainActor：入参是 viewContext 的 CoreData 对象，await 网络后
+    // 必须回主线程读写，否则跨队列访问偶发崩/数据竞争
+    @MainActor
     static func getContent(
         source: BookSource,
         book: Book,
@@ -386,7 +418,10 @@ class WebBook {
                      (try SwiftSoup.parse(body) as Any),
             baseUrl: redirectUrl
         )
-        
+        elementCtx.jsLib = source.jsLib
+        elementCtx.sourceUrl = source.bookSourceUrl
+        elementCtx.sourceName = source.bookSourceName
+
         var content = ruleEngine.getString(ruleStr: ruleStr, elementContext: elementCtx, baseUrl: redirectUrl)
         
         // 3. 处理正文分页（nextContentUrl）
@@ -399,6 +434,9 @@ class WebBook {
                     element: try SwiftSoup.parse(nextBody),
                     baseUrl: nextRedirectUrl
                 )
+                nextElementCtx.jsLib = source.jsLib
+                nextElementCtx.sourceUrl = source.bookSourceUrl
+                nextElementCtx.sourceName = source.bookSourceName
                 let nextUrl = ruleEngine.getString(ruleStr: nextContentUrlRule, elementContext: nextElementCtx, baseUrl: nextRedirectUrl)
                 
                 guard !nextUrl.isEmpty, nextUrl != nextRedirectUrl else { break }
@@ -416,6 +454,9 @@ class WebBook {
                     element: try SwiftSoup.parse(nextBody),
                     baseUrl: nextRedirectUrl
                 )
+                nextElementCtxInner.jsLib = source.jsLib
+                nextElementCtxInner.sourceUrl = source.bookSourceUrl
+                nextElementCtxInner.sourceName = source.bookSourceName
                 let nextContent = ruleEngine.getString(ruleStr: ruleStr, elementContext: nextElementCtxInner, baseUrl: nextRedirectUrl)
                 
                 if !nextContent.isEmpty {
@@ -447,12 +488,18 @@ class WebBook {
         coverUrlRule: String?,
         introRule: String?,
         lastChapterRule: String?,
-        wordCountRule: String?
+        wordCountRule: String?,
+        jsLib: String? = nil
     ) throws -> [SearchBookResult] {
+        // 单源解析失败（规则不适配/站点返回异常页）只抛 Swift 错误，
+        // 调用方按单源失败跳过；规则求值内部已保证不抛 ObjC 异常
         let elements = try ruleEngine.getElements(
             ruleStr: bookListRule,
             body: body,
-            baseUrl: baseUrl
+            baseUrl: baseUrl,
+            jsLib: jsLib,
+            sourceUrl: sourceUrl,
+            sourceName: sourceName
         )
 
         var books: [SearchBookResult] = []
@@ -511,7 +558,7 @@ class WebBook {
             let replacement = parts[1]
             if let reg = try? NSRegularExpression(pattern: pattern) {
                 let range = NSRange(result.startIndex..., in: result)
-                result = reg.stringByReplacingMatches(in: result, range: range, withTemplate: replacement)
+                result = reg.stringByReplacingMatches(in: result, range: range, withTemplate: RuleEngine.safeReplacementTemplate(replacement))
             }
         } else if let reg = try? NSRegularExpression(pattern: regex) {
             let range = NSRange(result.startIndex..., in: result)

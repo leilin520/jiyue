@@ -106,13 +106,21 @@ final class ReaderBackgroundStore: ObservableObject {
         let defaults = UserDefaults.standard
         let flagKey = "jiyue_reader_background_migrated_v1"
         guard !defaults.bool(forKey: flagKey) else { return }
-        defaults.set(true, forKey: flagKey)
         let fileManager = FileManager.default
+        // 标记在复制成功（或确无旧图可迁）后才置位，复制失败下次重试
         guard !fileManager.fileExists(atPath: fileURL.path),
-              fileManager.fileExists(atPath: legacySharedFileURL.path) else { return }
+              fileManager.fileExists(atPath: legacySharedFileURL.path) else {
+            defaults.set(true, forKey: flagKey)
+            return
+        }
         try? fileManager.createDirectory(
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? fileManager.copyItem(at: legacySharedFileURL, to: fileURL)
+        do {
+            try fileManager.copyItem(at: legacySharedFileURL, to: fileURL)
+            defaults.set(true, forKey: flagKey)
+        } catch {
+            // 复制失败不置标记，下次启动重试
+        }
     }
 
     func reload() {
