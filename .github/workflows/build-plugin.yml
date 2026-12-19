@@ -108,9 +108,17 @@ jobs:
           echo "--- app Info.plist ---"
           plutil -p "$APP/Info.plist"
           plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw "$APP/Info.plist" || { echo "CFBundleIcons missing in built Info.plist"; exit 1; }
-          # ATS 校验：http 书源靠这三键放行，xcodegen/GENERATE_INFOPLIST_FILE
-          # 曾把它们丢掉导致真机 ATS 拦截；构建产物里缺任一键直接失败，
-          # 不再把坏 IPA 发出去。
+          # ATS 强制写入+校验：不信任 xcodegen 合并结果，构建后
+          # 用 PlistBuddy 把三键直接写进产物 Info.plist 再校验；
+          # 缺任一键构建失败，不把坏 IPA 发出去。
+          # 注：IPA 在 LiveContainer/Gnoix 容器里运行时 ATS 按
+          # 宿主 App 判定，客体 plist 不生效，http 源靠代码里
+          # ATS 拦截自动升级 https 重试兜底。
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$APP/Info.plist" 2>/dev/null || true
+          for ATS_KEY in NSAllowsArbitraryLoads NSAllowsArbitraryLoadsInWebContent NSAllowsLocalNetworking; do
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:$ATS_KEY bool true" "$APP/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:$ATS_KEY true" "$APP/Info.plist"
+          done
           for ATS_KEY in NSAllowsArbitraryLoads NSAllowsArbitraryLoadsInWebContent NSAllowsLocalNetworking; do
             ATS_VALUE=$(plutil -extract "NSAppTransportSecurity.$ATS_KEY" raw "$APP/Info.plist" 2>/dev/null || echo "missing")
             echo "ATS $ATS_KEY = $ATS_VALUE"
@@ -127,6 +135,14 @@ jobs:
           unzip -l Jiyue.ipa | head -30
           unzip -l Jiyue.ipa | grep -q "Payload/Jiyue.app/Info.plist" || { echo "IPA structure wrong: no Payload/Jiyue.app/Info.plist"; exit 1; }
           unzip -l Jiyue.ipa | grep -q "Payload/Jiyue.app/Jiyue" || { echo "IPA structure wrong: no Payload/Jiyue.app/Jiyue"; exit 1; }
+          # 校验 IPA 内部 plist 的 ATS 三键（不是只查构建目录）
+          rm -rf /tmp/ipa-check && mkdir -p /tmp/ipa-check
+          unzip -q -o Jiyue.ipa "Payload/Jiyue.app/Info.plist" -d /tmp/ipa-check
+          for ATS_KEY in NSAllowsArbitraryLoads NSAllowsArbitraryLoadsInWebContent NSAllowsLocalNetworking; do
+            ATS_VALUE=$(plutil -extract "NSAppTransportSecurity.$ATS_KEY" raw /tmp/ipa-check/Payload/Jiyue.app/Info.plist 2>/dev/null || echo "missing")
+            echo "IPA ATS $ATS_KEY = $ATS_VALUE"
+            test "$ATS_VALUE" = "true" || { echo "ATS key $ATS_KEY missing/not true in IPA Info.plist"; exit 1; }
+          done
           ls -lh Jiyue.ipa
 
       - name: Upload IPA artifact
