@@ -857,7 +857,9 @@ class ReaderViewModel: ObservableObject {
     
     // MARK: - 保存进度
     func saveProgress() {
-        guard let book = currentBook else { return }
+        // 书可能已在书籍详情页被删除（阅读页菜单可打开详情）：
+        // 不要再往已删对象写进度并 save。
+        guard let book = currentBook, !book.isDeleted else { return }
         
         book.durChapterIndex = Int32(currentChapterIndex)
         book.durChapterTime = Int64(Date().timeIntervalSince1970)

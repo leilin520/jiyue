@@ -532,6 +532,9 @@ struct ReaderHeaderFooterSection: View {
                             format: { "\(Int($0))" })
                 .disabled(!layout.isFooterVisible)
                 .opacity(layout.isFooterVisible ? 1 : 0.4)
+            Text("边距从屏幕边缘量起，0 为页眉贴顶、页脚贴底，调大才向内移。")
+                .font(.caption)
+                .foregroundColor(.secondary)
         }
     }
 }

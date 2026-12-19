@@ -6,6 +6,9 @@
 //  v3.1.0「界面」：排版配置统一读 ReadLayoutStore（快捷/排版设置写那里），
 //  六种阅读模式：连续滚动 / 左右翻页 / 覆盖翻页 / 滑动翻页 / 仿真翻页 / 无动画；
 //  页眉页脚按配置显示；背景图启用时页面透明，透出 ReaderView 的背景图层。
+//  页眉上边距/页脚下边距从屏幕物理边缘量起：0 = 贴顶/贴底（推出安全区），
+//  数值增大才内移；正文区仍守在安全区内，边距大到页眉/页脚压进安全区时
+//  正文区相应收缩，页眉/页脚永不压正文。
 //
 
 import SwiftUI
@@ -15,6 +18,10 @@ struct PagedReaderView: View {
     @ObservedObject var viewModel: ReaderViewModel
     @ObservedObject private var layoutStore = ReadLayoutStore.shared
     @ObservedObject private var readerBackground = ReaderBackgroundStore.shared
+    /// 本视图 frame 已被父视图约束在安全区内，自身 geometry 拿不到
+    /// 设备安全区边距，由 ReaderView 把它的 geometry.safeAreaInsets
+    /// 传进来，页眉/页脚据此推出安全区贴屏幕边缘。
+    var safeAreaInsets: EdgeInsets = EdgeInsets()
     let onTap: () -> Void
 
     @State private var pages: [NSAttributedString] = []
@@ -52,41 +59,70 @@ struct PagedReaderView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            // 页眉栏高 = 上边距 + 文字行 21 + 分隔线 1（默认上边距 8 时
-            // 与旧版 30 等高）；页脚同理，下边距在文字下方。
-            // 边距变化会改变 pageArea 高度，onChange(pageArea) 触发重新分页。
-            let headerHeight: CGFloat = layout.isHeaderVisible
-                ? CGFloat(max(0, layout.headerTopMargin)) + 22 : 0
-            let footerHeight: CGFloat = layout.isFooterVisible
-                ? CGFloat(max(0, layout.footerBottomMargin)) + 22 : 0
+            // 页眉/页脚边距从屏幕物理边缘量起（旧版从安全区边缘量，
+            // 边距 0 时页眉仍在刘海下方 ~47pt、页脚在 Home 指示条
+            // 上方 ~34pt，离屏幕边缘很远）。
+            // 本视图 frame = 安全区，页眉文字顶的物理位置 = headerMargin，
+            // 相对安全区顶边偏移 headerMargin - safeAreaInsets.top
+            // （为负即推出安全区贴顶）；页脚同理贴底。
+            // 正文区守在安全区内：只有边距大到页眉/页脚底边压进安全区
+            // （headerMargin + 栏高 22 > 安全区上边距）时，正文区才在
+            // 该侧收缩让位，页眉/页脚永不压正文。边距在安全区范围内
+            // 变化时 pageArea 不变、不重新分页；越过阈值时 pageArea
+            // 变化，onChange(pageArea) 触发重新分页。
+            let barHeight: CGFloat = 22 // 文字行 21 + 分隔线 1
+            let headerMargin = CGFloat(max(0, layout.headerTopMargin))
+            let footerMargin = CGFloat(max(0, layout.footerBottomMargin))
+            let topReserve: CGFloat = layout.isHeaderVisible
+                ? max(0, headerMargin + barHeight - safeAreaInsets.top) : 0
+            let bottomReserve: CGFloat = layout.isFooterVisible
+                ? max(0, footerMargin + barHeight - safeAreaInsets.bottom) : 0
             let pageArea = CGSize(
                 width: geometry.size.width,
-                height: max(0, geometry.size.height - headerHeight - footerHeight))
+                height: max(0, geometry.size.height - topReserve - bottomReserve))
 
-            VStack(spacing: 0) {
-                if layout.isHeaderVisible {
-                    headerBar.frame(height: headerHeight)
-                }
+            ZStack {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: topReserve)
 
-                ZStack {
-                    pageBackgroundColor
-                    if pages.isEmpty {
-                        if viewModel.isLoading {
-                            ProgressView()
-                        } else if viewModel.chapterContent != nil {
-                            ProgressView("分页中...")
+                    ZStack {
+                        pageBackgroundColor
+                        if pages.isEmpty {
+                            if viewModel.isLoading {
+                                ProgressView()
+                            } else if viewModel.chapterContent != nil {
+                                ProgressView("分页中...")
+                            } else {
+                                Text("暂无内容")
+                                    .foregroundColor(.secondary)
+                            }
                         } else {
-                            Text("暂无内容")
-                                .foregroundColor(.secondary)
+                            pageView
                         }
-                    } else {
-                        pageView
                     }
+                    .frame(width: pageArea.width, height: pageArea.height)
+
+                    Color.clear.frame(height: bottomReserve)
                 }
-                .frame(width: pageArea.width, height: pageArea.height)
+
+                // 页眉/页脚是覆盖层：按边距定位到屏幕边缘，不参与
+                // 正文区布局；整层不拦截触摸，翻页点按/手势照常落到正文。
+                if layout.isHeaderVisible {
+                    headerBar
+                        .frame(height: barHeight)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity,
+                               alignment: .top)
+                        .offset(y: headerMargin - safeAreaInsets.top)
+                        .allowsHitTesting(false)
+                }
 
                 if layout.isFooterVisible {
-                    footerBar.frame(height: footerHeight)
+                    footerBar
+                        .frame(height: barHeight)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity,
+                               alignment: .bottom)
+                        .offset(y: safeAreaInsets.bottom - footerMargin)
+                        .allowsHitTesting(false)
                 }
             }
             .background(pageBackgroundColor.ignoresSafeArea())
@@ -139,9 +175,10 @@ struct PagedReaderView: View {
 
     // MARK: - 页眉 / 页脚
 
+    /// 页眉栏本体（文字 21 + 分隔线 1 = 22 高）；上边距由 body 里
+    /// 覆盖层的 offset 定位，不再在栏内占位。
     private var headerBar: some View {
         VStack(spacing: 0) {
-            Color.clear.frame(height: CGFloat(max(0, layout.headerTopMargin)))
             HStack(spacing: 0) {
                 if layout.headerAlignment == .center { Spacer() }
                 Text(viewModel.currentChapter?.title ?? viewModel.currentBook?.name ?? "")
@@ -160,6 +197,8 @@ struct PagedReaderView: View {
         }
     }
 
+    /// 页脚栏本体（分隔线 1 + 文字 21 = 22 高）；下边距由 body 里
+    /// 覆盖层的 offset 定位，不再在栏内占位。
     private var footerBar: some View {
         VStack(spacing: 0) {
             if layout.showHeaderFooterSeparator {
@@ -177,7 +216,6 @@ struct PagedReaderView: View {
             }
             .padding(.horizontal, CGFloat(max(layout.marginLeft, layout.marginRight)))
             .frame(height: 21)
-            Color.clear.frame(height: CGFloat(max(0, layout.footerBottomMargin)))
         }
     }
 

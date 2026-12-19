@@ -419,6 +419,54 @@ class RuleEngine {
             return stamp(Self.elementsFromJSResult(transformed, baseUrl: baseUrl))
         }
 
+        // 链式 JS 列表规则：选择器/JSONPath 后跟 @js:/<js>...</js>
+        // （如 $.data.list<js>java.put(...);result</js>、tag.ul\n<js>…
+        // </js>）。旧版把 JS 段当选择器段解析，恒 0 个元素。先按
+        // 前段取元素列表，result 以 JSON 数组文本（JSON 元素）或
+        // 拼接的 outerHtml（HTML 元素）喂给 JS；JS 原样返回/无
+        // 返回值时保留前段元素，返回新 JSON/HTML 时按新结果成列表，
+        // </js> 后还有规则时对 JS 结果继续执行后续规则。
+        if let marker = Self.chainedJSMarker(in: rule),
+           marker.range.lowerBound > rule.startIndex {
+            let head = String(rule[..<marker.range.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !head.isEmpty {
+                let headElements = try getElements(
+                    ruleStr: head, body: body, baseUrl: baseUrl,
+                    jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName)
+                let resultText = Self.elementsResultText(headElements)
+                func finish(_ jsResult: String) -> [ElementContext] {
+                    if jsResult.trimmingCharacters(in: .whitespacesAndNewlines)
+                        == resultText.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        return headElements
+                    }
+                    return stamp(Self.elementsFromJSResult(jsResult, baseUrl: baseUrl))
+                }
+                if marker.isBlock,
+                   let close = rule.range(of: "</js>",
+                                          range: marker.range.upperBound..<rule.endIndex) {
+                    let js = String(rule[marker.range.upperBound..<close.lowerBound])
+                    let jsResult = Self.evalJS(
+                        js, elementContext: bodyContext(), baseUrl: baseUrl,
+                        fallbackToResult: true, resultOverride: resultText)
+                    let tail = String(rule[close.upperBound...])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if tail.isEmpty { return finish(jsResult) }
+                    if tail.hasPrefix("##") {
+                        return finish(Self.applyReplaceSuffix(jsResult, tail: tail))
+                    }
+                    return try getElements(
+                        ruleStr: tail, body: jsResult, baseUrl: baseUrl,
+                        jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName)
+                }
+                let js = String(rule[marker.range.upperBound...])
+                let jsResult = Self.evalJS(
+                    js, elementContext: bodyContext(), baseUrl: baseUrl,
+                    fallbackToResult: true, resultOverride: resultText)
+                return finish(jsResult)
+            }
+        }
+
         // 正则列表规则（:开头）暂不支持，返回空而不是抛错整源失败
         if rule.hasPrefix(":") {
             return []
@@ -480,7 +528,68 @@ class RuleEngine {
         }
         return [ElementContext(element: trimmed, baseUrl: baseUrl)]
     }
-    
+
+    /// 找规则中段的 JS 标记（@js: 或 <js>，取最早出现者）。
+    /// {{...}} 模板内部的标记不算（模板表达式里可能出现字面量）；
+    /// 标记在规则开头时由调用方按整段 JS 处理，这里只报告位置。
+    /// 与安卓 AnalyzeRule 一致：JS 段是流水线的一级，前段结果
+    /// 以 result 喂入，而不是选择器链的一段。
+    static func chainedJSMarker(in rule: String)
+        -> (range: Range<String.Index>, isBlock: Bool)? {
+        var searchStart = rule.startIndex
+        while searchStart < rule.endIndex {
+            let atJS = rule.range(of: "@js:", range: searchStart..<rule.endIndex)
+            let block = rule.range(of: "<js>", range: searchStart..<rule.endIndex)
+            let candidate: (Range<String.Index>, Bool)?
+            switch (atJS, block) {
+            case let (a?, b?): candidate = a.lowerBound <= b.lowerBound ? (a, false) : (b, true)
+            case let (a?, nil): candidate = (a, false)
+            case let (nil, b?): candidate = (b, true)
+            case (nil, nil): candidate = nil
+            }
+            guard let (range, isBlock) = candidate else { return nil }
+            let head = String(rule[..<range.lowerBound])
+            let opens = head.components(separatedBy: "{{").count
+            let closes = head.components(separatedBy: "}}").count
+            if opens > closes {
+                // 标记在未闭合的 {{ 模板里，跳过继续找
+                searchStart = range.upperBound
+                continue
+            }
+            return (range, isBlock)
+        }
+        return nil
+    }
+
+    /// 元素列表 → 喂给链式 JS 的 result 文本：JSON 元素拼 JSON
+    /// 数组文本，HTML 元素拼 outerHtml。
+    private static func elementsResultText(_ elements: [ElementContext]) -> String {
+        let values = elements.map(\.element)
+        if values.allSatisfy({
+                $0 is [String: Any] || $0 is [Any] || $0 is NSNumber
+                    || $0 is String || $0 is NSNull
+           }),
+           JSONSerialization.isValidJSONObject(values),
+           let data = try? JSONSerialization.data(withJSONObject: values),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        return elements.map { elementText($0) }.joined(separator: "\n")
+    }
+
+    /// </js> 后跟 ##正则##替换 时对 JS 结果做替换（替换可空）。
+    static func applyReplaceSuffix(_ value: String, tail: String) -> String {
+        let parts = String(tail.dropFirst(2)).components(separatedBy: "##")
+        guard let pattern = parts.first, !pattern.isEmpty,
+              let regex = try? NSRegularExpression(pattern: pattern) else {
+            return value
+        }
+        let replacement = parts.count > 1 ? parts[1] : ""
+        return regex.stringByReplacingMatches(
+            in: value, range: NSRange(value.startIndex..., in: value),
+            withTemplate: safeReplacementTemplate(replacement))
+    }
+
     /// 从 HTML 提取元素列表
     private func getHtmlElements(ruleStr: String, body: String, baseUrl: String?) throws -> [ElementContext] {
         let doc = try SwiftSoup.parse(body)
@@ -655,11 +764,29 @@ class RuleEngine {
     /// 支持 Legado 常用语法：&& / ||、规则##正则##替换、@js:/<js>、
     /// {{@@规则}} / {{$.字段}} / {{JS}} 模板、@css:/@xpath:/@json: 前缀、
     /// class./tag./id./text. 链式选择器（class.a@tag.span@text）。
-    func getString(ruleStr: String?, elementContext: ElementContext, baseUrl: String? = nil) -> String {
+    /// rawURLAttrs：href/src 等属性返回页面里的原始值、不绝对化。
+    /// 链式 JS 的前段必须用原始值（安卓语义：@href 原样、@abs:href
+    /// 才绝对化），否则 JS 再拼域名（'https://站'+result）会拼成
+    /// 双域名。非 JS 的最终字段保持旧行为（绝对化），现有消费方
+    /// （目录/正文下一页等）依赖它。
+    func getString(ruleStr: String?, elementContext: ElementContext,
+                   baseUrl: String? = nil, rawURLAttrs: Bool = false) -> String {
         guard let rawRule = ruleStr else { return "" }
         var rule = rawRule.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rule.isEmpty else { return "" }
         let base = baseUrl ?? elementContext.baseUrl
+
+        // 链式 JS：选择器/JSONPath/模板后跟 @js:/<js>...</js>
+        // （h4@a@href@js:'http://站'+result、$.bid<js>…</js>）。
+        // 旧版只认规则开头的 JS，中段 JS 被当选择器段解析、
+        // 恒返回空——发现/搜索的 bookUrl 一空整本书被过滤，
+        // 表现为「这个分类没抓到书」（丁丁小说即此，样本里
+        // ruleExplore.bookUrl 中段 JS 有 45 个源）。必须在 ## 拆分
+        // 之前处理：## 可能在 JS 代码里、也可能跟在 </js> 之后。
+        if let chained = evalChainedJSRule(
+            rule: rule, elementContext: elementContext, baseUrl: base) {
+            return chained
+        }
 
         // 规则##正则##替换（替换可空，末尾可带 $1 引用）
         var replacePattern: String?
@@ -673,7 +800,8 @@ class RuleEngine {
             replaceWith = parts.count > 1 ? parts[1] : ""
         }
 
-        let result = getStringInner(rule: rule, elementContext: elementContext, baseUrl: base)
+        let result = getStringInner(rule: rule, elementContext: elementContext,
+                                    baseUrl: base, rawURLAttrs: rawURLAttrs)
 
         if let pattern = replacePattern, !pattern.isEmpty,
            let regex = try? NSRegularExpression(pattern: pattern) {
@@ -684,19 +812,62 @@ class RuleEngine {
         return result
     }
 
+
+    /// 链式 JS 规则求值：前段（选择器/JSONPath/模板/||/&&/##替换）
+    /// 先求值，结果以 result 喂给中段 @js:/<js>；</js> 后可跟
+    /// ##替换、后续规则或下一段 JS。无中段 JS 返回 nil 交回普通
+    /// 流程。JS 无返回值/抛错时保留前段结果（fallback），不让
+    /// 整字段变空。
+    private func evalChainedJSRule(rule: String, elementContext: ElementContext,
+                                   baseUrl: String?) -> String? {
+        guard let marker = Self.chainedJSMarker(in: rule),
+              marker.range.lowerBound > rule.startIndex else { return nil }
+        let head = String(rule[..<marker.range.lowerBound])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !head.isEmpty else { return nil }
+        let headResult = getString(ruleStr: head, elementContext: elementContext,
+                                   baseUrl: baseUrl, rawURLAttrs: true)
+        if marker.isBlock,
+           let close = rule.range(of: "</js>",
+                                  range: marker.range.upperBound..<rule.endIndex) {
+            let js = String(rule[marker.range.upperBound..<close.lowerBound])
+            let jsResult = Self.evalJS(
+                js, elementContext: elementContext, baseUrl: baseUrl,
+                fallbackToResult: true, resultOverride: headResult)
+            let tail = String(rule[close.upperBound...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if tail.isEmpty { return jsResult }
+            if tail.hasPrefix("##") {
+                return Self.applyReplaceSuffix(jsResult, tail: tail)
+            }
+            let subContext = ElementContext(element: jsResult, baseUrl: baseUrl)
+            subContext.jsLib = elementContext.jsLib
+            subContext.sourceUrl = elementContext.sourceUrl
+            subContext.sourceName = elementContext.sourceName
+            return getString(ruleStr: tail, elementContext: subContext,
+                             baseUrl: baseUrl)
+        }
+        // @js:（或无闭合的 <js>）：标记之后整段是 JS
+        let js = String(rule[marker.range.upperBound...])
+        return Self.evalJS(js, elementContext: elementContext, baseUrl: baseUrl,
+                           fallbackToResult: true, resultOverride: headResult)
+    }
+
     private func getStringInner(rule: String, elementContext: ElementContext,
-                                baseUrl: String?) -> String {
+                                baseUrl: String?, rawURLAttrs: Bool = false) -> String {
         // && 串联 / || 取第一个非空（模板/JS 内部的 && 不在此拆）
         if !rule.contains("{{"), !rule.hasPrefix("@js:"), !rule.hasPrefix("<js>") {
             if rule.contains("&&") {
                 return rule.components(separatedBy: "&&")
-                    .map { getString(ruleStr: $0, elementContext: elementContext, baseUrl: baseUrl) }
+                    .map { getString(ruleStr: $0, elementContext: elementContext,
+                                     baseUrl: baseUrl, rawURLAttrs: rawURLAttrs) }
                     .filter { !$0.isEmpty }
                     .joined(separator: "\n")
             }
             if rule.contains("||") {
                 for part in rule.components(separatedBy: "||") {
-                    let r = getString(ruleStr: part, elementContext: elementContext, baseUrl: baseUrl)
+                    let r = getString(ruleStr: part, elementContext: elementContext,
+                                      baseUrl: baseUrl, rawURLAttrs: rawURLAttrs)
                     if !r.isEmpty { return r }
                 }
                 return ""
@@ -720,7 +891,8 @@ class RuleEngine {
             subContext.jsLib = elementContext.jsLib
             subContext.sourceUrl = elementContext.sourceUrl
             subContext.sourceName = elementContext.sourceName
-            return getString(ruleStr: rest, elementContext: subContext, baseUrl: baseUrl)
+            return getString(ruleStr: rest, elementContext: subContext,
+                             baseUrl: baseUrl, rawURLAttrs: rawURLAttrs)
         }
         if rule.hasPrefix("@js:") {
             return Self.evalJS(String(rule.dropFirst(4)),
@@ -734,7 +906,8 @@ class RuleEngine {
 
         // {{...}} 模板
         if rule.contains("{{") {
-            return evalTemplate(rule, elementContext: elementContext, baseUrl: baseUrl)
+            return evalTemplate(rule, elementContext: elementContext, baseUrl: baseUrl,
+                                rawURLAttrs: rawURLAttrs)
         }
 
         var r = rule
@@ -753,7 +926,8 @@ class RuleEngine {
                     let html = (try? element.outerHtml()) ?? ""
                     return Self.xpathString(rule: r, html: html)
                 }
-                return try getStringFromElement(ruleStr: r, element: element, baseUrl: baseUrl)
+                return try getStringFromElement(ruleStr: r, element: element, baseUrl: baseUrl,
+                                                rawURLAttrs: rawURLAttrs)
             } else if elementContext.element is [String: Any]
                         || elementContext.element is [Any] {
                 return getStringFromJson(ruleStr: r, json: elementContext.element)
@@ -764,7 +938,8 @@ class RuleEngine {
                 // XPath 列表项是 HTML 片段：解析后按元素规则提取
                 let doc = try SwiftSoup.parse(html)
                 if let baseUrl { try? doc.setBaseUri(baseUrl) }
-                return try getStringFromElement(ruleStr: r, element: doc, baseUrl: baseUrl)
+                return try getStringFromElement(ruleStr: r, element: doc, baseUrl: baseUrl,
+                                                rawURLAttrs: rawURLAttrs)
             } else if elementContext.element is NSNull {
                 return ""
             } else if let number = elementContext.element as? NSNumber {
@@ -844,18 +1019,24 @@ class RuleEngine {
     /// 原 result），不抛 ObjC 异常，单源失败不影响整组搜索。
     /// - fallbackToResult: <js>...</js>后续规则 的变换模式，脚本没
     ///   返回值且没改 result 时把原 result 交给后续规则继续提取。
+    /// - resultOverride: 链式 JS 时 result 是前段规则的求值结果，
+    ///   不是元素本身的 HTML/JSON 文本。
     private static func evalJS(_ js: String, elementContext: ElementContext,
                                baseUrl: String?,
-                               fallbackToResult: Bool = false) -> String {
+                               fallbackToResult: Bool = false,
+                               resultOverride: String? = nil) -> String {
         guard let ctx = makeJSContext() else { return "" }
-        let resultText = elementText(elementContext)
+        let resultText = resultOverride ?? elementText(elementContext)
         ctx.setObject(resultText, forKeyedSubscript: "result" as NSString)
         ctx.setObject(baseUrl ?? elementContext.baseUrl ?? "",
                       forKeyedSubscript: "baseUrl" as NSString)
+        // $ 恒为当前 JSON 元素（链式 JS 里 result 已是前段标量，
+        // 脚本仍可能用 $.字段 / java.getString('$.字段') 取同项字段）
+        let elementJSON = elementText(elementContext)
         if (elementContext.element is [String: Any]
                 || elementContext.element is [Any]),
-           resultText.hasPrefix("{") || resultText.hasPrefix("[") {
-            ctx.evaluateScript("var $ = \(resultText);")
+           elementJSON.hasPrefix("{") || elementJSON.hasPrefix("[") {
+            ctx.evaluateScript("var $ = \(elementJSON);")
         }
         // java.* / source.* 最小桩，避免脚本因未定义对象整段失败
         ctx.evaluateScript("""
@@ -889,6 +1070,19 @@ class RuleEngine {
           delete: function() {}, getFile: function() { return ""; }
         };
         """)
+        // java.getString(规则)：在当前元素上求值（如
+        // java.getString('$.last_chapter_name')、'class.x@text'），
+        // 旧桩恒返回空，带它的链式 JS 字段全空。href/src 给原始值
+        // （安卓语义）。规则里再带 JS 段的不执行，防递归爆栈。
+        if let java = ctx.objectForKeyedSubscript("java") {
+            let getStringBlock: @convention(block) (String) -> String = { rule in
+                guard !rule.contains("@js:"), !rule.contains("<js>") else { return "" }
+                return RuleEngine().getString(
+                    ruleStr: rule, elementContext: elementContext,
+                    baseUrl: baseUrl, rawURLAttrs: true)
+            }
+            java.setObject(getStringBlock, forKeyedSubscript: "getString" as NSString)
+        }
         // 书源 jsLib：自定义函数库，先于规则脚本执行
         if let jsLib = elementContext.jsLib,
            !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -928,7 +1122,7 @@ class RuleEngine {
     }
 
     private func evalTemplate(_ rule: String, elementContext: ElementContext,
-                              baseUrl: String?) -> String {
+                              baseUrl: String?, rawURLAttrs: Bool = false) -> String {
         var output = ""
         var rest = rule[...]
         while let open = rest.range(of: "{{") {
@@ -942,12 +1136,14 @@ class RuleEngine {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if expr.hasPrefix("@@") {
                 output += getString(ruleStr: String(expr.dropFirst(2)),
-                                    elementContext: elementContext, baseUrl: baseUrl)
+                                    elementContext: elementContext, baseUrl: baseUrl,
+                                    rawURLAttrs: rawURLAttrs)
             } else if expr.hasPrefix("$.") {
                 output += getStringFromJson(ruleStr: expr, json: elementContext.element)
             } else if expr.hasPrefix("@") {
                 output += getString(ruleStr: String(expr.dropFirst()),
-                                    elementContext: elementContext, baseUrl: baseUrl)
+                                    elementContext: elementContext, baseUrl: baseUrl,
+                                    rawURLAttrs: rawURLAttrs)
             } else {
                 output += Self.evalJS(expr, elementContext: elementContext, baseUrl: baseUrl)
             }
@@ -961,7 +1157,8 @@ class RuleEngine {
     /// Legado 链式：class.a@tag.span@text / tag.a.0@href / @href（当前元素属性）
     /// 末段若是已知属性名（text/href/src/html/ownText/abs:href 等）按属性取，
     /// 否则整段都是选择器、默认取 text。
-    private func getStringFromElement(ruleStr: String, element: Element, baseUrl: String?) throws -> String {
+    private func getStringFromElement(ruleStr: String, element: Element, baseUrl: String?,
+                                      rawURLAttrs: Bool = false) throws -> String {
         let knownAttrs: Set<String> = ["text", "owntext", "textnodes", "html",
                                        "innerhtml", "outerhtml", "all", "href",
                                        "src", "data-src", "poster"]
@@ -999,11 +1196,13 @@ class RuleEngine {
         }
 
         guard let found = current.first else { return "" }
-        return try extractAttr(element: found, attr: attr, baseUrl: baseUrl)
+        return try extractAttr(element: found, attr: attr, baseUrl: baseUrl,
+                               rawURLAttrs: rawURLAttrs)
     }
     
     /// 从元素提取指定属性
-    private func extractAttr(element: Element, attr: String, baseUrl: String?) throws -> String {
+    private func extractAttr(element: Element, attr: String, baseUrl: String?,
+                             rawURLAttrs: Bool = false) throws -> String {
         switch attr.lowercased() {
         case "text":
             return try element.text()
@@ -1016,7 +1215,10 @@ class RuleEngine {
         case "outerhtml", "all":
             return try element.outerHtml()
         case "href", "src", "data-src", "poster":
-            return resolveUrl(try element.attr(attr.lowercased()), baseUrl: baseUrl)
+            // rawURLAttrs（喂链式 JS / java.getString 时）：安卓语义
+            // @href 原样返回，JS 拼域名才不会双拼；@abs:href 恒绝对化
+            let value = try element.attr(attr.lowercased())
+            return rawURLAttrs ? value : resolveUrl(value, baseUrl: baseUrl)
         default:
             if attr.lowercased().hasPrefix("abs:") {
                 let name = String(attr.dropFirst(4))

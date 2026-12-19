@@ -541,10 +541,15 @@ enum LegadoRssNet {
 struct RSSSubscriptionView: View {
     @Environment(\.jiyuePageActive) private var pageActive
     @ObservedObject private var store = LegadoRssStore.shared
+    /// 顶栏搜索开关（订阅页时顶栏置 true，这里打开订阅源搜索）
+    @ObservedObject private var topBarState = JiyueTopBarState.shared
     @AppStorage("jiyue_subscribe_grid") private var gridMode = false
     @State private var groupFilter: String?
     @State private var showingImport = false
     @State private var importMessage: String?
+    /// 搜索里选中的源：先关搜索 sheet，onDismiss 里再 open() 推页，
+    /// 避免 sheet 还没收完就触发导航互相打架
+    @State private var pendingSearchSource: LegadoRssSource?
     /// 状态驱动导航：旧图册模式是透明 EmptyView 的 NavigationLink（零尺寸，
     /// 点不中），列表模式 NavigationLink 嵌 List + contextMenu 也不稳；
     /// 改 Button + navigationDestination(isPresented:)（部署目标 iOS 16，
@@ -624,12 +629,32 @@ struct RSSSubscriptionView: View {
         }
         .navigationDestination(isPresented: destinationPresented) {
             if let destination {
+                // .id 按源区分：已在某源的文章/浏览器页时从顶栏搜索
+                // 选了另一个源，destination 直接换值、isPresented
+                // 不变，靠 id 强制重建页面（否则浏览器页的
+                // @StateObject controller 还留着旧源）
                 switch destination {
                 case .articles(let source):
                     RssSourceArticlesView(source: source)
+                        .id(source.id)
                 case .browser(let source):
                     RssSingleUrlBrowserView(source: source)
+                        .id(source.id)
                 }
+            }
+        }
+        // 顶栏搜索（订阅页）：订阅源搜索 sheet，按名称/分组实时过滤；
+        // 选中后关 sheet，onDismiss 再 open()——单 URL 源走浏览器、
+        // 其余走文章列表，与列表点选完全一致
+        .sheet(isPresented: $topBarState.rssSearchPresented,
+               onDismiss: {
+                   if let pendingSearchSource {
+                       self.pendingSearchSource = nil
+                       open(pendingSearchSource)
+                   }
+               }) {
+            RssSourceSearchView { source in
+                pendingSearchSource = source
             }
         }
         .sheet(isPresented: $showingImport) {
@@ -751,6 +776,132 @@ struct RSSSubscriptionView: View {
             }
             .padding(12)
         }
+    }
+}
+
+/// 订阅源搜索（订阅页顶栏搜索打开）：搜索框 + 按名称/分组实时
+/// 过滤的列表，点结果回调 onSelect 并关闭，由订阅页 open() 打开
+/// （单 URL 源进内置浏览器、其余进文章列表）。搜索范围是全部
+/// 订阅源，不受订阅页分组 chip 影响。搜索框自绘而不用
+/// .searchable：部署目标 iOS 16，.searchFocused 是 iOS 17 API，
+/// 自绘 TextField 才能自动聚焦、打开就能打字。
+struct RssSourceSearchView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var store = LegadoRssStore.shared
+    @State private var query = ""
+    @FocusState private var fieldFocused: Bool
+    var onSelect: (LegadoRssSource) -> Void
+
+    init(onSelect: @escaping (LegadoRssSource) -> Void) {
+        self.onSelect = onSelect
+    }
+
+    private var results: [LegadoRssSource] {
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return store.sources }
+        return store.sources.filter { source in
+            source.name.localizedCaseInsensitiveContains(keyword)
+                || (source.sourceGroup?.localizedCaseInsensitiveContains(keyword) ?? false)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                searchField
+                if results.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 32))
+                            .foregroundColor(.secondary)
+                        Text(store.sources.isEmpty
+                             ? "还没有订阅源"
+                             : "没有找到匹配的订阅源")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        ForEach(results) { source in
+                            Button {
+                                onSelect(source)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 12) {
+                                    RssSourceIcon(source: source, size: 36)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(source.name)
+                                            .font(.system(size: 15, weight: .medium))
+                                            .lineLimit(1)
+                                        Text(source.sourceGroup ?? source.sourceUrl)
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    // 单 URL 源点开进内置浏览器，标个地球
+                                    if source.opensInBrowser {
+                                        Image(systemName: "globe")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("搜索订阅源")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Text("\(results.count) 个")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .onAppear { fieldFocused = true }
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.secondary)
+            TextField("搜索订阅源名称或分组", text: $query)
+                .font(.system(size: 15))
+                .focused($fieldFocused)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundColor(.secondary)
+                }
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 36)
+        .background(Color.secondary.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 }
 
@@ -1351,8 +1502,9 @@ struct RssArticleContentView: View {
 // MARK: - singleUrl 浏览器页（内置 WKWebView）
 
 /// singleUrl 无规则源的打开方式（Legado 语义）：直接浏览器打开
-/// sourceUrl（已剥 ,{"js":...} 等选项后缀）。带网页后退/前进/刷新，
-/// 系统导航返回回订阅列表。Cookie 走默认持久化存储，登录态保留。
+/// sourceUrl（已剥 ,{"js":...} 等选项后缀）。隐藏系统导航栏，
+/// 用 34pt 自绘紧凑条（返回订阅列表/标题/网页后退/前进/刷新），
+/// 网页区尽量大。Cookie 走默认持久化存储，登录态保留。
 struct RssSingleUrlBrowserView: View {
     let source: LegadoRssSource
     @Environment(\.dismiss) private var dismiss
@@ -1364,33 +1516,29 @@ struct RssSingleUrlBrowserView: View {
     }
 
     var body: some View {
-        Group {
-            if let url = source.browserURL {
-                VStack(spacing: 0) {
-                    if controller.isLoading {
-                        ProgressView(value: controller.progress)
-                            .progressViewStyle(.linear)
+        VStack(spacing: 0) {
+            compactBar
+            if let notice = controller.noticeText {
+                HStack(spacing: 6) {
+                    Text(notice)
+                        .font(.caption2)
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        controller.noticeText = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
                     }
-                    if let notice = controller.noticeText {
-                        HStack(spacing: 8) {
-                            Text(notice)
-                                .font(.caption)
-                                .lineLimit(2)
-                            Spacer()
-                            Button {
-                                controller.noticeText = nil
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                            }
-                            .accessibilityLabel("关闭提示")
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color.orange.opacity(0.15))
-                    }
-                    RssWebView(controller: controller, url: url)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityLabel("关闭提示")
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.orange.opacity(0.15))
+            }
+            if let url = source.browserURL {
+                RssWebView(controller: controller, url: url)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "globe")
@@ -1411,41 +1559,79 @@ struct RssSingleUrlBrowserView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemBackground))
-        .navigationTitle(source.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button {
-                    // 有网页历史先退网页，没有就退回订阅列表
-                    if controller.canGoBack {
-                        controller.goBack()
-                    } else {
-                        dismiss()
-                    }
-                } label: {
-                    Image(systemName: "chevron.left")
+        // 系统导航栏（返回圆钮+标题+前进/后退/刷新胶囊）太宽太高，
+        // 隐藏掉换自绘紧凑条 compactBar，网页区尽量大
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    /// 紧凑导航条：总高 34，左返回订阅列表 + 小字号标题（截断），
+    /// 右网页后退/前进/刷新小按钮（28×30、图标 13）；加载进度是
+    /// 贴在条底边的 2pt 线，不另占高度。
+    private var compactBar: some View {
+        HStack(spacing: 2) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("返回订阅列表")
+            Text(source.name)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            barButton("chevron.left", label: "网页后退",
+                      disabled: !controller.canGoBack) {
+                controller.goBack()
+            }
+            barButton("chevron.right", label: "网页前进",
+                      disabled: !controller.canGoForward) {
+                controller.goForward()
+            }
+            barButton(controller.isLoading ? "xmark" : "arrow.clockwise",
+                      label: controller.isLoading ? "停止加载" : "刷新",
+                      disabled: false) {
+                if controller.isLoading {
+                    controller.stopLoading()
+                } else {
+                    controller.reload()
                 }
-                .accessibilityLabel("返回")
-                Button {
-                    controller.goForward()
-                } label: {
-                    Image(systemName: "chevron.right")
-                }
-                .disabled(!controller.canGoForward)
-                .accessibilityLabel("前进")
-                Button {
-                    if controller.isLoading {
-                        controller.stopLoading()
-                    } else {
-                        controller.reload()
-                    }
-                } label: {
-                    Image(systemName: controller.isLoading ? "xmark" : "arrow.clockwise")
-                }
-                .accessibilityLabel(controller.isLoading ? "停止加载" : "刷新")
             }
         }
+        .padding(.horizontal, 6)
+        .frame(height: 34)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .bottom) {
+            if controller.isLoading {
+                GeometryReader { geometry in
+                    Rectangle()
+                        .fill(Color.accentColor)
+                        .frame(width: geometry.size.width
+                               * min(max(controller.progress, 0), 1),
+                               height: 2)
+                }
+                .frame(height: 2)
+            } else {
+                Divider()
+            }
+        }
+    }
+
+    private func barButton(_ systemName: String, label: String,
+                           disabled: Bool,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: 28, height: 30)
+                .contentShape(Rectangle())
+        }
+        .disabled(disabled)
+        .opacity(disabled ? 0.3 : 1)
+        .accessibilityLabel(label)
     }
 }
 

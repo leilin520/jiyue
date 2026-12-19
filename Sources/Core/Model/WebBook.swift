@@ -227,11 +227,16 @@ class WebBook {
             if !parsed.isEmpty { book.intro = parsed }
         }
         if let coverUrl = infoRule.coverUrl {
-            let parsed = ruleEngine.getString(ruleStr: coverUrl, elementContext: elementCtx, baseUrl: redirectUrl)
+            // 链式 JS 规则可能返回相对路径，消费点统一绝对化
+            let parsed = absolutize(
+                ruleEngine.getString(ruleStr: coverUrl, elementContext: elementCtx, baseUrl: redirectUrl),
+                baseUrl: redirectUrl)
             if !parsed.isEmpty { book.coverUrl = parsed }
         }
         if let tocUrl = infoRule.tocUrl {
-            let parsed = ruleEngine.getString(ruleStr: tocUrl, elementContext: elementCtx, baseUrl: redirectUrl)
+            let parsed = absolutize(
+                ruleEngine.getString(ruleStr: tocUrl, elementContext: elementCtx, baseUrl: redirectUrl),
+                baseUrl: redirectUrl)
             if !parsed.isEmpty { book.tocUrl = parsed }
         }
         if let lastChapter = infoRule.lastChapter {
@@ -290,11 +295,11 @@ class WebBook {
                 baseUrl: redirectUrl
             )
             
-            chapter.url = ruleEngine.getString(
+            chapter.url = absolutize(ruleEngine.getString(
                 ruleStr: tocRule.chapterUrl,
                 elementContext: elementCtx,
                 baseUrl: redirectUrl
-            )
+            ), baseUrl: redirectUrl)
             
             if let isVipRule = tocRule.isVip {
                 let vipStr = ruleEngine.getString(ruleStr: isVipRule, elementContext: elementCtx)
@@ -327,7 +332,9 @@ class WebBook {
                 elementCtx.jsLib = source.jsLib
                 elementCtx.sourceUrl = source.bookSourceUrl
                 elementCtx.sourceName = source.bookSourceName
-                let nextUrl = ruleEngine.getString(ruleStr: nextTocUrlRule, elementContext: elementCtx, baseUrl: nextRedirectUrl)
+                let nextUrl = absolutize(
+                    ruleEngine.getString(ruleStr: nextTocUrlRule, elementContext: elementCtx, baseUrl: nextRedirectUrl),
+                    baseUrl: nextRedirectUrl)
                 
                 // nextUrl 在两页间来回跳、或每页章节全被过滤时，
                 // 章节数永不增长，只查章节数挡不住死循环发请求
@@ -336,7 +343,7 @@ class WebBook {
                 
                 let nextAnalyzedUrl = AnalyzeUrl.analyze(
                     ruleUrl: nextUrl,
-                    baseUrl: source.bookSourceUrl,
+                    baseUrl: nextRedirectUrl,
                     source: source
                 )
                 let result = try await AnalyzeUrl.getResponseBody(analyzedUrl: nextAnalyzedUrl)
@@ -356,7 +363,9 @@ class WebBook {
                     var chapter = WebChapter()
                     chapter.index = chapters.count
                     chapter.title = ruleEngine.getString(ruleStr: tocRule.chapterName, elementContext: elementCtx, baseUrl: nextRedirectUrl)
-                    chapter.url = ruleEngine.getString(ruleStr: tocRule.chapterUrl, elementContext: elementCtx, baseUrl: nextRedirectUrl)
+                    chapter.url = absolutize(
+                        ruleEngine.getString(ruleStr: tocRule.chapterUrl, elementContext: elementCtx, baseUrl: nextRedirectUrl),
+                        baseUrl: nextRedirectUrl)
                     
                     if !chapter.title.isEmpty {
                         chapters.append(chapter)
@@ -437,13 +446,15 @@ class WebBook {
                 nextElementCtx.jsLib = source.jsLib
                 nextElementCtx.sourceUrl = source.bookSourceUrl
                 nextElementCtx.sourceName = source.bookSourceName
-                let nextUrl = ruleEngine.getString(ruleStr: nextContentUrlRule, elementContext: nextElementCtx, baseUrl: nextRedirectUrl)
+                let nextUrl = absolutize(
+                    ruleEngine.getString(ruleStr: nextContentUrlRule, elementContext: nextElementCtx, baseUrl: nextRedirectUrl),
+                    baseUrl: nextRedirectUrl)
                 
                 guard !nextUrl.isEmpty, nextUrl != nextRedirectUrl else { break }
                 
                 let nextAnalyzedUrl = AnalyzeUrl.analyze(
                     ruleUrl: nextUrl,
-                    baseUrl: source.bookSourceUrl,
+                    baseUrl: nextRedirectUrl,
                     source: source
                 )
                 let result = try await AnalyzeUrl.getResponseBody(analyzedUrl: nextAnalyzedUrl)

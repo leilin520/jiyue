@@ -11,7 +11,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "3.1.2"
+        version: "3.1.3"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -29,11 +29,15 @@ public final class JiyueModule: GnoixModule {
 
     public func makeRootView(context: GnoixModuleContext) -> AnyView {
         JiyueStorage.injectedDirectory = context.storage.dataDirectory
+        // 冷启动首帧一次到位：视图构建前同步把书架背景图读入并解码，
+        // 不等首帧渲染时才懒解码（白罩先到、背景图后贴）。
+        _ = ShelfBackgroundStore.shared
         return AnyView(JiyueRootView())
     }
 
     public func makeSettingsView(context: GnoixModuleContext) -> AnyView? {
         JiyueStorage.injectedDirectory = context.storage.dataDirectory
+        _ = ShelfBackgroundStore.shared
         return AnyView(JiyueRootView())
     }
 
@@ -44,9 +48,10 @@ public final class JiyueModule: GnoixModule {
 /// 墓碑模式：三页首次访问才构建，之后保活冻结——非当前页不显示、
 /// 不可交互、不刷新、网络任务由各页按 jiyuePageActive 取消/暂停；
 /// 切回解冻，状态与滚动位置保留，不重建。
-/// 顶栏搜索三页都打开书籍搜索，右上角按钮由各页注册
-/// （JiyueTopBarState，见 MainTabView.swift）：书架 ellipsis.circle 菜单、
-/// 发现刷新、订阅列表/图册切换与导入。
+/// 顶栏搜索按当前页分流：书架/发现打开书籍搜索，订阅页打开订阅源
+/// 搜索（按名称/分组过滤订阅源列表，见 JiyueTopBarState.rssSearchPresented）；
+/// 右上角按钮由各页注册（JiyueTopBarState，见 MainTabView.swift）：
+/// 书架 ellipsis.circle 菜单、发现刷新、订阅列表/图册切换与导入。
 /// 阅读时隐藏插件顶栏胶囊
 @MainActor
 final class JiyueChrome: ObservableObject {
@@ -83,7 +88,15 @@ struct JiyueRootView: View {
         .onChange(of: selection) { newValue in
             visitedPages.insert(newValue)
         }
-        .background { ShelfBackgroundLayer() }
+        // 不透明底色垫底：无自定义背景图时首帧就是最终底色，
+        // 不透出宿主的白底再跳变；有背景图时图+罩盖在底色之上。
+        .background {
+            ZStack {
+                Color(.systemBackground)
+                ShelfBackgroundLayer()
+            }
+            .ignoresSafeArea()
+        }
         .sheet(isPresented: $showsSearch) {
             NavigationStack { SearchResultView() }
         }
@@ -124,14 +137,20 @@ struct JiyueRootView: View {
                     .frame(width: segmentWidth)
                 HStack(spacing: 4) {
                     Button {
-                        showsSearch = true
+                        // 搜索与当前页关联：订阅页搜订阅源（名称/分组），
+                        // 书架/发现搜书，行为不变
+                        if selection == 2 {
+                            topBarState.rssSearchPresented = true
+                        } else {
+                            showsSearch = true
+                        }
                     } label: {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 20, weight: .semibold))
                             .frame(width: 32, height: 48)
                             .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("搜索书籍")
+                    .accessibilityLabel(selection == 2 ? "搜索订阅源" : "搜索书籍")
                     // 当前页注册的右上角按钮（书架 ellipsis 菜单 / 发现刷新 /
                     // 订阅切换与导入）；页下标不匹配时不显示，避免串页。
                     // font 环境传进 AnyView，各页图标一并放大到 20。

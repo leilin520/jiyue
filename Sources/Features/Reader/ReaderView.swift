@@ -3,7 +3,7 @@
 //  Legado-iOS
 //
 //  阅读器主界面
-//  顶栏右上角功能菜单：刷新本章正文/刷新目录/清除本书缓存/下载缓存…/
+//  顶栏右上角功能菜单：书籍详情/刷新本章正文/刷新目录/清除本书缓存/下载缓存…/
 //  替换净化规则/书签/听书设置（+自动翻页，原底部入口并入菜单）
 //  底栏：上一章/进度滑杆/下一章，下排 目录/搜索/听书/换源/界面
 //
@@ -27,6 +27,7 @@ struct ReaderView: View {
     @State private var showingSearch = false
     @State private var showingReplaceRules = false
     @State private var showingDownload = false
+    @State private var showingBookDetail = false
     @State private var showingClearCacheConfirm = false
     @State private var showUI = true
     /// 延迟隐藏插件顶栏的任务（见 onAppear 说明）
@@ -41,8 +42,11 @@ struct ReaderView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                // 内容区域（尺寸 = 安全区，分页宽度以此为准）
-                PagedReaderView(viewModel: viewModel) {
+                // 内容区域（尺寸 = 安全区，分页宽度以此为准）；
+                // 安全区边距传给 PagedReaderView：页眉/页脚边距从屏幕
+                // 物理边缘量起，要靠它把页眉/页脚推出安全区贴边。
+                PagedReaderView(viewModel: viewModel,
+                                safeAreaInsets: geometry.safeAreaInsets) {
                     autoPageTurnManager.handleTouch()
                     withAnimation { showUI.toggle() }
                 }
@@ -247,6 +251,39 @@ struct ReaderView: View {
             .sheet(isPresented: $showingDownload) {
                 DownloadCacheSheet(viewModel: viewModel, isPresented: $showingDownload)
             }
+            .sheet(isPresented: $showingBookDetail, onDismiss: {
+                // 详情页里可能改了进度（点章节预览/继续阅读后在新阅读页
+                // 里翻了页）或刷新了目录（章数变化）：与本页状态不一致
+                // 才重载同步，避免回阅读页还是旧章旧页、退出时把新进度
+                // 覆盖掉。没改动则什么都不做，页码原样保留不闪烁。
+                if book.isDeleted {
+                    // 书已在详情页删除：退出阅读页回书架，不要再对已删
+                    // 对象 saveProgress 把它写回去。
+                    hideChromeTask?.cancel()
+                    if JiyueChrome.shared.readerActive {
+                        JiyueChrome.shared.readerActive = false
+                    }
+                    dismiss()
+                    return
+                }
+                let progressChanged =
+                    Int(book.durChapterIndex) != viewModel.currentChapterIndex
+                    || book.durChapterPos != viewModel.durChapterPos
+                let tocChanged = book.totalChapterNum > 0
+                    && Int(book.totalChapterNum) != viewModel.totalChapters
+                if progressChanged || tocChanged {
+                    viewModel.loadBook(book)
+                }
+            }) {
+                NavigationStack {
+                    BookDetailView(book: book)
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarLeading) {
+                                Button("关闭") { showingBookDetail = false }
+                            }
+                        }
+                }
+            }
         }
         .navigationBarHidden(true)
         .toolbar(.hidden, for: .navigationBar)
@@ -308,6 +345,17 @@ struct ReaderView: View {
             Spacer()
 
             Menu {
+                Button {
+                    // 先落盘当前进度：详情页的进度显示、以及详情页里
+                    // 点「继续阅读」新开的阅读页，都以此为准，不回退。
+                    viewModel.saveProgress()
+                    showingBookDetail = true
+                } label: {
+                    Label("书籍详情", systemImage: "book.closed")
+                }
+
+                Divider()
+
                 Button {
                     Task { await viewModel.refreshCurrentChapter() }
                 } label: {

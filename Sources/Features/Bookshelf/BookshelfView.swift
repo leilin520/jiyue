@@ -118,6 +118,10 @@ struct BookshelfView: View {
             Button("取消", role: .cancel) {}
         }
         .task {
+            // ViewModel init 已按已存偏好同步首载，首帧即最终书格；
+            // 只有同步首载失败时才在这里异步补载，不再无条件重跑
+            // （旧版每次出现都翻 isLoading，书格闪转圈格子）。
+            guard !viewModel.hasLoadedOnce else { return }
             applyStoredLayoutAndSort()
             await viewModel.loadBooks()
         }
@@ -465,10 +469,15 @@ struct BookGridItemView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            BookCoverView(url: book.displayCoverUrl, baseUrl: book.coverBaseUrl)
-                .frame(maxWidth: .infinity)
-                .aspectRatio(3 / 4, contentMode: .fill)
-                .background(Color.gray.opacity(0.1))
+            // 封面格子尺寸由占位色块的 3:4 比例定死，封面图只做
+            // overlay 填充裁切：占位与封面到图前后格子高度完全一致，
+            // 不因封面图自身比例/加载时机让整行跳变。
+            Color.gray.opacity(0.1)
+                .aspectRatio(3 / 4, contentMode: .fit)
+                .overlay {
+                    BookCoverView(url: book.displayCoverUrl, baseUrl: book.coverBaseUrl)
+                }
+                .clipped()
                 .cornerRadius(8)
                 .shadow(color: .black.opacity(0.1), radius: 4, x: 0, y: 2)
 
@@ -634,9 +643,40 @@ struct BookCoverView: View {
         return normalizedURL(urlPart, baseUrl: baseUrl)?.absoluteString
     }
 
+    /// 封面磁盘缓存目录（落在 JiyueCacheService.imageCacheDirs 内，
+    /// 清理缓存/统计占用都覆盖得到）。旧版只有内存缓存，冷启动
+    /// 封面必然先占位、网络回来再逐个贴上。
+    private static var diskCacheDirectory: URL {
+        JiyueStorage.cachesDirectory
+            .appendingPathComponent("images/covers", isDirectory: true)
+    }
+
+    private static func diskCacheFile(forKey key: String) -> URL {
+        diskCacheDirectory.appendingPathComponent(key.md5() + ".img")
+    }
+
+    /// 同步取图：内存 → 本地/data 封面 → 磁盘缓存，全部同步解码，
+    /// init 首帧就能拿到封面；只有从未下载过的封面才走网络。
     static func cachedImage(url: String?, baseUrl: String?) -> UIImage? {
         guard let key = cacheKey(url: url, baseUrl: baseUrl) else { return nil }
-        return memoryCache.object(forKey: key as NSString)
+        if let cached = memoryCache.object(forKey: key as NSString) {
+            return cached
+        }
+        let loaded: UIImage?
+        if key.hasPrefix("/") {
+            loaded = UIImage(contentsOfFile: key)
+        } else if key.hasPrefix("file://"), let fileURL = URL(string: key) {
+            loaded = UIImage(contentsOfFile: fileURL.path)
+        } else if key.hasPrefix("data:"),
+                  let comma = key.firstIndex(of: ","),
+                  let data = Data(base64Encoded: String(key[key.index(after: comma)...])) {
+            loaded = UIImage(data: data)
+        } else {
+            loaded = UIImage(contentsOfFile: diskCacheFile(forKey: key).path)
+        }
+        guard let decoded = loaded?.preparingForDisplay() else { return nil }
+        memoryCache.setObject(decoded, forKey: key as NSString)
+        return decoded
     }
 
     /// 把 Legado coverUrl 拆成 (真实 URL, headers)：
@@ -731,10 +771,18 @@ struct BookCoverView: View {
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
-              let image = UIImage(data: data)
+              let image = UIImage(data: data)?.preparingForDisplay()
         else { return nil }
         if let cacheKey {
             memoryCache.setObject(image, forKey: cacheKey)
+            // 落磁盘缓存，下次冷启动首帧同步命中，不再等网络逐个贴
+            let file = diskCacheFile(forKey: cacheKey as String)
+            Task.detached(priority: .utility) {
+                try? FileManager.default.createDirectory(
+                    at: file.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                try? data.write(to: file, options: .atomic)
+            }
         }
         return image
     }

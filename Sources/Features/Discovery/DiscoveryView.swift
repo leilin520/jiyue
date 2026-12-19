@@ -475,6 +475,7 @@ final class DiscoveryViewModel: ObservableObject {
 struct DiscoveryView: View {
     @StateObject private var viewModel = DiscoveryViewModel()
     @Environment(\.jiyuePageActive) private var pageActive
+    @State private var showSourceGallery = false
 
     var body: some View {
         ScrollView {
@@ -512,6 +513,17 @@ struct DiscoveryView: View {
         .refreshable {
             viewModel.refresh()
         }
+        .sheet(isPresented: $showSourceGallery) {
+            ExploreSourceGalleryView(
+                sources: viewModel.sources,
+                selectedSourceId: viewModel.selectedSourceId
+            ) { source in
+                viewModel.selectSource(source)
+                showSourceGallery = false
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     private func registerTopBar() {
@@ -525,17 +537,32 @@ struct DiscoveryView: View {
         ))
     }
 
+    /// 书源行：横向 chip 滚动 + 最右边固定图册按钮，点开底部
+    /// 面板网格选源（源多时横滑找源太慢）。
     private var sourceChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 8) {
-                ForEach(viewModel.sources) { source in
-                    CategoryTag(title: source.name,
-                                isSelected: viewModel.selectedSourceId == source.id) {
-                        viewModel.selectSource(source)
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(viewModel.sources) { source in
+                        CategoryTag(title: source.name,
+                                    isSelected: viewModel.selectedSourceId == source.id) {
+                            viewModel.selectSource(source)
+                        }
                     }
                 }
+                .padding(.vertical, 2)
             }
-            .padding(.vertical, 2)
+            Button {
+                showSourceGallery = true
+            } label: {
+                Image(systemName: "square.grid.2x2")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(Color.secondary.opacity(0.15)))
+                    .foregroundColor(.primary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("图册切换发现源")
         }
     }
 
@@ -681,6 +708,123 @@ struct DiscoveredBookCard: View {
         .padding(12)
         .background(Color(.systemBackground).opacity(0.65))
         .cornerRadius(12)
+    }
+}
+
+// MARK: - 发现源图册（底部面板）
+
+/// 全部发现书源网格：图标（源名首字）+ 源名，当前源高亮并带
+/// 对勾，打开时滚到当前源，点选切换并由调用方关闭面板。
+struct ExploreSourceGalleryView: View {
+    let sources: [ExploreSource]
+    let selectedSourceId: UUID?
+    let onSelect: (ExploreSource) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("发现源")
+                    .font(.headline)
+                Text("\(sources.count) 个")
+                    .font(.caption).foregroundColor(.secondary)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 76, maximum: 110),
+                                           spacing: 12)],
+                        spacing: 12
+                    ) {
+                        ForEach(sources) { source in
+                            sourceCell(source)
+                                .id(source.id)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 20)
+                }
+                .onAppear {
+                    if let selectedSourceId {
+                        proxy.scrollTo(selectedSourceId, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+
+    private func sourceCell(_ source: ExploreSource) -> some View {
+        let isSelected = source.id == selectedSourceId
+        return Button {
+            onSelect(source)
+        } label: {
+            VStack(spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(isSelected ? Color.accentColor
+                                         : Color.secondary.opacity(0.15))
+                        .frame(width: 52, height: 52)
+                        .overlay(
+                            Text(initial(of: source.name))
+                                .font(.title3.weight(.semibold))
+                                .foregroundColor(isSelected ? .white : .primary)
+                        )
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundColor(.accentColor)
+                            .background(Circle().fill(Color(.systemBackground)))
+                            .offset(x: 5, y: -5)
+                    }
+                }
+                Text(source.name)
+                    .font(.caption)
+                    .foregroundColor(isSelected ? .accentColor : .primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .frame(minHeight: 30, alignment: .top)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .padding(.horizontal, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(isSelected ? Color.accentColor.opacity(0.12)
+                                     : Color.secondary.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(isSelected ? Color.accentColor : Color.clear,
+                            lineWidth: 1.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(source.name)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    /// 源名首个文字/数字作图标字（跳过 ⚡📂 等 emoji 前缀）
+    private func initial(of name: String) -> String {
+        if let char = name.first(where: { $0.isLetter || $0.isNumber }) {
+            return String(char)
+        }
+        return "源"
     }
 }
 

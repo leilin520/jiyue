@@ -17,12 +17,18 @@ final class JiyueTopBarState: ObservableObject {
     static let shared = JiyueTopBarState()
     @Published private(set) var trailingPage: Int = -1
     @Published private(set) var trailing: AnyView?
+    /// 订阅页顶栏搜索：顶栏在 JiyueRootView、订阅源列表与导航在
+    /// RSSSubscriptionView，靠这个开关跨过去——订阅页时顶栏搜索置
+    /// true，RSSSubscriptionView 以它为 sheet 绑定打开订阅源搜索
+    /// （按名称/分组过滤），点结果在订阅页自己的导航栈打开该源。
+    @Published var rssSearchPresented = false
 
     func register(page: Int, trailing: AnyView) {
-        Task { @MainActor in
-            self.trailingPage = page
-            self.trailing = trailing
-        }
+        // 同步注册：各页都在 onAppear/onChange 里调用（不在 body 更新中，
+        // 发布变更安全）。旧版 Task 异步注册，冷启动首帧顶栏右上角必然
+        // 缺按钮、搜索图标先靠右再被挤左，是冷启动闪烁的一部分。
+        trailingPage = page
+        self.trailing = trailing
     }
 }
 
@@ -142,7 +148,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("3.1.2")
+                        Text("3.1.3")
                             .foregroundColor(.secondary)
                     }
                     
@@ -183,7 +189,7 @@ struct AboutView: View {
                         .font(.title)
                         .fontWeight(.bold)
                     
-                    Text("版本 3.1.2")
+                    Text("版本 3.1.3")
                         .font(.headline)
                         .foregroundColor(.secondary)
                     

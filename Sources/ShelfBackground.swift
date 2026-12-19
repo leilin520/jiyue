@@ -17,7 +17,10 @@ import UIKit
 
 private enum BackgroundImageFile {
     static func load(from fileURL: URL) -> UIImage? {
-        UIImage(contentsOfFile: fileURL.path)
+        // 同步解码：UIImage(contentsOfFile:) 是懒解码，首帧只画出半透明白罩、
+        // 背景图等解码完才贴上（冷启动白闪）。preparingForDisplay 在
+        // 返回前完成解码，首帧就是最终背景。
+        UIImage(contentsOfFile: fileURL.path)?.preparingForDisplay()
     }
 
     /// 缩放到最长边 1600 后存 JPEG，返回实际存下的图
