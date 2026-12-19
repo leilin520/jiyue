@@ -319,8 +319,9 @@ extension SearchViewModel {
             }
         }
         
-        // 执行搜索
-        await search(keyword: keyword, sources: sources)
+        // 执行搜索（SearchViewModel 现行入口 startSearch，内部并发/超时/增量显示）
+        if !sources.isEmpty { selectedSources = sources }
+        startSearch(keyword: keyword)
         
         // 添加到历史
         optimizer.addToHistory(keyword: keyword, resultCount: searchResults.count)

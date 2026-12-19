@@ -447,7 +447,7 @@ struct RSSSubscriptionView: View {
     @State private var importMessage: String?
     /// 状态驱动导航：旧图册模式是透明 EmptyView 的 NavigationLink（零尺寸，
     /// 点不中），列表模式 NavigationLink 嵌 List + contextMenu 也不稳；
-    /// 改 Button + navigationDestination(item:)，退出后状态自动清零，
+    /// 改 Button + navigationDestination(isPresented:)，退出后状态清零，
     /// 马上能点下一个。
     @State private var selectedSource: LegadoRssSource?
 
@@ -500,8 +500,13 @@ struct RSSSubscriptionView: View {
             // 文章列表/正文页各自按 pageActive 取消任务）
             if active { registerTopBar() }
         }
-        .navigationDestination(item: $selectedSource) { source in
-            RssSourceArticlesView(source: source)
+        .navigationDestination(isPresented: Binding(
+            get: { selectedSource != nil },
+            set: { if !$0 { selectedSource = nil } }
+        )) {
+            if let source = selectedSource {
+                RssSourceArticlesView(source: source)
+            }
         }
         .sheet(isPresented: $showingImport) {
             RssImportView { count in
@@ -821,8 +826,13 @@ struct RssSourceArticlesView: View {
         .navigationTitle(source.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
-        .navigationDestination(item: $selectedArticle) { article in
-            RssArticleContentView(source: source, article: article)
+        .navigationDestination(isPresented: Binding(
+            get: { selectedArticle != nil },
+            set: { if !$0 { selectedArticle = nil } }
+        )) {
+            if let article = selectedArticle {
+                RssArticleContentView(source: source, article: article)
+            }
         }
         .onAppear { if pageActive, articles.isEmpty && !isLoading { reload() } }
         .onDisappear { loadTask?.cancel() }
