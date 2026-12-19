@@ -18,14 +18,14 @@ final class TopBarIconStore: ObservableObject {
     static let offsetRange: ClosedRange<CGFloat> = -18...30
     private static let offsetKey = "jiyue_topbar_icon_offset"
 
-    private var fileURL: URL {
+    private static var fileURL: URL {
         JiyueStorage.documentsDirectory
             .appendingPathComponent("TopBarIcon/custom-icon.jpg")
     }
 
     init() {
         // 同步解码，首帧即最终图（与背景图同一处理，防冷启动闪）
-        image = UIImage(contentsOfFile: fileURL.path)?.preparingForDisplay()
+        image = UIImage(contentsOfFile: Self.fileURL.path)?.preparingForDisplay()
         let stored = UserDefaults.standard.double(forKey: Self.offsetKey)
         horizontalOffset = min(max(CGFloat(stored), Self.offsetRange.lowerBound),
                                Self.offsetRange.upperBound)
@@ -57,14 +57,14 @@ final class TopBarIconStore: ObservableObject {
         }
         guard let jpeg = squared.jpegData(compressionQuality: 0.9) else { return }
         try? FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
+            at: Self.fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true)
-        try? jpeg.write(to: fileURL, options: .atomic)
+        try? jpeg.write(to: Self.fileURL, options: .atomic)
         image = squared
     }
 
     func clear() {
-        try? FileManager.default.removeItem(at: fileURL)
+        try? FileManager.default.removeItem(at: Self.fileURL)
         image = nil
     }
 }
