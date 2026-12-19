@@ -13,6 +13,7 @@
 
 import Foundation
 import UIKit
+import CoreData
 
 enum MangaTabSourceKind: String, Codable, CaseIterable {
     case legado   // 开源阅读书源
@@ -41,6 +42,11 @@ struct MangaTabSourceRecord: Codable, Identifiable, Hashable {
     var checkOK: Bool?
     var checkMessage: String?
     var checkDate: Date?
+    /// 阅读源是否来自主 App 书源存储（CoreData BookSource，
+    /// bookSourceType=2）。true 时主存储是唯一数据源：漫画页
+    /// 列表由 syncLegadoSourcesFromMainStore() 物化，启停/删除
+    /// 回写主存储。旧存档无此键，解码为 nil。
+    var fromMainStore: Bool? = nil
 }
 
 /// 列表里的一本书（发现/搜索结果）。
@@ -190,6 +196,10 @@ final class MangaTabAppState: ObservableObject {
     @Published var discoverKind: MangaTabSourceKind = .legado
     @Published var discoverSourceID: String?
 
+    /// 主存储阅读源同步版本号：同步导致列表变化时 +1，
+    /// 发现页据此重拉分类（在「我的」加源后切回漫画立即可见）。
+    @Published var legadoSyncVersion: Int = 0
+
     /// 书架排版：false 三列网格，true 列表。
     @Published var shelfListLayout: Bool = false
     /// 书架背景图版本号（换图/清除时 +1 触发刷新）。
@@ -237,6 +247,8 @@ final class MangaTabAppState: ObservableObject {
         shelf = Self.load([MangaTabShelfBook].self, from: directory.appendingPathComponent("shelf.json")) ?? []
         history = Self.load([MangaTabHistoryEntry].self, from: directory.appendingPathComponent("history.json")) ?? []
         shelfListLayout = UserDefaults.standard.string(forKey: Self.prefShelfLayout) == "list"
+        // 首次构建即与主 App 书源存储对齐（漫画源 type=2）
+        syncLegadoSourcesFromMainStore()
     }
 
     /// IPA 分类：漫画页开源阅读只列漫画源（bookSourceType=2），小说源去发现页。
@@ -254,6 +266,250 @@ final class MangaTabAppState: ObservableObject {
         sources.filter { $0.kind == kind && $0.enabled && (kind != .legado || isMangaLegado($0)) }
     }
     func source(id: String) -> MangaTabSourceRecord? { sources.first { $0.id == id } }
+
+    // MARK: 与主 App 书源存储打通（同一份数据，不再两套存储）
+    //
+    // 根因：漫画页阅读源原先只存 manga/sources.json，主 App「我的 →
+    // 书源管理」存 CoreData BookSource，两套互不可见——在我的里加的
+    // 漫画源漫画页显示 0 个。现在以主存储为准：bookSourceType=2 的
+    // 源物化进漫画列表（payload 为完整 Legado JSON，引擎不变）；
+    // 漫画页导入的 type=2 阅读源回写主存储；启停/删除双向同步。
+    // Venera 源主存储无对应实体，仍只存 sources.json。
+
+    private var isSyncingLegado = false
+    private var mainStoreSaveTask: Task<Void, Never>?
+
+    /// 从主存储同步漫画阅读源。调用时机：状态初始化、漫画页
+    /// 出现/墓碑解冻、漫画书源管理页出现。列表有变化才落盘并
+    /// +1 版本号触发发现页重拉。
+    func syncLegadoSourcesFromMainStore() {
+        guard !isSyncingLegado else { return }
+        isSyncingLegado = true
+        defer { isSyncingLegado = false }
+        let context = CoreDataStack.shared.viewContext
+
+        func fetchMainMangaSources() -> [BookSource] {
+            let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+            request.predicate = NSPredicate(format: "bookSourceType == 2")
+            request.sortDescriptors = [
+                NSSortDescriptor(key: "customOrder", ascending: true),
+                NSSortDescriptor(key: "bookSourceName", ascending: true)
+            ]
+            return (try? context.fetch(request)) ?? []
+        }
+
+        // 1) 漫画页本地已有的 type=2 阅读源（旧两套存储遗留）先迁入
+        //    主存储，之后统一以主存储为准，不丢源
+        let existingMainURLs = Set(fetchMainMangaSources().map(\.bookSourceUrl))
+        var migrated = false
+        for record in sources where record.kind == .legado
+            && isMangaLegado(record) && !existingMainURLs.contains(record.id) {
+            writeLegadoRecordToMainStore(record, save: false)
+            migrated = true
+        }
+        if migrated { try? CoreDataStack.shared.save() }
+
+        // 2) 主存储 type=2 全量物化进漫画列表
+        let mains = fetchMainMangaSources()
+        let mainIDs = Set(mains.map(\.bookSourceUrl))
+        var changed = false
+        // 主存储里已删/已改类型（不再是漫画源）的物化记录移除
+        let countBefore = sources.count
+        sources.removeAll {
+            $0.kind == .legado && ($0.fromMainStore ?? false)
+                && !mainIDs.contains($0.id)
+        }
+        if sources.count != countBefore { changed = true }
+        for source in mains {
+            guard let record = Self.record(fromMain: source) else { continue }
+            if let i = sources.firstIndex(where: {
+                $0.id == record.id && $0.kind == .legado
+            }) {
+                var merged = record
+                merged.checkOK = sources[i].checkOK
+                merged.checkMessage = sources[i].checkMessage
+                merged.checkDate = sources[i].checkDate
+                if merged != sources[i] {
+                    sources[i] = merged
+                    changed = true
+                }
+            } else {
+                sources.append(record)
+                changed = true
+            }
+        }
+        if changed {
+            saveAll()
+            legadoSyncVersion += 1
+        }
+    }
+
+    /// 主存储 BookSource → 漫画阅读源记录（payload 为完整 Legado
+    /// JSON，规则 Data 还原为 ruleSearch/ruleExplore 等对象）。
+    private static func record(fromMain source: BookSource) -> MangaTabSourceRecord? {
+        var dict: [String: Any] = [
+            "bookSourceUrl": source.bookSourceUrl,
+            "bookSourceName": source.bookSourceName,
+            "bookSourceType": Int(source.bookSourceType),
+            "customOrder": Int(source.customOrder),
+            "enabled": source.enabled,
+            "enabledExplore": source.enabledExplore,
+            "enabledCookieJar": source.enabledCookieJar,
+            "lastUpdateTime": source.lastUpdateTime,
+            "respondTime": source.respondTime,
+            "weight": Int(source.weight)
+        ]
+        func set(_ key: String, _ value: Any?) {
+            if let value { dict[key] = value }
+        }
+        func jsonObject(_ data: Data?) -> Any? {
+            guard let data else { return nil }
+            return try? JSONSerialization.jsonObject(with: data)
+        }
+        set("bookSourceGroup", source.bookSourceGroup)
+        set("bookUrlPattern", source.bookUrlPattern)
+        set("concurrentRate", source.concurrentRate)
+        set("header", source.header)
+        set("loginUrl", source.loginUrl)
+        set("loginUi", source.loginUi)
+        set("loginCheckJs", source.loginCheckJs)
+        set("coverDecodeJs", source.coverDecodeJs)
+        set("jsLib", source.jsLib)
+        set("bookSourceComment", source.bookSourceComment)
+        set("variableComment", source.variableComment)
+        set("variable", source.variable)
+        set("exploreUrl", source.exploreUrl)
+        set("exploreScreen", source.exploreScreen)
+        set("searchUrl", source.searchUrl)
+        set("ruleSearch", jsonObject(source.ruleSearchData))
+        set("ruleExplore", jsonObject(source.ruleExploreData))
+        set("ruleBookInfo", jsonObject(source.ruleBookInfoData))
+        set("ruleToc", jsonObject(source.ruleTocData))
+        set("ruleContent", jsonObject(source.ruleContentData))
+        set("ruleReview", jsonObject(source.ruleReviewData))
+        guard JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(
+                withJSONObject: dict, options: [.sortedKeys])
+        else { return nil }
+        return MangaTabSourceRecord(
+            id: source.bookSourceUrl, kind: .legado,
+            name: source.bookSourceName, url: source.bookSourceUrl,
+            group: source.bookSourceGroup ?? "", version: "",
+            enabled: source.enabled,
+            payload: String(decoding: data, as: UTF8.self),
+            checkOK: nil, checkMessage: nil, checkDate: nil,
+            fromMainStore: true)
+    }
+
+    /// 漫画阅读源记录 → 主存储（同 bookSourceUrl 更新、没有则新建）。
+    /// 批量导入时 save=false + 合并延迟保存，避免逐条落盘卡主线程；
+    /// viewContext fetch 含未保存变更，同步立即可见。
+    private func writeLegadoRecordToMainStore(_ record: MangaTabSourceRecord,
+                                              save: Bool) {
+        guard record.kind == .legado,
+              let data = record.payload.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any]
+        else { return }
+        let context = CoreDataStack.shared.viewContext
+        let url = (obj["bookSourceUrl"] as? String) ?? record.url
+        guard !url.isEmpty else { return }
+        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+        request.fetchLimit = 1
+        request.predicate = NSPredicate(format: "bookSourceUrl == %@", url)
+        let source = (try? context.fetch(request))?.first
+            ?? BookSource.create(in: context)
+        func str(_ key: String) -> String? { obj[key] as? String }
+        func int32(_ key: String) -> Int32? {
+            (obj[key] as? NSNumber)?.int32Value
+        }
+        func ruleData(_ key: String) -> Data? {
+            guard let value = obj[key],
+                  JSONSerialization.isValidJSONObject(value)
+            else { return nil }
+            return try? JSONSerialization.data(withJSONObject: value)
+        }
+        source.bookSourceUrl = url
+        source.bookSourceName = str("bookSourceName") ?? record.name
+        source.bookSourceType = 2
+        source.bookSourceGroup = str("bookSourceGroup")
+        source.bookUrlPattern = str("bookUrlPattern")
+        source.concurrentRate = str("concurrentRate")
+        source.header = str("header")
+        source.loginUrl = str("loginUrl")
+        source.loginUi = str("loginUi")
+        source.loginCheckJs = str("loginCheckJs")
+        source.coverDecodeJs = str("coverDecodeJs")
+        source.jsLib = str("jsLib")
+        source.bookSourceComment = str("bookSourceComment")
+        source.variableComment = str("variableComment")
+        source.variable = str("variable")
+        source.exploreUrl = str("exploreUrl")
+        source.exploreScreen = str("exploreScreen")
+        source.searchUrl = str("searchUrl")
+        if let v = int32("customOrder") { source.customOrder = v }
+        if let v = int32("weight") { source.weight = v }
+        if let v = (obj["respondTime"] as? NSNumber)?.int64Value {
+            source.respondTime = v
+        }
+        if let v = (obj["lastUpdateTime"] as? NSNumber)?.int64Value {
+            source.lastUpdateTime = v
+        }
+        if let v = (obj["enabledExplore"] as? NSNumber)?.boolValue {
+            source.enabledExplore = v
+        }
+        if let v = (obj["enabledCookieJar"] as? NSNumber)?.boolValue {
+            source.enabledCookieJar = v
+        }
+        source.enabled = record.enabled
+        if let v = ruleData("ruleSearch") { source.ruleSearchData = v }
+        if let v = ruleData("ruleExplore") { source.ruleExploreData = v }
+        if let v = ruleData("ruleBookInfo") { source.ruleBookInfoData = v }
+        if let v = ruleData("ruleToc") { source.ruleTocData = v }
+        if let v = ruleData("ruleContent") { source.ruleContentData = v }
+        if let v = ruleData("ruleReview") { source.ruleReviewData = v }
+        if save {
+            try? CoreDataStack.shared.save()
+        } else {
+            scheduleMainStoreSave()
+        }
+    }
+
+    private func scheduleMainStoreSave() {
+        mainStoreSaveTask?.cancel()
+        mainStoreSaveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            try? CoreDataStack.shared.save()
+        }
+    }
+
+    /// 漫画页启停/删除物化阅读源时回写主存储（同一份数据）。
+    private func updateMainStoreEnabled(urls: Set<String>, enabled: Bool) {
+        guard !urls.isEmpty else { return }
+        let context = CoreDataStack.shared.viewContext
+        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+        request.predicate = NSPredicate(
+            format: "bookSourceUrl IN %@ AND bookSourceType == 2",
+            Array(urls))
+        for source in (try? context.fetch(request)) ?? [] {
+            source.enabled = enabled
+        }
+        try? CoreDataStack.shared.save()
+    }
+
+    private func deleteFromMainStore(urls: Set<String>) {
+        guard !urls.isEmpty else { return }
+        let context = CoreDataStack.shared.viewContext
+        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+        request.predicate = NSPredicate(
+            format: "bookSourceUrl IN %@ AND bookSourceType == 2",
+            Array(urls))
+        for source in (try? context.fetch(request)) ?? [] {
+            context.delete(source)
+        }
+        try? CoreDataStack.shared.save()
+    }
 
     func saveAll() {
         Self.save(sources, to: directory.appendingPathComponent("sources.json"))
@@ -291,10 +547,27 @@ final class MangaTabAppState: ObservableObject {
         } else {
             sources.append(record)
         }
+        // 漫画页导入的 type=2 阅读源回写主存储，「我的 → 书源管理」
+        // 立即可见；本地记录标记为物化记录，之后以主存储为准
+        if record.kind == .legado, isMangaLegado(record) {
+            writeLegadoRecordToMainStore(record, save: false)
+            if let i = sources.firstIndex(where: {
+                $0.id == record.id && $0.kind == record.kind
+            }) {
+                sources[i].fromMainStore = true
+            }
+        }
         saveAll()
     }
 
     func removeSource(id: String, kind: MangaTabSourceKind) {
+        // 物化阅读源删除同步删主存储（同一份数据）
+        if kind == .legado,
+           sources.contains(where: {
+               $0.id == id && $0.kind == kind && ($0.fromMainStore ?? false)
+           }) {
+            deleteFromMainStore(urls: [id])
+        }
         sources.removeAll { $0.id == id && $0.kind == kind }
         if discoverSourceID == id { discoverSourceID = nil }
         saveAll()
@@ -304,6 +577,9 @@ final class MangaTabAppState: ObservableObject {
         if let i = sources.firstIndex(where: { $0.id == id && $0.kind == kind }) {
             sources[i].enabled = enabled
             saveAll()
+            if kind == .legado, sources[i].fromMainStore ?? false {
+                updateMainStoreEnabled(urls: [id], enabled: enabled)
+            }
         }
     }
 
@@ -313,10 +589,24 @@ final class MangaTabAppState: ObservableObject {
             sources[i].enabled = enabled
         }
         saveAll()
+        if kind == .legado {
+            let urls = Set(sources.filter {
+                $0.kind == kind && ids.contains($0.id)
+                    && ($0.fromMainStore ?? false)
+            }.map(\.id))
+            updateMainStoreEnabled(urls: urls, enabled: enabled)
+        }
     }
 
     /// 批量删除（多选模式）。
     func removeSources(ids: Set<String>, kind: MangaTabSourceKind) {
+        if kind == .legado {
+            let urls = Set(sources.filter {
+                $0.kind == kind && ids.contains($0.id)
+                    && ($0.fromMainStore ?? false)
+            }.map(\.id))
+            deleteFromMainStore(urls: urls)
+        }
         sources.removeAll { $0.kind == kind && ids.contains($0.id) }
         if let current = discoverSourceID, ids.contains(current) { discoverSourceID = nil }
         saveAll()

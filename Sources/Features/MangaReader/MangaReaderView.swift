@@ -91,14 +91,20 @@ struct MangaReaderView: View {
                     }
                 }
             } else {
+                // 无缝拼接：spacing 0 + 每张图高度按容器宽×宽高比
+                // 精确算出并向上取整到整 pt（见 ZoomableImageView），
+                // 图与图之间不留缝、不露黑底。容器宽用 GeometryReader
+                // 在 ScrollView 外量，旋转/分屏时随之重算每张高度。
+                GeometryReader { geometry in
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 2) {
+                        LazyVStack(spacing: 0) {
                             ForEach(Array(viewModel.images.enumerated()),
                                     id: \.offset) { index, imageURL in
                                 ZoomableImageView(
                                     url: imageURL,
-                                    baseUrl: viewModel.baseUrl) {
+                                    baseUrl: viewModel.baseUrl,
+                                    containerWidth: geometry.size.width) {
                                     withAnimation { showUI.toggle() }
                                 }
                                 .id(index)
@@ -130,6 +136,7 @@ struct MangaReaderView: View {
                         currentImageIndex = 0
                         proxy.scrollTo(0, anchor: .top)
                     }
+                }
                 }
             }
 
@@ -507,6 +514,8 @@ class MangaReaderViewModel: ObservableObject {
 struct ZoomableImageView: View {
     let url: String
     var baseUrl: String? = nil
+    /// 容器（屏幕）宽，父视图 GeometryReader 量得；高度由此精确算
+    var containerWidth: CGFloat = 0
     let onTap: () -> Void
 
     @State private var image: UIImage?
@@ -515,12 +524,33 @@ struct ZoomableImageView: View {
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
 
+    /// 显示宽：容器宽未量到（首帧 0）时退回屏宽，避免高度算成 0
+    private var displayWidth: CGFloat {
+        containerWidth > 0 ? containerWidth : UIScreen.main.bounds.width
+    }
+
+    /// 显示高 = 宽 × 图高/图宽，向上取整到整 pt。
+    /// 旧版 aspectRatio(.fit) 给出小数高，LazyVStack 累加后每张
+    /// 图的上下边落在小数 pt 上，光栅化取整就露 1px 黑缝；
+    /// 整 pt 高让每条拼缝都落在整 pt（2x/3x 屏都是整像素），
+    /// 图片再拉伸填满这个 frame（竖向最多多拉 <1pt，看不出），
+    /// 缝里没有黑底可露。图尺寸用降采样后 UIImage 的实际尺寸，
+    /// 与显示 frame 同源，不拿原图比例套降采样图。
+    private func displayHeight(for image: UIImage) -> CGFloat {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return displayWidth }
+        return ceil(displayWidth * size.height / size.width)
+    }
+
     var body: some View {
         ZStack {
             if let image {
                 Image(uiImage: image)
                     .resizable()
-                    .aspectRatio(contentMode: .fit)
+                    // 不用 aspectRatio(.fit)：直接填满精确算出的
+                    // frame，frame 多高图就多高，无留白无黑边
+                    .frame(width: displayWidth,
+                           height: displayHeight(for: image))
                     .scaleEffect(scale)
                     .gesture(
                         MagnificationGesture()
@@ -544,13 +574,15 @@ struct ZoomableImageView: View {
                         .font(.largeTitle).foregroundColor(.gray)
                     Button("重试") { reloadToken += 1 }
                 }
-                .frame(height: 420)
+                .frame(width: displayWidth, height: 420)
             } else {
                 ProgressView()
-                    .frame(height: 420)
+                    .frame(width: displayWidth, height: 420)
             }
         }
-        .frame(maxWidth: .infinity)
+        // 宽高都与图片 frame 严丝合缝：无 padding、无背景色，
+        // 拼接处只有上下两张图本身
+        .frame(width: displayWidth)
         .task(id: "\(url)|\(reloadToken)") {
             failed = false
             image = await Self.load(url: url, baseUrl: baseUrl)
@@ -574,7 +606,7 @@ struct ZoomableImageView: View {
     }
 
     /// 按 url,{headers} 后缀带请求头加载（防盗链漫画图必需）；
-    /// ImageIO 降采样到最长边 1600px，不全尺寸解码（长图爆内存闪退）
+    /// ImageIO 降采样（见 downsampled），不全尺寸解码（长图爆内存闪退）
     static func load(url raw: String, baseUrl: String?) async -> UIImage? {
         await LoadLimiter.shared.acquire()
         let image = await loadInternal(url: raw, baseUrl: baseUrl)
@@ -617,12 +649,40 @@ struct ZoomableImageView: View {
         }
         guard (200..<300).contains(status), !data.isEmpty,
               data.count < 40 * 1024 * 1024 else { return nil }
-        return downsampled(data, maxPixel: 1600)
+        return downsampled(data)
     }
 
-    static func downsampled(_ data: Data, maxPixel: Int) -> UIImage? {
+    /// 降采样按「显示宽」保分辨率，不再按最长边一刀切：
+    /// 旧版最长边 1600px，长条图（800×8000）会被压成 160×1600，
+    /// 铺满屏宽显示又糊、宽高比还被整数取整改掉。现在先读原图
+    /// 尺寸，缩放比取三者最小：不放大、宽压到 ≤1440px（屏宽
+    /// 像素量级）、总像素 ≤800 万（单张解码 ≤32MB，并发 4 张
+    /// 不爆内存）；再把缩放比换算成 ImageIO 的最长边上限。
+    /// 显示高按降采样后 UIImage 的实际尺寸算（displayHeight），
+    /// 降采样取整改了比例也与 frame 一致，不出缝。
+    static func downsampled(_ data: Data) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil)
         else { return nil }
+        var maxPixel = 1600
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+            as? NSDictionary,
+           let pixelWidth = (props.object(forKey: kCGImagePropertyPixelWidth)
+               as? NSNumber)?.doubleValue,
+           let pixelHeight = (props.object(forKey: kCGImagePropertyPixelHeight)
+               as? NSNumber)?.doubleValue,
+           pixelWidth > 0, pixelHeight > 0 {
+            // EXIF 方向 5~8 时宽高互换（ThumbnailWithTransform
+            // 会转正），比例按转正后的宽高算
+            let orientation = (props.object(forKey: kCGImagePropertyOrientation)
+                as? NSNumber)?.intValue ?? 1
+            let swapped = (5...8).contains(orientation)
+            let width = swapped ? pixelHeight : pixelWidth
+            let height = swapped ? pixelWidth : pixelHeight
+            let scale = min(1.0,
+                            1440.0 / width,
+                            (8_000_000.0 / (width * height)).squareRoot())
+            maxPixel = max(1, Int(ceil(max(width, height) * scale)))
+        }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,

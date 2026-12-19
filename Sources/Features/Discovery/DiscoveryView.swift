@@ -41,6 +41,9 @@ struct DiscoveredBook: Identifiable, Hashable {
     var sourceId: UUID
     var sourceName: String
     var sourceUrl: String
+    /// 来自漫画源（bookSourceType=2）：建书时写 type=2，
+    /// 详情/阅读走漫画图片阅读器，不靠源关系猜
+    var isManga: Bool = false
     var id: String { sourceId.uuidString + "|" + bookUrl }
 }
 
@@ -243,12 +246,24 @@ final class DiscoveryViewModel: ObservableObject {
     @Published var isLoadingMore = false
     @Published var errorMessage: String?
     @Published var addedBookIds: Set<String> = []
+    /// 无可用发现源时的具体原因（总数/禁用/漫画源/无 exploreUrl/
+    /// 无发现规则各多少），空态直接显示，不再只报「暂无发现源」
+    @Published var sourceDiagnostics: String?
+    #if !JIYUE_APP
+    /// 插件版发现分类：小说只列 bookSourceType != 2 的源、
+    /// 漫画只列 == 2 的源。init 读回记住的选择（与顶栏状态
+    /// 同一 UserDefaults 键）；IPA 版无此分类、恒小说。
+    @Published private(set) var kind: JiyueDiscoveryKind = .stored
+    #endif
 
     private var page = 1
     private var hasMore = false
     private var loadTask: Task<Void, Never>?
     private var generation = 0
     private var didLoadSources = false
+    /// 上次加载时书源总数：墓碑切回时数量变了（在我的里导入/
+    /// 删除了源）就重载列表，不用重启 App
+    private var lastSourceCount = -1
 
     var selectedSource: ExploreSource? {
         sources.first { $0.id == selectedSourceId }
@@ -273,30 +288,99 @@ final class DiscoveryViewModel: ObservableObject {
         reloadSources()
     }
 
+    /// 墓碑切回时调用：书源总数变了才重载（在「我的」导入/删除
+    /// 后发现页立即可见；没变不重复建几千份快照）
+    func reloadSourcesIfCountChanged() {
+        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+        let count = (try? CoreDataStack.shared.viewContext.count(for: request)) ?? -1
+        if count != lastSourceCount || sources.isEmpty {
+            didLoadSources = true
+            reloadSources()
+        }
+    }
+
     func reloadSources() {
         let context = CoreDataStack.shared.viewContext
         let request = BookSource.fetchRequest()
-        request.predicate = NSPredicate(format: "enabled == YES")
         request.sortDescriptors = [NSSortDescriptor(key: "customOrder", ascending: true),
                                    NSSortDescriptor(key: "bookSourceName", ascending: true)]
-        let all = (try? context.fetch(request)) ?? []
+        let all: [BookSource]
+        do {
+            all = try context.fetch(request)
+        } catch {
+            // 存储读取失败要报具体原因，不再吞成空列表装作没源
+            sources = []
+            lastSourceCount = -1
+            sourceDiagnostics = "书源存储读取失败：\(error.localizedDescription)"
+            return
+        }
+        lastSourceCount = all.count
+        // 过滤诊断计数：空态时告诉用户源到底卡在哪一步。
+        // bookSourceType 默认 0（文本），IPA 只排除 type=2 漫画源，
+        // 不会误杀小说源；真正常见的是未启用/无 exploreUrl/无规则
+        var disabledCount = 0
+        var mangaCount = 0
+        var noExploreUrlCount = 0
+        var noRuleCount = 0
         sources = all.compactMap { source in
+            guard source.enabled else {
+                disabledCount += 1
+                return nil
+            }
             #if JIYUE_APP
             // IPA 分类：发现页只列小说源，漫画源（type=2）去漫画页
-            guard source.bookSourceType != 2 else { return nil }
+            guard source.bookSourceType != 2 else {
+                mangaCount += 1
+                return nil
+            }
+            #else
+            // 插件版分类：小说只列 type != 2、漫画只列 type == 2
+            guard (kind == .manga) == (source.bookSourceType == 2) else {
+                mangaCount += 1
+                return nil
+            }
             #endif
             guard let exploreUrl = source.exploreUrl,
                   !exploreUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { return nil }
+            else {
+                noExploreUrlCount += 1
+                return nil
+            }
             let snapshot = WebSourceSnapshot(source: source)
             guard let list = snapshot.exploreRule?.exploreList,
                   !list.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { return nil }
+            else {
+                noRuleCount += 1
+                return nil
+            }
             let js = ExploreUrlParser.isJS(exploreUrl)
             return ExploreSource(
                 snapshot: snapshot,
                 categories: js ? [] : ExploreUrlParser.parse(exploreUrl, snapshot: snapshot),
                 needsJSEval: js)
+        }
+        if sources.isEmpty {
+            if all.isEmpty {
+                sourceDiagnostics = "书源库是空的：先到「我的 → 书源管理」导入小说书源，再回来刷新。"
+            } else {
+                var parts = ["共 \(all.count) 个书源"]
+                if disabledCount > 0 { parts.append("未启用 \(disabledCount) 个") }
+                #if JIYUE_APP
+                if mangaCount > 0 { parts.append("漫画源 \(mangaCount) 个（在漫画页）") }
+                #else
+                if mangaCount > 0 { parts.append("另一分类 \(mangaCount) 个") }
+                #endif
+                if noExploreUrlCount > 0 {
+                    parts.append("无 exploreUrl \(noExploreUrlCount) 个")
+                }
+                if noRuleCount > 0 {
+                    parts.append("无发现/搜索列表规则 \(noRuleCount) 个")
+                }
+                sourceDiagnostics = parts.joined(separator: "，")
+                    + "。发现页需要已启用、带 exploreUrl 和发现规则（或搜索规则）的小说源。"
+            }
+        } else {
+            sourceDiagnostics = nil
         }
         if selectedSourceId == nil || selectedSource == nil {
             // 首选能直接出分类、列表规则非 JS 的源打开，避免第一屏就
@@ -315,6 +399,31 @@ final class DiscoveryViewModel: ObservableObject {
             }
         }
     }
+
+    #if !JIYUE_APP
+    /// 切换小说/漫画分类：记住选择，清掉旧分类的源/分类/书单
+    /// 并取消在途加载，再按新分类重列源并打开首选源的第一个
+    /// 分类（reloadSources 内的既有逻辑）。选回当前分类不动。
+    func setKind(_ newKind: JiyueDiscoveryKind) {
+        guard newKind != kind else { return }
+        kind = newKind
+        JiyueTopBarState.shared.setDiscoveryKind(newKind)
+        generation += 1
+        loadTask?.cancel()
+        loadTask = nil
+        isLoading = false
+        isLoadingMore = false
+        selectedSourceId = nil
+        categories = []
+        selectedCategory = nil
+        books = []
+        errorMessage = nil
+        page = 1
+        hasMore = false
+        didLoadSources = true
+        reloadSources()
+    }
+    #endif
 
     func selectSource(_ source: ExploreSource) {
         selectedSourceId = source.id
@@ -406,6 +515,11 @@ final class DiscoveryViewModel: ObservableObject {
         let snapshot = source.snapshot
         let ruleUrl = category.url
         let currentPage = page
+        #if !JIYUE_APP
+        let bookIsManga = kind == .manga
+        #else
+        let bookIsManga = false
+        #endif
         loadTask = Task {
             do {
                 let results = try await WebBook.exploreBook(
@@ -415,7 +529,8 @@ final class DiscoveryViewModel: ObservableObject {
                     DiscoveredBook(name: $0.name, author: $0.author,
                                    coverUrl: $0.coverUrl, intro: $0.intro,
                                    bookUrl: $0.bookUrl, sourceId: snapshot.sourceId,
-                                   sourceName: snapshot.name, sourceUrl: snapshot.url)
+                                   sourceName: snapshot.name, sourceUrl: snapshot.url,
+                                   isManga: bookIsManga)
                 }
                 if append {
                     let known = Set(books.map(\.id))
@@ -425,7 +540,9 @@ final class DiscoveryViewModel: ObservableObject {
                 }
                 hasMore = ruleUrl.contains("{{page}}") && !mapped.isEmpty
                 if books.isEmpty {
-                    errorMessage = "这个分类没抓到书（规则可能不适配或站点拦截），换个分类或书源试试"
+                    errorMessage = "「\(snapshot.name)」分类「\(category.title)」没抓到书："
+                        + "站点返回了页面但规则没解析出书单（规则不适配或站点拦截/验证），"
+                        + "换个分类或书源试试"
                 }
             } catch {
                 guard gen == generation, !Task.isCancelled else { return }
@@ -433,7 +550,8 @@ final class DiscoveryViewModel: ObservableObject {
                     // 加载更多失败/被冻结取消：页码回退，切回再加载不跳页
                     page = max(1, currentPage - 1)
                 } else {
-                    errorMessage = "加载失败：\(error.localizedDescription)"
+                    errorMessage = "「\(snapshot.name)」分类「\(category.title)」加载失败："
+                        + Self.describeLoadError(error)
                 }
             }
             if gen == generation {
@@ -441,6 +559,34 @@ final class DiscoveryViewModel: ObservableObject {
                 isLoadingMore = false
             }
         }
+    }
+
+    /// 网络错误具体化：ATS/超时/DNS/断网/证书各说各的，
+    /// 不再只给一句系统 localizedDescription 看不出原因
+    private static func describeLoadError(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .appTransportSecurityRequiresSecureConnection:
+                return "http 明文请求被系统 ATS 拦截（\(urlError.code.rawValue)），"
+                    + "该源是 http 站点"
+            case .timedOut:
+                return "请求超时，站点无响应或网络太慢"
+            case .cannotFindHost, .dnsLookupFailed:
+                return "域名解析失败，站点可能已失效或被墙"
+            case .cannotConnectToHost:
+                return "连不上站点服务器（连接被拒/站点宕机）"
+            case .notConnectedToInternet, .networkConnectionLost:
+                return "网络未连接或中途断开"
+            case .secureConnectionFailed, .serverCertificateUntrusted,
+                 .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot:
+                return "HTTPS 证书/加密连接失败，站点证书可能过期或自签"
+            case .badURL, .unsupportedURL:
+                return "分类地址不合法，书源 exploreUrl 可能已失效"
+            default:
+                return "\(urlError.localizedDescription)（\(urlError.code.rawValue)）"
+            }
+        }
+        return error.localizedDescription
     }
 
     /// 点卡片进详情：已有书直接用；没有则建「仅阅读记录」书
@@ -452,6 +598,12 @@ final class DiscoveryViewModel: ObservableObject {
                                         book.bookUrl, book.sourceUrl)
         request.fetchLimit = 1
         if let existing = try? context.fetch(request).first {
+            // 同源同书：漫画源发现的书把 type 纠正为图片（2），
+            // 旧记录可能是分类功能前按文本建的
+            if book.isManga, existing.type != 2 {
+                existing.type = 2
+                try? CoreDataStack.shared.save()
+            }
             return existing
         }
         let newBook = makeBook(book, in: context)
@@ -489,6 +641,9 @@ final class DiscoveryViewModel: ObservableObject {
         // origin 存书源 URL（与安卓备份一致），封面相对路径/换源都靠它
         newBook.origin = book.sourceUrl
         newBook.originName = book.sourceName
+        if book.isManga {
+            newBook.type = 2
+        }
 
         let sourceRequest: NSFetchRequest<BookSource> = BookSource.fetchRequest()
         sourceRequest.fetchLimit = 1
@@ -509,6 +664,14 @@ struct DiscoveryView: View {
     @State private var showSourceGallery = false
     @State private var showCategoryGallery = false
     @State private var detailBook: Book?
+    /// 书单排版：false 列表 / true 三列图册，记住选择
+    /// （与订阅页 jiyue_subscribe_grid 同一做法）
+    @AppStorage("jiyue_discovery_grid") private var gridMode = false
+    #if !JIYUE_APP
+    /// 插件版小说/漫画分类气泡的开关与当前分类（顶栏左图标点按
+    /// 经此跨过来；IPA 版无此分类）
+    @ObservedObject private var topBarState = JiyueTopBarState.shared
+    #endif
 
     var body: some View {
         ScrollView {
@@ -527,21 +690,50 @@ struct DiscoveryView: View {
         }
         .jiyuePageBackground()
         .toolbar(.hidden, for: .navigationBar)
+        #if !JIYUE_APP
+        // 小说/漫画分类气泡：锚在发现页左上（顶栏左图标正下方），
+        // 只有点左图标才出现，点选择项后消失；图标本身不变
+        .overlay(alignment: .topLeading) {
+            if topBarState.discoveryKindMenuPresented {
+                discoveryKindMenu
+                    .padding(.leading, 12)
+                    .padding(.top, 4)
+                    .transition(.opacity.combined(
+                        with: .scale(scale: 0.92, anchor: .topLeading)))
+            }
+        }
+        #endif
         .onAppear {
             guard pageActive else { return }
             registerTopBar()
+            #if !JIYUE_APP
+            topBarState.discoveryPageActive = true
+            #endif
             viewModel.loadSourcesIfNeeded()
         }
         .onChange(of: pageActive) { active in
             if active {
                 registerTopBar()
-                viewModel.loadSourcesIfNeeded()
+                #if !JIYUE_APP
+                topBarState.discoveryPageActive = true
+                #endif
+                // 在我的里导入/删除源后切回：总数变了就重列源
+                viewModel.reloadSourcesIfCountChanged()
                 if viewModel.needsReloadOnThaw {
                     viewModel.refresh()
                 }
             } else {
+                #if !JIYUE_APP
+                // 切走：左图标点按恢复换图标，分类气泡收起
+                topBarState.discoveryPageActive = false
+                topBarState.discoveryKindMenuPresented = false
+                #endif
                 viewModel.freeze()
             }
+        }
+        .onChange(of: gridMode) { _ in
+            // 顶栏图册按钮图标随排版变，AnyView 快照要重注册
+            if pageActive { registerTopBar() }
         }
         .refreshable {
             viewModel.refresh()
@@ -575,14 +767,79 @@ struct DiscoveryView: View {
         }
     }
 
-    private func registerTopBar() {
-        JiyueTopBarState.shared.register(page: 1, trailing: AnyView(
-            Button {
-                viewModel.refresh()
-            } label: {
-                Image(systemName: "arrow.clockwise")
+    #if !JIYUE_APP
+    /// 小说/漫画分类气泡：上下两行胶囊，当前分类高亮带对勾。
+    /// 点任意一行即切换并消失（点当前分类只消失不刷新）。
+    private var discoveryKindMenu: some View {
+        VStack(spacing: 6) {
+            ForEach(JiyueDiscoveryKind.allCases, id: \.self) { kind in
+                let isSelected = viewModel.kind == kind
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        topBarState.discoveryKindMenuPresented = false
+                    }
+                    viewModel.setKind(kind)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: kind.icon)
+                            .font(.subheadline.weight(.semibold))
+                        Text(kind.title)
+                            .font(.subheadline.weight(
+                                isSelected ? .semibold : .regular))
+                        Spacer(minLength: 12)
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.caption.weight(.bold))
+                        }
+                    }
+                    .foregroundColor(isSelected ? .white : .primary)
+                    .padding(.horizontal, 16)
+                    .frame(width: 132, height: 38)
+                    .background(Capsule().fill(
+                        isSelected ? Color.accentColor
+                                   : Color.secondary.opacity(0.15)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(kind.title)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
-            .accessibilityLabel("刷新发现")
+        }
+        .padding(6)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.18), radius: 10, x: 0, y: 4)
+    }
+    #endif
+
+    private func registerTopBar() {
+        // 顶栏右上：图册/列表切换 + 刷新（搜索在其左侧，由根视图
+        // 顶栏统一放）。图册按钮图标示意将切到的排版，同订阅页。
+        JiyueTopBarState.shared.register(page: 1, trailing: AnyView(
+            HStack(spacing: 2) {
+                Button {
+                    gridMode.toggle()
+                } label: {
+                    Image(systemName: gridMode ? "list.bullet"
+                                                : "square.grid.2x2")
+                        .font(.system(size: 20, weight: .medium))
+                        .frame(width: 28, height: 42)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(gridMode ? "列表排版" : "图册排版")
+                Button {
+                    viewModel.refresh()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 20, weight: .medium))
+                        .frame(width: 28, height: 42)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("刷新发现")
+            }
         ))
     }
 
@@ -666,6 +923,29 @@ struct DiscoveryView: View {
                     .buttonStyle(.bordered)
             }
             .frame(maxWidth: .infinity, minHeight: 260)
+        } else if gridMode {
+            // 三列图册：封面 3:4 + 书名/作者，点格子进详情，
+            // 封面右上 + 加入书架（同列表卡片行为）
+            VStack(spacing: 12) {
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 12),
+                                   count: 3),
+                    spacing: 16
+                ) {
+                    ForEach(viewModel.books) { book in
+                        DiscoveredBookGridCell(
+                            book: book,
+                            added: viewModel.addedBookIds.contains(book.id),
+                            onOpenDetail: {
+                                detailBook = viewModel.bookForDetail(book)
+                            }
+                        ) {
+                            viewModel.addToBookshelf(book)
+                        }
+                    }
+                }
+                loadMoreButton
+            }
         } else {
             LazyVStack(spacing: 12) {
                 ForEach(viewModel.books) { book in
@@ -679,21 +959,26 @@ struct DiscoveryView: View {
                         viewModel.addToBookshelf(book)
                     }
                 }
-                if viewModel.canLoadMore || viewModel.isLoadingMore {
-                    Button {
-                        viewModel.loadMore()
-                    } label: {
-                        if viewModel.isLoadingMore {
-                            ProgressView()
-                        } else {
-                            Text("加载更多").font(.subheadline)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .disabled(viewModel.isLoadingMore)
+                loadMoreButton
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var loadMoreButton: some View {
+        if viewModel.canLoadMore || viewModel.isLoadingMore {
+            Button {
+                viewModel.loadMore()
+            } label: {
+                if viewModel.isLoadingMore {
+                    ProgressView()
+                } else {
+                    Text("加载更多").font(.subheadline)
                 }
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .disabled(viewModel.isLoadingMore)
         }
     }
 
@@ -702,15 +987,39 @@ struct DiscoveryView: View {
             Image(systemName: "safari")
                 .font(.system(size: 50))
                 .foregroundColor(.secondary.opacity(0.5))
-            Text("暂无发现源")
+            Text(emptySourcesTitle)
                 .font(.headline).foregroundColor(.secondary)
-            Text("需要已启用、带 exploreUrl 和发现规则（或搜索规则）的书源。导入书源后点刷新。")
+            Text(emptySourcesHint)
                 .font(.caption).foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
             Button("刷新") { viewModel.refresh() }
                 .buttonStyle(.bordered)
         }
         .frame(maxWidth: .infinity, minHeight: 320)
+    }
+
+    private var emptySourcesTitle: String {
+        #if !JIYUE_APP
+        return "暂无\(viewModel.kind.title)发现源"
+        #else
+        return "暂无发现源"
+        #endif
+    }
+
+    private var emptySourcesHint: String {
+        // 有具体诊断（源卡在哪一步）先显示诊断，不说空话
+        if let diagnostics = viewModel.sourceDiagnostics {
+            #if !JIYUE_APP
+            return diagnostics + "点左上角图标可切换小说/漫画。"
+            #else
+            return diagnostics
+            #endif
+        }
+        #if !JIYUE_APP
+        return "需要已启用、带 exploreUrl 和发现规则（或搜索规则）的\(viewModel.kind.title)源。点左上角图标可切换小说/漫画，导入书源后点刷新。"
+        #else
+        return "需要已启用、带 exploreUrl 和发现规则（或搜索规则）的书源。导入书源后点刷新。"
+        #endif
     }
 }
 
@@ -777,6 +1086,55 @@ struct DiscoveredBookCard: View {
         .padding(12)
         .background(Color(.systemBackground).opacity(0.65))
         .cornerRadius(12)
+        .contentShape(Rectangle())
+        .onTapGesture { onOpenDetail() }
+    }
+}
+
+/// 发现书单图册格子（三列）：封面 3:4 撑满列宽，书名最多
+/// 两行定高对齐同排，作者一行；点格子进详情，封面右上
+/// + 加入书架（已加变绿勾，同列表卡片）。
+struct DiscoveredBookGridCell: View {
+    let book: DiscoveredBook
+    var added: Bool = false
+    var onOpenDetail: () -> Void = {}
+    let onAddToBookshelf: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            // 封面格子由占位色块 3:4 定死、封面 overlay 填充
+            // 裁切（同书架网格），到图前后格子高度不变不跳排
+            Color.gray.opacity(0.1)
+                .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                .overlay {
+                    BookCoverView(url: book.coverUrl, baseUrl: book.sourceUrl)
+                }
+                .overlay(alignment: .topTrailing) {
+                    Button(action: onAddToBookshelf) {
+                        Image(systemName: added ? "checkmark.circle.fill"
+                                                 : "plus.circle.fill")
+                            .font(.title3)
+                            .foregroundColor(added ? .green : .accentColor)
+                            .background(Circle().fill(
+                                Color(.systemBackground).opacity(0.85)))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(5)
+                    .accessibilityLabel(added ? "已加入书架" : "加入书架")
+                }
+                .clipped()
+                .cornerRadius(8)
+
+            Text(book.name)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(2)
+                .frame(minHeight: 36, alignment: .topLeading)
+            Text(book.author.isEmpty ? book.sourceName : book.author)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .onTapGesture { onOpenDetail() }
     }

@@ -14,7 +14,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "1.4.0"
+        version: "1.5.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -124,7 +124,14 @@ struct JiyueRootView: View {
         .background {
             ZStack {
                 Color(.systemBackground)
+                #if JIYUE_APP
+                // IPA 漫画/我的页不要前景遮罩：背景图直接显示（lei 要求）；
+                // 书架/发现/订阅保持 0.55 罩保文字可读
+                ShelfBackgroundLayer(
+                    veilOpacity: (selection == 3 || selection == 4) ? 0 : 0.55)
+                #else
                 ShelfBackgroundLayer()
+                #endif
             }
             .ignoresSafeArea()
         }
@@ -159,12 +166,13 @@ struct JiyueRootView: View {
         Group {
             if selection == 4 {
                 Text("我的")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 34, weight: .bold))
                     .frame(maxWidth: .infinity)
             } else {
                 HStack(spacing: 0) {
+                    // 左上角二字大标题（书架/发现/订阅/漫画，约 34pt 粗体）
                     Text(ipaPageTitle)
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.system(size: 34, weight: .bold))
                     Spacer()
                     searchAndTrailing
                         .padding(.horizontal, 8)
@@ -174,7 +182,7 @@ struct JiyueRootView: View {
             }
         }
         .padding(.horizontal, 16)
-        .frame(height: 56)
+        .frame(height: 60)
         .padding(.top, 2)
     }
 
@@ -285,13 +293,72 @@ struct JiyueRootView: View {
             // 订阅切换与导入 / IPA 漫画功能菜单）；页下标不匹配时不
             // 显示，避免串页。font 环境传进 AnyView，各页图标一并
             // 放大到 20。
+            #if JIYUE_APP
+            if selection == 3 {
+                // 漫画页添加 ven 源 + 功能菜单直接渲染在顶栏，
+                // selection==3 时恒显示，不走 trailing 注册
+                // （注册 AnyView 切页后被覆盖/切回重注册被墓碑吞，
+                // 表现为只第一次显示）。动作经 JiyueTopBarState
+                // 开关跨到 MangaTabRootView 执行。
+                mangaTopBarButtons
+            } else if topBarState.trailingPage == selection,
+                      let trailing = topBarState.trailing {
+                trailing
+                    .font(.system(size: 20, weight: .medium))
+            }
+            #else
             if topBarState.trailingPage == selection,
                let trailing = topBarState.trailing {
                 trailing
                     .font(.system(size: 20, weight: .medium))
             }
+            #endif
         }
     }
+
+    #if JIYUE_APP
+    /// IPA 漫画页顶栏右按钮组：添加 ven 源（本地/网络导入）+
+    /// 功能菜单（书源管理/阅读记录/一键备份/一键恢复）。
+    private var mangaTopBarButtons: some View {
+        HStack(spacing: 4) {
+            Menu {
+                Button {
+                    topBarState.mangaVenFileImportPresented = true
+                } label: { Label("本地导入", systemImage: "folder") }
+                Button {
+                    topBarState.mangaVenNetworkImportPresented = true
+                } label: { Label("网络链接导入", systemImage: "globe") }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 20, weight: .semibold))
+                    .frame(width: 32, height: 42)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("添加 ven 源")
+            Menu {
+                Button {
+                    topBarState.mangaSourceManagerPresented = true
+                } label: { Label("书源管理", systemImage: "books.vertical") }
+                Button {
+                    topBarState.mangaHistoryPresented = true
+                } label: { Label("阅读记录", systemImage: "clock.arrow.circlepath") }
+                Divider()
+                Button {
+                    topBarState.mangaBackupRequestCount += 1
+                } label: { Label("一键备份", systemImage: "square.and.arrow.up") }
+                Button {
+                    topBarState.mangaRestorePresented = true
+                } label: { Label("一键恢复", systemImage: "square.and.arrow.down") }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 20, weight: .medium))
+                    .frame(width: 32, height: 42)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("漫画功能菜单")
+        }
+    }
+    #endif
 
     private var searchAccessibilityLabel: String {
         switch selection {

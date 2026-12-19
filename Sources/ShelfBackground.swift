@@ -168,6 +168,9 @@ extension View {
 /// 无论当 ZStack 子视图还是 .background 用都不会撑大布局。
 struct BackgroundImageLayer: View {
     let image: UIImage?
+    /// 白/黑罩浓度。默认 0.55 保文字可读；IPA 漫画/我的页传 0，
+    /// 背景图直接显示、不要前景遮罩（lei 要求）。
+    var veilOpacity: Double = 0.55
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -183,7 +186,7 @@ struct BackgroundImageLayer: View {
                                        height: geometry.size.height)
                                 .clipped()
                             (colorScheme == .dark ? Color.black : Color.white)
-                                .opacity(0.55)
+                                .opacity(veilOpacity)
                                 .frame(width: geometry.size.width,
                                        height: geometry.size.height)
                         }
@@ -200,9 +203,10 @@ struct BackgroundImageLayer: View {
 /// 书架背景层：书架/发现/订阅等页面用，图来自书架自己的存储。
 struct ShelfBackgroundLayer: View {
     @ObservedObject private var store = ShelfBackgroundStore.shared
+    var veilOpacity: Double = 0.55
 
     var body: some View {
-        BackgroundImageLayer(image: store.image)
+        BackgroundImageLayer(image: store.image, veilOpacity: veilOpacity)
     }
 }
 

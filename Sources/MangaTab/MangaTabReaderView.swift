@@ -34,6 +34,9 @@ struct MangaTabReaderView: View {
     @State private var jumpTarget: Int?
     @State private var suppressTrackingUntil = Date.distantPast
     @State private var prefetchLoaders: [MangaTabImageLoader] = []
+    /// 章节加载代次/任务：超时、切话、退出后迟到结果丢弃
+    @State private var loadGeneration = 0
+    @State private var loadTask: Task<Void, Never>?
 
     init(state: MangaTabAppState, detail: MangaTabBookDetail, startChapter: MangaTabChapterItem) {
         self.state = state
@@ -49,9 +52,21 @@ struct MangaTabReaderView: View {
                 Color.black.ignoresSafeArea()
 
                 if loading {
-                    ProgressView("加载中…")
-                        .tint(.white)
-                        .foregroundColor(.white)
+                    // 加载中显示退出按钮：点开始阅读一直加载时能返回，
+                    // 30 秒超时转错误态可重试（见 loadChapter）
+                    VStack(spacing: 16) {
+                        ProgressView("加载中…")
+                            .tint(.white)
+                            .foregroundColor(.white)
+                        Text(chapter.title)
+                            .font(.subheadline)
+                            .foregroundColor(.gray)
+                            .lineLimit(1)
+                        Button("返回") { dismiss() }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
+                    }
+                    .padding(24)
                 } else if let error = errorMessage {
                     VStack(spacing: 14) {
                         Text("章节加载失败")
@@ -88,6 +103,11 @@ struct MangaTabReaderView: View {
             }
             loadChapter(chapter)
         }
+        .onDisappear {
+            loadGeneration += 1
+            loadTask?.cancel()
+            loadTask = nil
+        }
         .sheet(isPresented: $showToc) {
             tocSheet
         }
@@ -99,15 +119,21 @@ struct MangaTabReaderView: View {
     // MARK: 两种阅读模式
 
     private func verticalReader(proxy: ScrollViewProxy) -> some View {
+        // 无缝拼接：spacing 0 + 每页高度按容器宽×宽高比精确算
+        // 并向上取整到整 pt（见 MangaTabPageImage），拼缝落在
+        // 整像素上不露黑线；容器宽在 ScrollView 外量。
+        GeometryReader { geometry in
         ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(Array(pages.enumerated()), id: \.offset) { index, page in
-                    MangaTabPageImage(config: page, state: state)
+                    MangaTabPageImage(config: page, state: state,
+                                      containerWidth: geometry.size.width)
                         .id(index)
                         .onAppear { trackVisiblePage(index) }
                 }
                 chapterFooter
             }
+        }
         }
         .onTapGesture { showMenu.toggle() }
         .onAppear {
@@ -362,27 +388,50 @@ struct MangaTabReaderView: View {
             loading = false
             return
         }
-        Task {
+        loadGeneration += 1
+        let generation = loadGeneration
+        loadTask?.cancel()
+        loadTask = Task {
+            // 30 秒超时报错可重试：引擎底层未必可取消，超时先转
+            // 错误态，迟到结果靠代次校验丢弃，不再无限加载
+            let timeoutTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard !Task.isCancelled, generation == loadGeneration,
+                      loading else { return }
+                loading = false
+                errorMessage = "加载超时（30秒）：\(detail.item.sourceName) "
+                    + "「\(target.title)」无响应，可重试或返回换源"
+            }
+            defer { timeoutTask.cancel() }
             do {
+                let loaded: [MangaTabPageConfig]
                 switch detail.item.kind {
                 case .legado:
-                    pages = try await MangaTabLegadoEngine.pages(record: record, chapterID: target.id)
+                    loaded = try await MangaTabLegadoEngine.pages(record: record, chapterID: target.id)
                 case .venera:
-                    pages = try await MangaTabVeneraEngine.pages(
+                    loaded = try await MangaTabVeneraEngine.pages(
                         record: record, bookID: detail.item.bookID,
                         chapterID: target.id, directory: state.directory
                     )
                 }
+                guard generation == loadGeneration, !Task.isCancelled else { return }
+                pages = loaded
                 if pages.isEmpty {
                     errorMessage = "本话没有解析到图片"
                 } else {
+                    errorMessage = nil
                     currentPage = min(currentPage, pages.count - 1)
                     saveProgress()
                 }
             } catch {
-                errorMessage = error.localizedDescription
+                guard generation == loadGeneration, !Task.isCancelled else { return }
+                if errorMessage == nil {
+                    errorMessage = error.localizedDescription
+                }
             }
-            loading = false
+            if generation == loadGeneration {
+                loading = false
+            }
         }
     }
 
@@ -402,17 +451,40 @@ struct MangaTabReaderView: View {
 }
 
 /// 单页图片（全宽，高度按比例；加载中占位）。
+/// containerWidth 非 nil = 竖向无缝拼接：高 = 宽×图高/图宽
+/// 向上取整到整 pt，图片填满 frame，拼缝不露黑线（旧版
+/// scaledToFit 小数高光栅化取整出 1px 缝）。nil = 横向翻页
+/// 单页居中 fit，保持原样。
 struct MangaTabPageImage: View {
     let config: MangaTabPageConfig
     @ObservedObject var state: MangaTabAppState
+    var containerWidth: CGFloat? = nil
     @StateObject private var loader = MangaTabImageLoader()
+
+    private var displayWidth: CGFloat {
+        if let containerWidth, containerWidth > 0 { return containerWidth }
+        return UIScreen.main.bounds.width
+    }
+
+    private func displayHeight(for image: UIImage) -> CGFloat {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return displayWidth }
+        return ceil(displayWidth * size.height / size.width)
+    }
 
     var body: some View {
         Group {
             if let image = loader.image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
+                if containerWidth != nil {
+                    Image(uiImage: image)
+                        .resizable()
+                        .frame(width: displayWidth,
+                               height: displayHeight(for: image))
+                } else {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                }
             } else if loader.failed {
                 VStack(spacing: 8) {
                     Image(systemName: "photo")
@@ -433,16 +505,20 @@ struct MangaTabPageImage: View {
                     }
                     .font(.caption)
                 }
-                .frame(maxWidth: .infinity, minHeight: 240)
+                .frame(maxWidth: containerWidth != nil ? displayWidth : .infinity,
+                       minHeight: 240)
             } else {
                 ProgressView()
                     .tint(.white)
                     // 占位高度接近真实漫画页比例，LazyVStack 估算高度准，
                     // 进度条 scrollTo 远处未加载页才落得准
-                    .frame(maxWidth: .infinity,
-                           minHeight: max(240, UIScreen.main.bounds.width * 1.4))
+                    .frame(maxWidth: containerWidth != nil ? displayWidth : .infinity,
+                           minHeight: max(240, displayWidth * 1.4))
             }
         }
+        // 拼接模式宽与图片 frame 一致（无 padding/背景，缝里
+        // 只有上下两张图）；翻页模式仍撑满居中
+        .frame(width: containerWidth != nil ? displayWidth : nil)
         .frame(maxWidth: .infinity)
         .onAppear { startLoad() }
     }

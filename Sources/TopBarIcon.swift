@@ -87,10 +87,16 @@ final class TopBarIconStore: ObservableObject {
 
 /// 顶栏左图标：有自定义图显示图（圆角方形），没有显示默认书本图标。
 /// 点按直接选图；长按出菜单（更换图片/调整左右位置/恢复默认）。
+/// 插件版例外：停在发现页时点按改弹小说/漫画分类选择（气泡在
+/// 发现页左上，见 DiscoveryView），图标本身不变；书架/订阅页
+/// 点按仍是换图标，长按菜单各页不变。IPA 版顶栏无此图标。
 /// 左右位置只做视觉偏移（offset），不参与顶栏三段布局计算，
 /// 中间分段的严格居中不受图标位置影响。
 struct TopBarIconView: View {
     @ObservedObject private var store = TopBarIconStore.shared
+    #if !JIYUE_APP
+    @ObservedObject private var topBarState = JiyueTopBarState.shared
+    #endif
     @State private var photoItem: PhotosPickerItem?
     @State private var showingPicker = false
     @State private var showingOffsetEditor = false
@@ -115,7 +121,18 @@ struct TopBarIconView: View {
         iconContent
         .offset(x: store.horizontalOffset)
         .contentShape(Rectangle())
-        .onTapGesture { showingPicker = true }
+        .onTapGesture {
+            #if !JIYUE_APP
+            if topBarState.discoveryPageActive {
+                // 发现页：点图标弹/收小说·漫画分类气泡，不换图标
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    topBarState.discoveryKindMenuPresented.toggle()
+                }
+                return
+            }
+            #endif
+            showingPicker = true
+        }
         .contextMenu {
             Button {
                 showingPicker = true
@@ -164,7 +181,16 @@ struct TopBarIconView: View {
                 photoItem = nil
             }
         }
-        .accessibilityLabel("自定义图标，点按更换，长按调整位置")
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var accessibilityText: String {
+        #if !JIYUE_APP
+        if topBarState.discoveryPageActive {
+            return "发现分类，点按选择小说或漫画，长按更换图标"
+        }
+        #endif
+        return "自定义图标，点按更换，长按调整位置"
     }
 
     private var offsetBinding: Binding<Double> {

@@ -88,6 +88,8 @@ extension MangaTabAppState {
         if history.count > 200 { history = Array(history.prefix(200)) }
         setShelfListLayout(backup.shelfListLayout)
         saveAll()
+        // 恢复出的 type=2 阅读源迁入主存储，与「我的」同一份数据
+        syncLegadoSourcesFromMainStore()
         return "恢复完成：新增书源 \(addedSources) 个（跳过已有 \(skippedSources) 个），"
             + "新增书架 \(addedBooks) 本（跳过已有 \(skippedBooks) 本），新增阅读记录 \(addedHistory) 条"
     }

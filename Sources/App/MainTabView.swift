@@ -8,6 +8,38 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+#if !JIYUE_APP
+/// 插件版发现页分类：小说 / 漫画（IPA 版发现页只列小说、漫画
+/// 有独立漫画页，不要这个分类，整段不编译）。
+/// 选中值存 UserDefaults，下次进发现页记住上次选的。
+enum JiyueDiscoveryKind: String, CaseIterable {
+    case novel
+    case manga
+
+    var title: String {
+        switch self {
+        case .novel: return "小说"
+        case .manga: return "漫画"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .novel: return "books.vertical"
+        case .manga: return "photo.stack"
+        }
+    }
+
+    static let defaultsKey = "jiyue_discovery_kind"
+
+    static var stored: JiyueDiscoveryKind {
+        JiyueDiscoveryKind(
+            rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? ""
+        ) ?? .novel
+    }
+}
+#endif
+
 /// 顶栏右上角按钮（按当前页切换）：顶栏在 JiyueRootView（JiyueModule.swift），
 /// 书架/发现/订阅三页各自把自己的按钮注册进来，顶栏只显示与当前页匹配的那组。
 /// 页下标：0 书架 / 1 发现 / 2 订阅（IPA 版另有 3 漫画 / 4 我的）。
@@ -26,6 +58,35 @@ final class JiyueTopBarState: ObservableObject {
     /// IPA 版漫画页顶栏搜索：同理跨到 MangaTabRootView 打开漫画搜书
     /// （仅 JIYUE_APP 的漫画 tab 使用，插件版无此页、永不置 true）。
     @Published var mangaSearchPresented = false
+    #if !JIYUE_APP
+    /// 插件版发现页分类（小说/漫画）：当前是否停在发现页。
+    /// 发现页激活时置 true、切走置 false；顶栏左图标据此分流
+    /// 点按——发现页点图标弹分类选择，其余页点图标还是换图标。
+    @Published var discoveryPageActive = false
+    /// 分类选择气泡是否弹出（只有点左图标才 true，选完/切页消失）
+    @Published var discoveryKindMenuPresented = false
+    /// 当前发现分类，init 时从 UserDefaults 读回记住的选择
+    @Published private(set) var discoveryKind: JiyueDiscoveryKind = .stored
+
+    func setDiscoveryKind(_ kind: JiyueDiscoveryKind) {
+        discoveryKind = kind
+        UserDefaults.standard.set(kind.rawValue,
+                                  forKey: JiyueDiscoveryKind.defaultsKey)
+    }
+    #endif
+    /// IPA 版漫画页顶栏按钮（添加 ven 源 + 功能菜单）：直接渲染在
+    /// JiyueRootView 顶栏里（selection==3 时恒显示），动作经下面
+    /// 几个开关跨到 MangaTabRootView 打开对应弹窗/导入器。
+    /// 旧版靠 MangaTabRootView onAppear/onChange 注册 AnyView 到
+    /// trailing，切页后被别的页注册覆盖、切回重注册被墓碑吞掉，
+    /// 表现为添加 ven 源按钮只第一次显示、之后不显示。
+    @Published var mangaVenFileImportPresented = false
+    @Published var mangaVenNetworkImportPresented = false
+    @Published var mangaSourceManagerPresented = false
+    @Published var mangaHistoryPresented = false
+    @Published var mangaRestorePresented = false
+    /// 一键备份是动作不是弹窗：计数 +1 触发 MangaTabRootView 执行
+    @Published var mangaBackupRequestCount = 0
 
     func register(page: Int, trailing: AnyView) {
         // 同步注册：各页都在 onAppear/onChange 里调用（不在 body 更新中，
@@ -89,6 +150,29 @@ struct MainTabView: View {
 /// 「我的」页导航条：IPA 版「我的」二字已上移到根视图顶栏那一行
 /// 居中（JiyueModule topBar），本页导航条整条隐藏免得上下两个
 /// 「我的」，推入的子页各自有标题/返回不受影响；插件版保持原样。
+/// IPA 版「我的」页前背景去掉：List 不透明底 + 行白卡会盖住
+/// 自定义背景图（只剩白前景）。IPA 下隐藏滚动区背景、行背景
+/// 透明，背景图（无罩，见 JiyueRootView）直接显示；插件版不变。
+private struct JiyueMyPageBackgroundModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if JIYUE_APP
+        content.scrollContentBackground(.hidden)
+        #else
+        content
+        #endif
+    }
+}
+
+private struct JiyueClearRowBackgroundModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if JIYUE_APP
+        content.listRowBackground(Color.clear)
+        #else
+        content
+        #endif
+    }
+}
+
 private struct JiyueMyPageNavModifier: ViewModifier {
     func body(content: Content) -> some View {
         #if JIYUE_APP
@@ -129,6 +213,7 @@ struct SettingsView: View {
                         TTSSettingsView()
                     }
                 }
+                .modifier(JiyueClearRowBackgroundModifier())
 
                 // 数据管理
                 Section(header: Label("数据", systemImage: "database")) {
@@ -148,6 +233,7 @@ struct SettingsView: View {
                         CacheCleanView()
                     }
                 }
+                .modifier(JiyueClearRowBackgroundModifier())
                 
                 // 书源管理
                 Section(header: Label("书源", systemImage: "square.grid.2x2")) {
@@ -163,13 +249,14 @@ struct SettingsView: View {
                         SourceDebugView(viewModel: SourceDebugViewModel(source: nil))
                     }
                 }
+                .modifier(JiyueClearRowBackgroundModifier())
                 
                 // 关于
                 Section(header: Label("关于", systemImage: "info.circle")) {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.4.0")
+                        Text("1.5.0")
                             .foregroundColor(.secondary)
                     }
                     
@@ -181,8 +268,10 @@ struct SettingsView: View {
                         showingAbout = true
                     }
                 }
+                .modifier(JiyueClearRowBackgroundModifier())
             }
             .listStyle(.insetGrouped)
+            .modifier(JiyueMyPageBackgroundModifier())
             .modifier(JiyueMyPageNavModifier())
             .preferredColorScheme(appTheme == "dark" ? .dark : (appTheme == "light" ? .light : nil))
             .sheet(isPresented: $showingAbout) {
@@ -209,7 +298,7 @@ struct AboutView: View {
                         .font(.title)
                         .fontWeight(.bold)
                     
-                    Text("版本 1.4.0")
+                    Text("版本 1.5.0")
                         .font(.headline)
                         .foregroundColor(.secondary)
                     

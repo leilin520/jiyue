@@ -137,6 +137,10 @@ struct MangaTabSourceManagerView: View {
         } message: {
             Text("将删除所选 \(selectedIDs.count) 个\(kind.title)，书架上的书保留但无法打开。")
         }
+        .onAppear {
+            // 阅读源以主 App 书源存储为准（type=2），打开先对齐
+            state.syncLegadoSourcesFromMainStore()
+        }
         .overlay {
             if busy || checking {
                 ProgressView(checking ? "正在检测书源…" : "处理中…")

@@ -19,6 +19,9 @@ struct MangaTabDetailLoaderView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var detail: MangaTabBookDetail?
     @State private var errorMessage: String?
+    /// 加载代次/任务：超时或退出后迟到结果丢弃，不覆盖错误态
+    @State private var loadGeneration = 0
+    @State private var loadTask: Task<Void, Never>?
 
     var body: some View {
         Group {
@@ -52,11 +55,27 @@ struct MangaTabDetailLoaderView: View {
                 .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ProgressView("加载详情…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // 加载中也要能退出：返回按钮 + 30 秒超时报错可重试，
+                // 不再一直转圈无路可走
+                VStack(spacing: 16) {
+                    ProgressView("加载详情…")
+                    Text(item.title)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                    Button("返回") { dismiss() }
+                        .buttonStyle(.bordered)
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .onAppear { if detail == nil && errorMessage == nil { load() } }
+        .onDisappear {
+            loadGeneration += 1
+            loadTask?.cancel()
+            loadTask = nil
+        }
     }
 
     private func load() {
@@ -65,16 +84,36 @@ struct MangaTabDetailLoaderView: View {
             errorMessage = "书源不存在（可能已被删除）"
             return
         }
-        Task {
+        loadGeneration += 1
+        let generation = loadGeneration
+        loadTask?.cancel()
+        loadTask = Task {
+            // 30 秒超时：引擎底层请求未必可取消，超时先报可重试
+            // 错误，迟到结果靠代次校验丢弃
+            let timeoutTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard !Task.isCancelled, generation == loadGeneration,
+                      detail == nil else { return }
+                errorMessage = "加载超时（30秒）：\(item.sourceName) 详情无响应，"
+                    + "可重试或换源"
+            }
+            defer { timeoutTask.cancel() }
             do {
+                let loaded: MangaTabBookDetail
                 switch item.kind {
                 case .legado:
-                    detail = try await MangaTabLegadoEngine.detail(record: record, bookID: item.bookID)
+                    loaded = try await MangaTabLegadoEngine.detail(record: record, bookID: item.bookID)
                 case .venera:
-                    detail = try await MangaTabVeneraEngine.detail(record: record, bookID: item.bookID, directory: state.directory)
+                    loaded = try await MangaTabVeneraEngine.detail(record: record, bookID: item.bookID, directory: state.directory)
                 }
+                guard generation == loadGeneration, !Task.isCancelled else { return }
+                detail = loaded
+                errorMessage = nil
             } catch {
-                errorMessage = error.localizedDescription
+                guard generation == loadGeneration, !Task.isCancelled else { return }
+                if errorMessage == nil {
+                    errorMessage = error.localizedDescription
+                }
             }
         }
     }
