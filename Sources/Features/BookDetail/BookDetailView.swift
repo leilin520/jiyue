@@ -157,7 +157,7 @@ struct BookDetailView: View {
             }
         }
         .fullScreenCover(isPresented: $navigatingToReader) {
-            ReaderView(book: book)
+            JiyueReaderView(book: book)
         }
         // 换源/刷新/缓存/入架的成败反馈（旧版只置状态、从未呈现）
         .alert("提示", isPresented: $viewModel.showingAlert) {
@@ -500,6 +500,7 @@ class BookDetailViewModel: ObservableObject {
     @Published var isInBookshelf = false
     
     let book: Book
+    private var didAutoFetchToc = false
     private let context = CoreDataStack.shared.viewContext
     private static let favoriteTag = "favorite"
     
@@ -527,6 +528,24 @@ class BookDetailViewModel: ObservableObject {
         } catch {
             print("加载章节失败: \(error)")
         }
+        // 新书（发现/搜索进来）本地无目录：自动拉详情+目录，
+        // 不再 0 章等用户手动刷新。失败静默，手动刷新仍可用。
+        if previewChapters.isEmpty, !book.isLocal,
+           book.totalChapterNum == 0, !didAutoFetchToc {
+            didAutoFetchToc = true
+            if let source = try? resolveSource() {
+                try? await WebBook.getBookInfo(source: source, book: book)
+                if (try? await refreshChapterList(source: source)) != nil {
+                    let chapters = (try? context.fetch(request)) ?? []
+                    previewChapters = chapters.map { ChapterPreview(
+                        id: $0.chapterId,
+                        index: Int($0.index),
+                        title: $0.title,
+                        isCached: $0.isCached
+                    )}
+                }
+            }
+        }
     }
     
     @discardableResult
@@ -542,7 +561,14 @@ class BookDetailViewModel: ObservableObject {
     func refreshBookInfo() async {
         isLoading = true
         defer { isLoading = false }
-
+        // 先拉取校验后提交：详情/目录任一失败恢复原字段，
+        // 目录 0 章不删旧章（refreshChapterList 内守卫）
+        let oldName = book.name
+        let oldAuthor = book.author
+        let oldIntro = book.intro
+        let oldCover = book.coverUrl
+        let oldTocUrl = book.tocUrl
+        let oldLatest = book.latestChapterTitle
         do {
             let source = try resolveSource()
             try await WebBook.getBookInfo(source: source, book: book)
@@ -553,6 +579,12 @@ class BookDetailViewModel: ObservableObject {
             showingAlert = true
             alertMessage = "刷新完成（共 \(chapterCount) 章）"
         } catch {
+            book.name = oldName
+            book.author = oldAuthor
+            book.intro = oldIntro
+            book.coverUrl = oldCover
+            book.tocUrl = oldTocUrl
+            book.latestChapterTitle = oldLatest
             showingAlert = true
             alertMessage = "刷新失败：\(error.localizedDescription)"
         }
@@ -565,6 +597,34 @@ class BookDetailViewModel: ObservableObject {
         else { return }
         isLoading = true
         defer { isLoading = false }
+        // 先拉详情+目录校验，目录非空才删旧章提交；失败/0 章
+        // 恢复原源全部字段、不落盘、不弹成功（旧版先删旧章落盘，
+        // 目录拉不到就把书弄坏，还弹「已换到…共 0 章」）
+        let oldBookUrl = book.bookUrl
+        let oldTocUrl = book.tocUrl
+        let oldOrigin = book.origin
+        let oldOriginName = book.originName
+        let oldCover = book.coverUrl
+        let oldIntro = book.intro
+        let oldKind = book.kind
+        let oldSource = book.source
+        let oldCurrentSource = currentSource
+        let oldTotal = book.totalChapterNum
+        let oldIndex = book.durChapterIndex
+        func restore() {
+            book.bookUrl = oldBookUrl
+            book.tocUrl = oldTocUrl
+            book.origin = oldOrigin
+            book.originName = oldOriginName
+            book.coverUrl = oldCover
+            book.intro = oldIntro
+            book.kind = oldKind
+            book.source = oldSource
+            book.totalChapterNum = oldTotal
+            book.durChapterIndex = oldIndex
+            currentSource = oldCurrentSource
+        }
+
         book.bookUrl = result.bookUrl
         book.tocUrl = ""
         book.origin = result.sourceUrl
@@ -572,7 +632,6 @@ class BookDetailViewModel: ObservableObject {
         if let cover = result.coverUrl, !cover.isEmpty { book.coverUrl = cover }
         if let intro = result.intro, !intro.isEmpty { book.intro = intro }
         if let kind = result.kind, !kind.isEmpty { book.kind = kind }
-        // 关联到新书源实体
         let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
         request.fetchLimit = 1
         request.predicate = NSPredicate(format: "sourceId == %@",
@@ -584,40 +643,44 @@ class BookDetailViewModel: ObservableObject {
             book.source = nil
             currentSource = nil
         }
-        // 旧源章节全部删掉，避免目录混着两个源
-        let chapterRequest = BookChapter.fetchRequest(byBookId: book.bookId)
-        if let old = try? context.fetch(chapterRequest) {
-            for chapter in old { context.delete(chapter) }
-        }
-        book.totalChapterNum = 0
-        try? CoreDataStack.shared.save()
-        previewChapters = []
         do {
             let source = try resolveSource()
             try? await WebBook.getBookInfo(source: source, book: book)
-            let count = try await refreshChapterList(source: source)
-            book.totalChapterNum = Int32(count)
-            // 保留阅读进度：先按当前章节标题在新目录里对齐，
-            // 对不上则保留原序号但钳到新目录范围内
-            if count > 0 {
-                if let title = book.durChapterTitle, !title.isEmpty,
-                   let chapters = try? context.fetch(
-                       BookChapter.fetchRequest(byBookId: book.bookId)),
-                   let matched = chapters.first(where: { $0.title == title }) {
-                    book.durChapterIndex = matched.index
-                } else if book.durChapterIndex >= Int32(count) {
-                    book.durChapterIndex = Int32(count - 1)
-                    book.durChapterPos = 0
-                }
-                if book.durChapterIndex < 0 { book.durChapterIndex = 0 }
+            let webChapters = try await WebBook.getChapterList(
+                source: source, book: book)
+            let usable = webChapters.filter { !$0.url.isEmpty }
+            guard !usable.isEmpty else {
+                throw NSError(domain: "BookDetailViewModel", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "新源目录为空，已保留原源"])
             }
+            // 校验通过才删旧章、写新章
+            let chapterRequest = BookChapter.fetchRequest(byBookId: book.bookId)
+            if let old = try? context.fetch(chapterRequest) {
+                for chapter in old { context.delete(chapter) }
+            }
+            let count = try await refreshChapterList(
+                source: source, webChapters: usable)
+            book.totalChapterNum = Int32(count)
+            if let title = book.durChapterTitle, !title.isEmpty,
+               let chapters = try? context.fetch(
+                   BookChapter.fetchRequest(byBookId: book.bookId)),
+               let matched = chapters.first(where: { $0.title == title }) {
+                book.durChapterIndex = matched.index
+            } else if book.durChapterIndex >= Int32(count) {
+                book.durChapterIndex = Int32(max(0, count - 1))
+                book.durChapterPos = 0
+            }
+            if book.durChapterIndex < 0 { book.durChapterIndex = 0 }
             try CoreDataStack.shared.save()
             await loadChapters()
             showingAlert = true
             alertMessage = "已换到「\(result.sourceName)」（共 \(count) 章）"
         } catch {
+            restore()
+            if context.hasChanges { context.rollback() }
+            restore()
             showingAlert = true
-            alertMessage = "已换到「\(result.sourceName)」，但目录拉取失败：\(error.localizedDescription)"
+            alertMessage = "换源失败，未做改动：\(error.localizedDescription)"
         }
     }
 
@@ -823,6 +886,18 @@ class BookDetailViewModel: ObservableObject {
 
     private func refreshChapterList(source: BookSource) async throws -> Int {
         let webChapters = try await WebBook.getChapterList(source: source, book: book)
+        return try await refreshChapterList(source: source, webChapters: webChapters)
+    }
+
+    /// 把已拉到的目录落库。目录为空（或全是无 URL 卷标题）直接抛错，
+    /// 不删旧章、不落盘——刷新/缓存/换源共用这道守卫。
+    private func refreshChapterList(
+        source: BookSource, webChapters: [WebChapter]) async throws -> Int {
+        let usable = webChapters.filter { !$0.url.isEmpty }
+        guard !usable.isEmpty else {
+            throw NSError(domain: "BookDetailViewModel", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "目录为空，已保留原目录"])
+        }
 
         let request = BookChapter.fetchRequest(byBookId: book.bookId)
         let existing = try context.fetch(request)
@@ -835,24 +910,21 @@ class BookDetailViewModel: ObservableObject {
         }
 
         var newUrlSet = Set<String>()
-        newUrlSet.reserveCapacity(webChapters.count)
+        newUrlSet.reserveCapacity(usable.count)
 
-        for web in webChapters {
-            let url = web.url
-            guard !url.isEmpty else { continue }
-            newUrlSet.insert(url)
-
-            if let chapter = existingByUrl[url] {
+        for (position, web) in usable.enumerated() {
+            newUrlSet.insert(web.url)
+            if let chapter = existingByUrl[web.url] {
                 chapter.title = web.title
-                chapter.index = Int32(web.index)
+                chapter.index = Int32(position)
                 chapter.isVIP = web.isVip
                 chapter.updateTime = Int64(Date().timeIntervalSince1970)
             } else {
                 let chapter = BookChapter.create(
                     in: context,
                     bookId: book.bookId,
-                    url: url,
-                    index: Int32(web.index),
+                    url: web.url,
+                    index: Int32(position),
                     title: web.title
                 )
                 chapter.book = book
@@ -865,9 +937,9 @@ class BookDetailViewModel: ObservableObject {
             context.delete(chapter)
         }
 
-        book.totalChapterNum = Int32(webChapters.count)
+        book.totalChapterNum = Int32(usable.count)
         try CoreDataStack.shared.save()
-        return webChapters.count
+        return usable.count
     }
 
     private func chapterCacheDir() -> URL {

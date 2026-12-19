@@ -703,6 +703,25 @@ class RuleEngine {
             }
             return ("\u{1}children", index, exclude)
         }
+        // 裸选择器尾随 .数字 / .!数字 也是 Legado 索引语法：
+        // a.0@href、span.7@text、.text-medium.0@text、.py-1!0@a@text。
+        // 旧版只认 class./tag. 等前缀，a.0 被当 CSS（a 标签+类 0）
+        // 选不到元素，bookUrl 恒空整页书被过滤（漫画源发现没内容）。
+        // .pb-2、div.item 末段非数字，不受影响。
+        if index == nil, !seg.contains("("), !seg.contains(":") {
+            let parts = seg.split(separator: ".", omittingEmptySubsequences: false)
+            if parts.count > 1, let last = parts.last {
+                let head = parts.dropLast().joined(separator: ".")
+                if !head.isEmpty {
+                    if let n = Int(last) {
+                        return (head, n, false)
+                    }
+                    if last.hasPrefix("!"), let n = Int(last.dropFirst()) {
+                        return (head, n, true)
+                    }
+                }
+            }
+        }
         return (seg, index, exclude)
     }
 

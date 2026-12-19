@@ -456,6 +456,10 @@ struct ReadLayoutConfig: Codable, Equatable {
             footerLeftContent = footerAlignment == .center ? .none : .pageAndProgress
             footerCenterContent = footerAlignment == .center ? .pageAndProgress : .none
             footerRightContent = .none
+            // 旧共享布局只共享位置；新模型共享会让页脚三格跟随页眉
+            // 内容，升级后页脚页码进度被页眉章节名换掉。迁移时关掉，
+            // 页脚保留自己的格子，用户可在新设置里重新打开。
+            headerFooterSharedLayout = false
         }
     }
 

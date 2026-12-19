@@ -8,6 +8,7 @@
 
 import Foundation
 import WebKit
+import JavaScriptCore
 
 /// URL 解析结果
 struct AnalyzedUrl {
@@ -116,12 +117,16 @@ class AnalyzeUrl {
         // 9. 处理相对 URL
         urlPart = resolveRelative(urlPart, baseUrl: baseUrl)
 
-        // 10. 合并书源 headers
-        if let headerStr = sourceHeader,
-           let data = headerStr.data(using: .utf8),
-           let sourceHeaders = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
-            for (key, value) in sourceHeaders where result.headers[key] == nil {
-                result.headers[key] = replaceVariables(value, context: templateContext)
+        // 10. 合并书源 headers：JSON 对象，或 @js:/<js> 脚本返回 JSON
+        // 字符串（不少漫画源 header 是 @js:return JSON.stringify({...})，
+        // 旧版按 JSON 解析失败就整段丢弃，UA/Referer 全没了）
+        if let headerStr = sourceHeader {
+            let resolved = Self.evaluateHeaderScript(headerStr, baseUrl: baseUrl)
+            if let data = resolved.data(using: .utf8),
+               let sourceHeaders = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                for (key, value) in sourceHeaders where result.headers[key] == nil {
+                    result.headers[key] = replaceVariables("\(value)", context: templateContext)
+                }
             }
         }
         
@@ -134,6 +139,39 @@ class AnalyzeUrl {
         return result
     }
     
+
+    /// header 是 @js:/<js> 脚本时执行取返回的 JSON 字符串；
+    /// 普通 JSON 原样返回。脚本可用 baseUrl 变量与 java.t2s/s2t。
+    static func evaluateHeaderScript(_ header: String, baseUrl: String?) -> String {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        let script: String
+        if trimmed.hasPrefix("@js:") {
+            script = String(trimmed.dropFirst(4))
+        } else if trimmed.hasPrefix("<js>"), let end = trimmed.range(of: "</js>") {
+            script = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 4)..<end.lowerBound])
+        } else {
+            return header
+        }
+        guard let ctx = JSContext() else { return header }
+        ctx.exceptionHandler = { _, _ in }
+        ctx.setObject(baseUrl ?? "", forKeyedSubscript: "baseUrl" as NSString)
+        ctx.setObject(baseUrl ?? "", forKeyedSubscript: "sourceUrl" as NSString)
+        let javaObject = JSValue(newObjectIn: ctx)
+        let identity: @convention(block) (String) -> String = { v in v }
+        javaObject?.setObject(identity, forKeyedSubscript: "t2s" as NSString)
+        javaObject?.setObject(identity, forKeyedSubscript: "s2t" as NSString)
+        ctx.setValue(javaObject, forKey: "java")
+        guard let value = ctx.evaluateScript("(function(){\n" + script + "\n})()"),
+              !value.isUndefined, !value.isNull else { return header }
+        if value.isString { return value.toString() ?? header }
+        if let obj = value.toObject(),
+           let data = try? JSONSerialization.data(withJSONObject: obj),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        return header
+    }
+
     // MARK: - 变量替换
     
     /// 替换 URL 中的变量占位符

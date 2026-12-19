@@ -173,6 +173,8 @@ struct BookJSON: Codable {
     let createdAt: Date
     let updatedAt: Date
     let syncTime: Int64
+    /// 仅阅读记录标记；旧备份无此字段，解码默认 false（进书架）
+    var isHistoryOnly: Bool = false
 
     init(book: Book) {
         bookId = book.bookId
@@ -214,6 +216,51 @@ struct BookJSON: Codable {
         createdAt = book.createdAt
         updatedAt = book.updatedAt
         syncTime = book.syncTime
+        isHistoryOnly = book.isHistoryOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bookId = try c.decode(UUID.self, forKey: .bookId)
+        sourceUrl = try c.decodeIfPresent(String.self, forKey: .sourceUrl)
+        name = try c.decode(String.self, forKey: .name)
+        author = try c.decode(String.self, forKey: .author)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        coverUrl = try c.decodeIfPresent(String.self, forKey: .coverUrl)
+        intro = try c.decodeIfPresent(String.self, forKey: .intro)
+        bookUrl = try c.decode(String.self, forKey: .bookUrl)
+        tocUrl = try c.decode(String.self, forKey: .tocUrl)
+        origin = try c.decode(String.self, forKey: .origin)
+        originName = try c.decode(String.self, forKey: .originName)
+        latestChapterTitle = try c.decodeIfPresent(String.self, forKey: .latestChapterTitle)
+        latestChapterTime = try c.decode(Int64.self, forKey: .latestChapterTime)
+        lastCheckTime = try c.decode(Int64.self, forKey: .lastCheckTime)
+        lastCheckCount = try c.decode(Int32.self, forKey: .lastCheckCount)
+        totalChapterNum = try c.decode(Int32.self, forKey: .totalChapterNum)
+        durChapterTitle = try c.decodeIfPresent(String.self, forKey: .durChapterTitle)
+        durChapterIndex = try c.decode(Int32.self, forKey: .durChapterIndex)
+        durChapterPos = try c.decode(Int32.self, forKey: .durChapterPos)
+        durChapterTime = try c.decode(Int64.self, forKey: .durChapterTime)
+        canUpdate = try c.decode(Bool.self, forKey: .canUpdate)
+        order = try c.decode(Int32.self, forKey: .order)
+        originOrder = try c.decode(Int32.self, forKey: .originOrder)
+        customTag = try c.decodeIfPresent(String.self, forKey: .customTag)
+        group = try c.decode(Int64.self, forKey: .group)
+        customCoverUrl = try c.decodeIfPresent(String.self, forKey: .customCoverUrl)
+        customIntro = try c.decodeIfPresent(String.self, forKey: .customIntro)
+        type = try c.decode(Int32.self, forKey: .type)
+        wordCount = try c.decodeIfPresent(String.self, forKey: .wordCount)
+        variable = try c.decodeIfPresent(String.self, forKey: .variable)
+        charset = try c.decodeIfPresent(String.self, forKey: .charset)
+        readConfigData = try c.decodeIfPresent(Data.self, forKey: .readConfigData)
+        infoHtml = try c.decodeIfPresent(String.self, forKey: .infoHtml)
+        tocHtml = try c.decodeIfPresent(String.self, forKey: .tocHtml)
+        downloadUrls = try c.decodeIfPresent(String.self, forKey: .downloadUrls)
+        folderName = try c.decodeIfPresent(String.self, forKey: .folderName)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        syncTime = try c.decode(Int64.self, forKey: .syncTime)
+        isHistoryOnly = try c.decodeIfPresent(Bool.self, forKey: .isHistoryOnly) ?? false
     }
 
     func apply(to book: Book, sourceMap: [String: BookSource]) {
@@ -255,6 +302,7 @@ struct BookJSON: Codable {
         book.createdAt = createdAt
         book.updatedAt = updatedAt
         book.syncTime = syncTime
+        book.isHistoryOnly = isHistoryOnly
         if let sourceUrl, let source = sourceMap[sourceUrl] {
             book.source = source
         }
@@ -457,6 +505,10 @@ class WebDAVSyncManager: ObservableObject {
     }
 
     private func restoreFromBackup(_ backup: LegadoBackup) throws {
+        // 空备份不许清空本地数据
+        guard !backup.books.isEmpty || !backup.bookSources.isEmpty else {
+            throw WebDAVSyncError.invalidBackup
+        }
         clearAllData()
 
         var sourceMap: [String: BookSource] = [:]
@@ -484,7 +536,13 @@ class WebDAVSyncManager: ObservableObject {
             ruleJSON.apply(to: rule)
         }
 
-        try CoreDataStack.shared.save()
+        do {
+            try CoreDataStack.shared.save()
+        } catch {
+            // 落盘失败回滚，避免上下文留着删除+半成品下次保存时生效
+            context.rollback()
+            throw error
+        }
     }
 
     private func clearAllData() {

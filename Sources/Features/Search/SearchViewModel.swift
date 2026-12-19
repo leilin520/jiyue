@@ -152,7 +152,18 @@ final class SearchViewModel: ObservableObject {
             let name = Self.normalized(result.name)
             guard !name.isEmpty else { continue }
             let author = Self.normalized(result.author, isAuthor: true)
-            let key = name + "|" + author
+            // 空作者与有作者的同一本书合并：先按书名找已有组，
+            // 作者相同或任一为空即并入
+            var key = name + "|" + author
+            if groups[key] == nil {
+                for existingKey in order where existingKey.hasPrefix(name + "|") {
+                    let existingAuthor = String(existingKey.dropFirst(name.count + 1))
+                    if author.isEmpty || existingAuthor.isEmpty || existingAuthor == author {
+                        key = existingKey
+                        break
+                    }
+                }
+            }
             if var group = groups[key] {
                 group.results.append(result)
                 groups[key] = group

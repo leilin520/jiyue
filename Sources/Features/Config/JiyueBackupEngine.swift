@@ -535,6 +535,10 @@ enum JiyueBackupEngine {
                (try? JSONDecoder().decode(ReadConfig.self, from: data)) != nil {
                 book.readConfigData = data
             }
+            // 安卓 bookshelf.json 里的书就是书架书：本地若已有同书的
+            // 仅阅读记录版本，导入后必须进书架，不能还藏在阅读记录里。
+            // 迁移导出带 isHistoryOnly 时按原值恢复。
+            book.isHistoryOnly = bool(item["isHistoryOnly"]) ?? false
             book.updatedAt = Date()
             count += 1
         }

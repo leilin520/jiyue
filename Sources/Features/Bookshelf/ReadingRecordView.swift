@@ -52,7 +52,7 @@ struct ReadingRecordView: View {
             }
             .onAppear(perform: reload)
             .fullScreenCover(item: $readingBook, onDismiss: reload) { book in
-                ReaderView(book: book)
+                JiyueReaderView(book: book)
             }
         }
     }

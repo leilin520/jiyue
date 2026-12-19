@@ -86,93 +86,35 @@ class DataMigrationManager: ObservableObject {
         return result
     }
     
-    /// 从 Android Legado 备份迁移
-    func migrateFromLegadoAndroid(_ data: Data) async throws -> MigrationResult {
+    /// 三种迁移入口统一委托备份引擎：安卓 zip 真解压、全字段映射、
+    /// 按 bookUrl+origin / 书源 URL 去重（旧实现假设已解压、字段子集、
+    /// 回导必重复）。摘要映射回 MigrationResult。
+    private func migrateViaBackupEngine(_ data: Data) throws -> MigrationResult {
+        let summary = try JiyueBackupEngine.importData(data)
         var result = MigrationResult()
-        
-        // Android Legado 使用 ZIP 压缩的备份
-        // 这里假设已经解压，处理 JSON 文件
-        
-        // 尝试解析为字典格式（Android 备份结构）
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            // 处理书籍
-            if let books = json["bookshelf"] as? [[String: Any]] {
-                result.booksImported = try await importBooks(books, format: .android)
-            }
-            
-            // 处理书源
-            if let sources = json["bookSource"] as? [[String: Any]] {
-                result.sourcesImported = try await importSources(sources, format: .android)
-            }
-            
-            // 处理书签
-            if let bookmarks = json["bookmark"] as? [[String: Any]] {
-                result.bookmarksImported = try await importBookmarks(bookmarks, format: .android)
-            }
-            
-            // 处理替换规则
-            if let rules = json["replaceRule"] as? [[String: Any]] {
-                result.rulesImported = try await importRules(rules, format: .android)
-            }
-        }
-        // 尝试解析为数组格式（单个文件）
-        else if let sources = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-            // 可能是书源数组
-            result.sourcesImported = try await importSources(sources, format: .android)
-        }
-        
+        result.booksImported = summary.books
+        result.sourcesImported = summary.sources
+        result.bookmarksImported = summary.bookmarks
+        result.rulesImported = summary.rules
+        migrationProgress = 1.0
         return result
     }
-    
+
+    /// 从 Android Legado 备份迁移（zip 或 JSON 均可）
+    func migrateFromLegadoAndroid(_ data: Data) async throws -> MigrationResult {
+        try migrateViaBackupEngine(data)
+    }
+
     /// 从 iOS Legado 备份迁移
     func migrateFromLegadoIOS(_ data: Data) async throws -> MigrationResult {
-        var result = MigrationResult()
-        
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw MigrationError.invalidFormat
-        }
-        
-        if let books = json["books"] as? [[String: Any]] {
-            result.booksImported = try await importBooks(books, format: .ios)
-        }
-        
-        if let sources = json["sources"] as? [[String: Any]] {
-            result.sourcesImported = try await importSources(sources, format: .ios)
-        }
-        
-        if let bookmarks = json["bookmarks"] as? [[String: Any]] {
-            result.bookmarksImported = try await importBookmarks(bookmarks, format: .ios)
-        }
-        
-        if let rules = json["rules"] as? [[String: Any]] {
-            result.rulesImported = try await importRules(rules, format: .ios)
-        }
-        
-        return result
+        try migrateViaBackupEngine(data)
     }
-    
+
     /// 从通用 JSON 备份迁移
     func migrateFromJSON(_ data: Data) async throws -> MigrationResult {
-        var result = MigrationResult()
-        
-        // 尝试自动检测格式
-        if let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-            // 检测是书源还是书籍
-            if let first = array.first {
-                if first["bookSourceUrl"] != nil {
-                    result.sourcesImported = try await importSources(array, format: .auto)
-                } else if first["bookUrl"] != nil {
-                    result.booksImported = try await importBooks(array, format: .auto)
-                }
-            }
-        } else if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            // 字典格式
-            result = try await migrateFromLegadoIOS(data)
-        }
-        
-        return result
+        try migrateViaBackupEngine(data)
     }
-    
+
     /// 导出数据
     func exportData(includeBooks: Bool = true, includeSources: Bool = true, includeBookmarks: Bool = true, includeRules: Bool = true) -> Data? {
         var exportData: [String: Any] = [
@@ -367,7 +309,13 @@ class DataMigrationManager: ObservableObject {
             "durChapterIndex": book.durChapterIndex,
             "durChapterPos": book.durChapterPos,
             "origin": book.origin ?? "",
-            "originName": book.originName ?? ""
+            "originName": book.originName ?? "",
+            "kind": book.kind ?? "",
+            "group": book.group,
+            "type": book.type,
+            "totalChapterNum": book.totalChapterNum,
+            "latestChapterTitle": book.latestChapterTitle ?? "",
+            "isHistoryOnly": book.isHistoryOnly
         ]
     }
     
@@ -379,7 +327,12 @@ class DataMigrationManager: ObservableObject {
             "searchUrl": source.searchUrl ?? "",
             "exploreUrl": source.exploreUrl ?? "",
             "enabled": source.enabled,
-            "weight": source.weight
+            "weight": source.weight,
+            "bookSourceType": source.bookSourceType,
+            "header": source.header ?? "",
+            "jsLib": source.jsLib ?? "",
+            "loginUrl": source.loginUrl ?? "",
+            "enabledExplore": source.enabledExplore
         ]
         
         if let ruleSearchData = source.ruleSearchData,
@@ -391,7 +344,15 @@ class DataMigrationManager: ObservableObject {
            let ruleExplore = try? JSONSerialization.jsonObject(with: ruleExploreData) {
             data["ruleExplore"] = ruleExplore
         }
-        
+        if let d = source.ruleBookInfoData,
+           let v = try? JSONSerialization.jsonObject(with: d) { data["ruleBookInfo"] = v }
+        if let d = source.ruleTocData,
+           let v = try? JSONSerialization.jsonObject(with: d) { data["ruleToc"] = v }
+        if let d = source.ruleContentData,
+           let v = try? JSONSerialization.jsonObject(with: d) { data["ruleContent"] = v }
+        if let d = source.ruleReviewData,
+           let v = try? JSONSerialization.jsonObject(with: d) { data["ruleReview"] = v }
+
         return data
     }
     

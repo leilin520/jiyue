@@ -72,7 +72,7 @@ struct BookshelfView: View {
                 organizeBar
             }
         }
-        .fullScreenCover(item: $readingBook) { book in ReaderView(book: book) }
+        .fullScreenCover(item: $readingBook) { book in JiyueReaderView(book: book) }
         .jiyuePageBackground()
         // 顶栏下面不再有第二行：隐藏导航栏，书本上移紧贴顶栏；
         // ellipsis.circle 菜单注册到顶栏右上角，搜索用顶栏搜索按钮。
@@ -89,6 +89,9 @@ struct BookshelfView: View {
             // 墓碑解冻：重新注册顶栏菜单；冻结时不做任何事（无网络任务）
             if active {
                 JiyueTopBarState.shared.register(page: 0, trailing: AnyView(functionMenu))
+                // 解冻自动刷新：发现/搜索入架后切回即显示新书与计数，
+                // 不用再下拉刷新
+                Task { await viewModel.forceReload() }
             }
         }
         // 菜单是注册时快照：布局/列数/卡片/百分比/排序/背景图变化后
@@ -380,7 +383,8 @@ struct BookshelfView: View {
 
     private func moveSelected(toGroup groupId: Int64) {
         for book in viewModel.books where selectedBookIds.contains(book.bookId) {
-            book.group = groupId
+            // group 是安卓位掩码：移入只置位，不覆盖其它组归属
+            book.group |= groupId
         }
         try? CoreDataStack.shared.save()
         exitOrganize()

@@ -207,7 +207,7 @@ final class BookshelfViewModel: ObservableObject {
             NSPredicate(format: "isHistoryOnly == NO")
         ]
         if groupFilter != 0 {
-            predicates.append(NSPredicate(format: "group == %d", groupFilter))
+            predicates.append(NSPredicate(format: "(group & %d) != 0", groupFilter))
         }
         if let filterPredicate = shelfFilter.predicate {
             predicates.append(filterPredicate)
@@ -253,7 +253,8 @@ final class BookshelfViewModel: ObservableObject {
     }
     
     func updateGroup(for book: Book, group: Int32) {
-        book.group = Int64(group)
+        // 位掩码置位，不覆盖多组归属
+        book.group |= Int64(group)
         try? CoreDataStack.shared.save()
     }
 }
