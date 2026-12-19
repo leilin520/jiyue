@@ -108,6 +108,14 @@ jobs:
           echo "--- app Info.plist ---"
           plutil -p "$APP/Info.plist"
           plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw "$APP/Info.plist" || { echo "CFBundleIcons missing in built Info.plist"; exit 1; }
+          # ATS 校验：http 书源靠这三键放行，xcodegen/GENERATE_INFOPLIST_FILE
+          # 曾把它们丢掉导致真机 ATS 拦截；构建产物里缺任一键直接失败，
+          # 不再把坏 IPA 发出去。
+          for ATS_KEY in NSAllowsArbitraryLoads NSAllowsArbitraryLoadsInWebContent NSAllowsLocalNetworking; do
+            ATS_VALUE=$(plutil -extract "NSAppTransportSecurity.$ATS_KEY" raw "$APP/Info.plist" 2>/dev/null || echo "missing")
+            echo "ATS $ATS_KEY = $ATS_VALUE"
+            test "$ATS_VALUE" = "true" || { echo "ATS key $ATS_KEY missing/not true in built Info.plist"; exit 1; }
+          done
           ls "$APP" | grep -i "AppIcon\|Assets.car" || { echo "no icon files in .app"; exit 1; }
           rm -rf Payload Jiyue.ipa
           mkdir Payload
