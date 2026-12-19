@@ -126,11 +126,13 @@ struct SearchResultView: View {
                     Task {
                         defer { openingResultId = nil }
                         do {
-                            selectedBook = try await viewModel.addToBookshelf(result: result)
+                            // 点开只进详情、不入架：新书建为仅阅读记录，
+                            // 详情页点「加入书架」才入架
+                            selectedBook = try await viewModel.prepareBookForDetail(result: result)
                             selectedAlternates = book.results
                             navigatingToBookDetail = true
                         } catch {
-                            viewModel.errorMessage = "加入书架失败：\(error.localizedDescription)"
+                            viewModel.errorMessage = "打开书籍失败：\(error.localizedDescription)"
                         }
                     }
                 } label: {

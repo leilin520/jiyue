@@ -21,6 +21,11 @@ final class BookshelfViewModel: ObservableObject {
     @Published var viewMode: ViewMode = .grid
     @Published var groupFilter: Int32 = 0
     @Published var sortBy: SortBy = .lastRead
+    /// 书架顶部分组行当前选中类（全部/在读/未读/已读完/本地）
+    @Published private(set) var shelfFilter: ShelfFilter = .all
+    /// 五类各自的全库计数（CoreData count 查询，不受分页 50 本
+    /// 影响）；init 同步算好，冷启动首帧分组行数字即最终值。
+    @Published private(set) var filterCounts: [ShelfFilter: Int] = [:]
 
     /// init 同步首载是否成功；成功后视图 .task 不再重复异步加载，
     /// 避免首帧后 isLoading 翻转、书格多一个转圈格子再消失。
@@ -43,6 +48,50 @@ final class BookshelfViewModel: ObservableObject {
         case author = 2
         case update = 3
     }
+
+    /// 分组行五类。口径与封面角标共用 Book.readProgress
+    /// （durChapterIndex / totalChapterNum）：未读 = 进度 0
+    /// （含总章数未知 0），在读 = 0 < 进度 < 100%，已读完 =
+    /// 进度 ≥ 100%（模型无单独「读完标记」字段，最后一章在读
+    /// 仍属在读）；本地 = origin == "local"（Book.isLocal），
+    /// 与前三类可重叠。全部 = 在读 + 未读 + 已读完。
+    enum ShelfFilter: Int, CaseIterable {
+        case all = 0
+        case reading = 1
+        case unread = 2
+        case finished = 3
+        case local = 4
+
+        var title: String {
+            switch self {
+            case .all: return "全部"
+            case .reading: return "在读"
+            case .unread: return "未读"
+            case .finished: return "已读完"
+            case .local: return "本地"
+            }
+        }
+
+        /// CoreData 谓词；属性间比较（durChapterIndex 与
+        /// totalChapterNum）直写属性名，SQLite 层直接比列。
+        var predicate: NSPredicate? {
+            switch self {
+            case .all:
+                return nil
+            case .reading:
+                return NSPredicate(
+                    format: "durChapterIndex > 0 AND durChapterIndex < totalChapterNum")
+            case .unread:
+                return NSPredicate(
+                    format: "durChapterIndex <= 0 OR totalChapterNum <= 0")
+            case .finished:
+                return NSPredicate(
+                    format: "totalChapterNum > 0 AND durChapterIndex >= totalChapterNum")
+            case .local:
+                return NSPredicate(format: "origin == %@", "local")
+            }
+        }
+    }
     
     private var loadTask: Task<Void, Never>?
 
@@ -59,6 +108,7 @@ final class BookshelfViewModel: ObservableObject {
             forKey: JiyuePrefs.shelfSort)) ?? .lastRead
         viewMode = UserDefaults.standard.string(
             forKey: JiyuePrefs.shelfLayout) == "list" ? .list : .grid
+        refreshFilterCounts()
         if let firstPage = try? fetchBooksSync(page: 0, size: pageSize) {
             books = firstPage
             hasMore = firstPage.count == pageSize
@@ -75,6 +125,7 @@ final class BookshelfViewModel: ObservableObject {
         isLoading = true
         currentPage = 0
 
+        refreshFilterCounts()
         do {
             let firstPage = try fetchBooksSync(page: 0, size: pageSize)
             print("📚 loadBooks: 获取到 \(firstPage.count) 本书")
@@ -95,6 +146,32 @@ final class BookshelfViewModel: ObservableObject {
     func forceReload() async {
         print("🔄 forceReload: 强制刷新书架")
         await loadBooks()
+    }
+
+    /// 点选分组行：切类后从第一页按新谓词重查（分页重置）。
+    func setShelfFilter(_ filter: ShelfFilter) async {
+        guard filter != shelfFilter else { return }
+        shelfFilter = filter
+        await loadBooks()
+    }
+
+    /// 五类全库计数。count(for:) 只数行不取对象，296 本量级
+    /// 同步跑也无感；失败的那类记 0，不让分组行崩。
+    func refreshFilterCounts() {
+        let context = CoreDataStack.shared.viewContext
+        var counts: [ShelfFilter: Int] = [:]
+        for filter in ShelfFilter.allCases {
+            let request: NSFetchRequest<Book> = Book.fetchRequest()
+            // 只数书架里的书，仅阅读记录的不进分组计数
+            let shelfOnly = NSPredicate(format: "isHistoryOnly == NO")
+            request.predicate = filter.predicate.map {
+                NSCompoundPredicate(andPredicateWithSubpredicates: [shelfOnly, $0])
+            } ?? shelfOnly
+            counts[filter] = (try? context.count(for: request)) ?? 0
+        }
+        if counts != filterCounts {
+            filterCounts = counts
+        }
     }
 
     func loadMoreBooks() async {
@@ -125,8 +202,19 @@ final class BookshelfViewModel: ObservableObject {
         request.fetchLimit = size
         request.fetchOffset = page * size
 
+        // 仅阅读记录的书不进书架
+        var predicates: [NSPredicate] = [
+            NSPredicate(format: "isHistoryOnly == NO")
+        ]
         if groupFilter != 0 {
-            request.predicate = NSPredicate(format: "group == %d", groupFilter)
+            predicates.append(NSPredicate(format: "group == %d", groupFilter))
+        }
+        if let filterPredicate = shelfFilter.predicate {
+            predicates.append(filterPredicate)
+        }
+        if !predicates.isEmpty {
+            request.predicate = NSCompoundPredicate(
+                andPredicateWithSubpredicates: predicates)
         }
 
         switch sortBy {
@@ -150,6 +238,7 @@ final class BookshelfViewModel: ObservableObject {
     func removeBook(_ book: Book) {
         CoreDataStack.shared.viewContext.delete(book)
         try? CoreDataStack.shared.save()
+        refreshFilterCounts()
     }
     
     func updateGroup(for book: Book, group: Int32) {

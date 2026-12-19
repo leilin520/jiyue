@@ -22,8 +22,13 @@ struct PagedReaderView: View {
     /// 设备安全区边距，由 ReaderView 把它的 geometry.safeAreaInsets
     /// 传进来，页眉/页脚据此推出安全区贴屏幕边缘。
     var safeAreaInsets: EdgeInsets = EdgeInsets()
+    /// 状态栏此刻是否显示（ReaderView 的菜单显隐 showUI 与状态栏同步）；
+    /// 页眉/页脚选「状态栏显示时隐藏」时据此显隐。占位不随它变，不重新分页。
+    var statusBarVisible: Bool = false
     let onTap: () -> Void
 
+    @State private var batteryLevel: Float = -1
+    @State private var batteryState: UIDevice.BatteryState = .unknown
     @State private var pages: [NSAttributedString] = []
     @State private var fullText: NSAttributedString?
     @State private var containerSize: CGSize = .zero
@@ -53,8 +58,25 @@ struct PagedReaderView: View {
             : Color(UIColor(readerHex: layout.effectiveBackgroundHex) ?? .white)
     }
 
-    private var chromeTextColor: Color {
+    /// 跟随内容时的页眉页脚色（正文色 60%）
+    private var contentChromeColor: Color {
         Color(UIColor(readerHex: layout.effectiveTextHex) ?? .black).opacity(0.6)
+    }
+
+    /// 页眉页脚文字色：跟随内容 / 自定义
+    private var chromeTextColor: Color {
+        if layout.headerFooterTextColorCustom {
+            return Color(UIColor(readerHex: layout.headerFooterTextColorHex) ?? .gray)
+        }
+        return contentChromeColor
+    }
+
+    /// 分隔线颜色：默认（随正文色淡化）/ 自定义
+    private var separatorColor: Color {
+        if layout.headerFooterSeparatorColorCustom {
+            return Color(UIColor(readerHex: layout.headerFooterSeparatorColorHex) ?? .gray)
+        }
+        return contentChromeColor.opacity(0.4)
     }
 
     var body: some View {
@@ -107,22 +129,28 @@ struct PagedReaderView: View {
 
                 // 页眉/页脚是覆盖层：按边距定位到屏幕边缘，不参与
                 // 正文区布局；整层不拦截触摸，翻页点按/手势照常落到正文。
-                if layout.isHeaderVisible {
-                    headerBar
-                        .frame(height: barHeight)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity,
-                               alignment: .top)
-                        .offset(y: headerMargin - safeAreaInsets.top)
-                        .allowsHitTesting(false)
+                // 时间分钟级刷新：TimelineView 每 30 秒重画页眉/页脚
+                // （只重画这两行文字，不触碰分页）；电量靠通知刷新。
+                if layout.headerVisible(statusBarVisible: statusBarVisible) {
+                    TimelineView(.periodic(from: Date(), by: 30)) { context in
+                        headerBar(date: context.date)
+                    }
+                    .frame(height: barHeight)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .top)
+                    .offset(y: headerMargin - safeAreaInsets.top)
+                    .allowsHitTesting(false)
                 }
 
-                if layout.isFooterVisible {
-                    footerBar
-                        .frame(height: barHeight)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity,
-                               alignment: .bottom)
-                        .offset(y: safeAreaInsets.bottom - footerMargin)
-                        .allowsHitTesting(false)
+                if layout.footerVisible(statusBarVisible: statusBarVisible) {
+                    TimelineView(.periodic(from: Date(), by: 30)) { context in
+                        footerBar(date: context.date)
+                    }
+                    .frame(height: barHeight)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .bottom)
+                    .offset(y: safeAreaInsets.bottom - footerMargin)
+                    .allowsHitTesting(false)
                 }
             }
             .background(pageBackgroundColor.ignoresSafeArea())
@@ -130,6 +158,15 @@ struct PagedReaderView: View {
                 containerSize = pageArea
                 syncViewModelFromLayout()
                 splitPages()
+                refreshBattery()
+            }
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIDevice.batteryLevelDidChangeNotification)) { _ in
+                refreshBattery()
+            }
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIDevice.batteryStateDidChangeNotification)) { _ in
+                refreshBattery()
             }
             .onChange(of: pageArea) { newSize in
                 containerSize = newSize
@@ -176,21 +213,13 @@ struct PagedReaderView: View {
     // MARK: - 页眉 / 页脚
 
     /// 页眉栏本体（文字 21 + 分隔线 1 = 22 高）；上边距由 body 里
-    /// 覆盖层的 offset 定位，不再在栏内占位。
-    private var headerBar: some View {
+    /// 覆盖层的 offset 定位，不再在栏内占位。左/中/右三格各占三分之一，
+    /// 格内分别靠左/居中/靠右，长内容截断不挤邻格。
+    private func headerBar(date: Date) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                if layout.headerAlignment == .center { Spacer() }
-                Text(viewModel.currentChapter?.title ?? viewModel.currentBook?.name ?? "")
-                    .font(.caption)
-                    .foregroundColor(chromeTextColor)
-                    .lineLimit(1)
-                Spacer()
-            }
-            .padding(.horizontal, CGFloat(max(layout.marginLeft, layout.marginRight)))
-            .frame(height: 21)
+            barCells(date: date) { layout.headerContent(at: $0) }
             if layout.showHeaderFooterSeparator {
-                Divider().background(chromeTextColor.opacity(0.4))
+                Divider().background(separatorColor)
             } else {
                 Color.clear.frame(height: 1)
             }
@@ -199,36 +228,167 @@ struct PagedReaderView: View {
 
     /// 页脚栏本体（分隔线 1 + 文字 21 = 22 高）；下边距由 body 里
     /// 覆盖层的 offset 定位，不再在栏内占位。
-    private var footerBar: some View {
+    private func footerBar(date: Date) -> some View {
         VStack(spacing: 0) {
             if layout.showHeaderFooterSeparator {
-                Divider().background(chromeTextColor.opacity(0.4))
+                Divider().background(separatorColor)
             } else {
                 Color.clear.frame(height: 1)
             }
-            HStack(spacing: 0) {
-                if layout.effectiveFooterAlignment == .center { Spacer() }
-                Text(footerText)
-                    .font(.caption)
-                    .foregroundColor(chromeTextColor)
-                    .lineLimit(1)
-                Spacer()
-            }
-            .padding(.horizontal, CGFloat(max(layout.marginLeft, layout.marginRight)))
-            .frame(height: 21)
+            barCells(date: date) { layout.footerContent(at: $0) }
         }
     }
 
-    private var footerText: String {
+    private func barCells(date: Date,
+                          content: (ReaderBarPosition) -> ReaderBarContent) -> some View {
+        HStack(spacing: 8) {
+            barCell(content(.left), date: date)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            barCell(content(.center), date: date)
+                .frame(maxWidth: .infinity, alignment: .center)
+            barCell(content(.right), date: date)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .padding(.horizontal, CGFloat(max(layout.marginLeft, layout.marginRight)))
+        .frame(height: 21)
+    }
+
+    /// 单格渲染：电量类带电池图标，其余纯文字
+    @ViewBuilder
+    private func barCell(_ content: ReaderBarContent, date: Date) -> some View {
+        switch content {
+        case .none:
+            Text("")
+                .font(.caption)
+        case .battery:
+            Image(systemName: batteryIconName)
+                .font(.caption)
+                .foregroundColor(chromeTextColor)
+        case .timeAndBattery:
+            HStack(spacing: 3) {
+                Text(timeText(date))
+                Image(systemName: batteryIconName)
+            }
+            .font(.caption)
+            .foregroundColor(chromeTextColor)
+            .lineLimit(1)
+        default:
+            Text(barText(content, date: date))
+                .font(.caption)
+                .foregroundColor(chromeTextColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    private func barText(_ content: ReaderBarContent, date: Date) -> String {
+        switch content {
+        case .none, .battery, .timeAndBattery:
+            return ""
+        case .bookName:
+            return viewModel.currentBook?.name ?? ""
+        case .chapterTitle:
+            let title = viewModel.currentChapter?.title ?? ""
+            return title.isEmpty ? (viewModel.currentBook?.name ?? "") : title
+        case .time:
+            return timeText(date)
+        case .batteryPercent:
+            return batteryPercentText
+        case .page:
+            return pageText
+        case .progressPercent:
+            return progressPercentText
+        case .chapterProgress:
+            return chapterProgressText
+        case .pageAndProgress:
+            let page = pageText
+            let progress = progressPercentText
+            if page.isEmpty { return progress }
+            if progress.isEmpty { return page }
+            return "\(page) · \(progress)"
+        case .timeAndBatteryPercent:
+            return "\(timeText(date)) \(batteryPercentText)"
+        }
+    }
+
+    private static let barTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    private func timeText(_ date: Date) -> String {
+        Self.barTimeFormatter.string(from: date)
+    }
+
+    // MARK: 电量（UIDevice，开启 batteryMonitoring 后读 level）
+
+    private func refreshBattery() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        batteryLevel = UIDevice.current.batteryLevel
+        batteryState = UIDevice.current.batteryState
+    }
+
+    private var batteryPercentText: String {
+        guard batteryLevel >= 0 else { return "--%" }
+        return "\(Int((batteryLevel * 100).rounded()))%"
+    }
+
+    private var batteryIconName: String {
+        if batteryState == .charging || batteryState == .full {
+            return "battery.100.bolt"
+        }
+        guard batteryLevel >= 0 else { return "battery.0" }
+        switch batteryLevel {
+        case ..<0.125: return "battery.0"
+        case ..<0.375: return "battery.25"
+        case ..<0.625: return "battery.50"
+        case ..<0.875: return "battery.75"
+        default: return "battery.100"
+        }
+    }
+
+    // MARK: 页数 / 进度（按当前页与当前章）
+
+    /// 页数 x/y：本章当前页/总页；连续滚动无页概念，退回旧版「第x/y章」
+    private var pageText: String {
         if layout.pageMode == .scroll {
             return viewModel.totalChapters > 0
                 ? "第\(viewModel.currentChapterIndex + 1)/\(viewModel.totalChapters)章"
                 : ""
         }
         guard !pages.isEmpty else { return "" }
-        let page = min(viewModel.currentPageIndex + 1, pages.count)
-        let percent = Int((Double(page) / Double(pages.count) * 100).rounded())
-        return "\(page) / \(pages.count) · \(percent)%"
+        let page = min(max(viewModel.currentPageIndex + 1, 1), pages.count)
+        return "\(page)/\(pages.count)"
+    }
+
+    /// 章节进度 xx/yyy：当前章/总章数
+    private var chapterProgressText: String {
+        guard viewModel.totalChapters > 0 else { return "" }
+        return "\(viewModel.currentChapterIndex + 1)/\(viewModel.totalChapters)"
+    }
+
+    /// 全书进度（安卓 TOTAL_PROGRESS）：（已读章数 + 本章页进度）/ 总章数；
+    /// 总章数未知时退回本章页进度。滚动模式本章页进度按 0 计。
+    private var progressPercentText: String {
+        let pageFraction: Double
+        if layout.pageMode == .scroll || pages.isEmpty {
+            pageFraction = 0
+        } else {
+            let page = min(max(viewModel.currentPageIndex + 1, 1), pages.count)
+            pageFraction = Double(page) / Double(pages.count)
+        }
+        let fraction: Double
+        if viewModel.totalChapters > 0 {
+            fraction = (Double(viewModel.currentChapterIndex) + pageFraction)
+                / Double(viewModel.totalChapters)
+        } else {
+            fraction = pageFraction
+        }
+        let clamped = min(max(fraction, 0), 1)
+        if clamped >= 1 { return "100%" }
+        return String(format: "%.1f%%", clamped * 100)
     }
 
     // MARK: - 阅读模式切换

@@ -32,12 +32,20 @@ final class SearchViewModel: ObservableObject {
     /// 开关持久化，下次打开搜索保持。
     @Published var preciseSearch: Bool =
         UserDefaults.standard.bool(forKey: "jiyue_precise_search") {
-        didSet { UserDefaults.standard.set(preciseSearch, forKey: "jiyue_precise_search") }
+        didSet {
+            UserDefaults.standard.set(preciseSearch, forKey: "jiyue_precise_search")
+            recomputeAggregation()
+        }
     }
+    /// 聚合展示列表（存储型）：只在原始结果变化时节流重算，
+    /// 视图每帧直接读。旧版是计算属性，每帧全量分组+排序、
+    /// 比较器里反复规范化，结果上万时界面假死。
+    @Published private(set) var aggregatedResults: [AggregatedBook] = []
     /// 最近一次搜索的关键词（聚合排序/精准匹配用）
     private(set) var lastKeyword = ""
 
     private var searchTask: Task<Void, Never>?
+    private var aggregationTask: Task<Void, Never>?
     private var generation = 0
 
     private let maxConcurrent = 16
@@ -78,24 +86,26 @@ final class SearchViewModel: ObservableObject {
 
     /// 按书聚合：同书名+同作者（规范化后）的多源结果合并一条，
     /// representative 是展示/点开用的代表源，results 是全部源
-    /// （详情页换源列表就是它）。
+    /// （详情页换源列表就是它）。representative/sourceCount/
+    /// displayKind/exactMatch 全部在聚合时预计算存好，排序与
+    /// 视图只读字段，不再反复扫描/规范化。
     struct AggregatedBook: Identifiable {
         var key: String
         var results: [SearchResult]
         var firstIndex: Int
-        var id: String { key }
-        /// 代表源：优先有封面、其次有简介的
-        var representative: SearchResult {
-            results.first { !($0.coverUrl ?? "").isEmpty }
-                ?? results.first { !($0.intro ?? "").isEmpty }
-                ?? results[0]
-        }
+        /// 代表源：优先有封面、其次有简介的（聚合时定）
+        var representative: SearchResult
         /// 有这本书的源数量（按源去重，同一源多条只算一个）
-        var sourceCount: Int { Set(results.map(\.sourceId)).count }
-        var displayKind: String? {
-            results.compactMap(\.kind).first { !$0.isEmpty }
-        }
+        var sourceCount: Int
+        var displayKind: String?
+        /// 书名或作者与关键词规范化后精确相等
+        var exactMatch: Bool
+        var id: String { key }
     }
+
+    /// 规范化要剔除的字符集（静态一份，不再每次现拼）
+    private static let normalizedDropSet = CharacterSet.whitespacesAndNewlines
+        .union(.punctuationCharacters).union(.symbols)
 
     /// 规范化书名/作者用于聚合与精准匹配：去空白标点、去《》、
     /// 作者去「作者：」前缀与「著」后缀、统一小写。
@@ -108,46 +118,70 @@ final class SearchViewModel: ObservableObject {
             }
             if s.hasSuffix("著") { s = String(s.dropLast()) }
         }
-        let drop = CharacterSet.whitespacesAndNewlines
-            .union(.punctuationCharacters).union(.symbols)
-        return String(s.unicodeScalars.filter { !drop.contains($0) }).lowercased()
+        return String(s.unicodeScalars.filter {
+            !normalizedDropSet.contains($0)
+        }).lowercased()
     }
 
-    /// 聚合后的展示列表：精准匹配排最前，其次源多的在前，
+    /// 原始结果增量到达时节流重算聚合：120ms 内多次到达合并成
+    /// 一次（首个调度生效，后到的不再顺延，免得持续到达时一直
+    /// 不刷新）。搜索结束/停止/切精准开关走 recomputeAggregation
+    /// 立即重算，保证计数与列表一致。
+    private func scheduleAggregation() {
+        guard aggregationTask == nil else { return }
+        aggregationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.aggregationTask = nil
+            self.recomputeAggregation()
+        }
+    }
+
+    /// 全量重算聚合展示列表：精准匹配排最前，其次源多的在前，
     /// 再按首次出现顺序。精准模式只留书名/作者精确等于关键词的。
-    var aggregatedResults: [AggregatedBook] {
+    /// exact/sourceCount/代表源在此预计算，排序比较器只读字段。
+    private func recomputeAggregation() {
+        aggregationTask?.cancel()
+        aggregationTask = nil
+        let keyword = Self.normalized(lastKeyword)
         var order: [String] = []
         var groups: [String: AggregatedBook] = [:]
+        var seenIds: Set<String> = []
         for (index, result) in searchResults.enumerated() {
+            guard seenIds.insert(result.id).inserted else { continue }
             let name = Self.normalized(result.name)
             guard !name.isEmpty else { continue }
             let author = Self.normalized(result.author, isAuthor: true)
             let key = name + "|" + author
             if var group = groups[key] {
-                if !group.results.contains(where: { $0.id == result.id }) {
-                    group.results.append(result)
-                    groups[key] = group
-                }
+                group.results.append(result)
+                groups[key] = group
             } else {
                 order.append(key)
-                groups[key] = AggregatedBook(key: key, results: [result],
-                                             firstIndex: index)
+                groups[key] = AggregatedBook(
+                    key: key, results: [result], firstIndex: index,
+                    representative: result, sourceCount: 1,
+                    displayKind: nil,
+                    exactMatch: !keyword.isEmpty
+                        && (name == keyword || author == keyword))
             }
         }
-        let keyword = Self.normalized(lastKeyword)
-        func isExact(_ book: AggregatedBook) -> Bool {
-            guard !keyword.isEmpty else { return false }
-            let rep = book.representative
-            return Self.normalized(rep.name) == keyword
-                || Self.normalized(rep.author, isAuthor: true) == keyword
+        var books: [AggregatedBook] = []
+        books.reserveCapacity(order.count)
+        for key in order {
+            guard var book = groups[key] else { continue }
+            if preciseSearch && !book.exactMatch { continue }
+            book.representative =
+                book.results.first { !($0.coverUrl ?? "").isEmpty }
+                ?? book.results.first { !($0.intro ?? "").isEmpty }
+                ?? book.results[0]
+            book.sourceCount = Set(book.results.map(\.sourceId)).count
+            book.displayKind = book.results.compactMap(\.kind)
+                .first { !$0.isEmpty }
+            books.append(book)
         }
-        var books = order.compactMap { groups[$0] }
-        if preciseSearch {
-            books = books.filter(isExact)
-        }
-        return books.sorted {
-            let exact0 = isExact($0), exact1 = isExact($1)
-            if exact0 != exact1 { return exact0 }
+        aggregatedResults = books.sorted {
+            if $0.exactMatch != $1.exactMatch { return $0.exactMatch }
             if $0.sourceCount != $1.sourceCount {
                 return $0.sourceCount > $1.sourceCount
             }
@@ -168,6 +202,7 @@ final class SearchViewModel: ObservableObject {
         cancelSearch(clearResults: false)
         guard !key.isEmpty else {
             searchResults = []
+            aggregatedResults = []
             hasSearched = false
             statusMessage = nil
             return
@@ -188,6 +223,7 @@ final class SearchViewModel: ObservableObject {
         let gen = generation
         lastKeyword = key
         searchResults = []
+        aggregatedResults = []
         errorMessage = nil
         statusMessage = nil
         hasSearched = true
@@ -234,6 +270,7 @@ final class SearchViewModel: ObservableObject {
                         let fresh = results.filter { seenIds.insert($0.id).inserted }
                         if !fresh.isEmpty {
                             self.searchResults.append(contentsOf: fresh)
+                            self.scheduleAggregation()
                         }
                     case .failed:
                         failed += 1
@@ -254,6 +291,8 @@ final class SearchViewModel: ObservableObject {
             guard let self, gen == self.generation else { return }
             self.isSearching = false
             self.searchTask = nil
+            // 结束时立即重算，下面的计数与列表对齐（不等节流）
+            self.recomputeAggregation()
             let checked = self.completedCount
             if deadlineHit {
                 self.statusMessage =
@@ -319,18 +358,28 @@ final class SearchViewModel: ObservableObject {
         searchTask = nil
         isSearching = false
         if clearResults {
+            aggregationTask?.cancel()
+            aggregationTask = nil
             searchResults = []
+            aggregatedResults = []
             completedCount = 0
             totalCount = 0
             statusMessage = nil
             errorMessage = nil
             hasSearched = false
+        } else if aggregationTask != nil {
+            // 停止但保留结果且有待节流的重算：立即重算，
+            // 状态文案的计数才准（无待办时聚合本就是最新的）
+            recomputeAggregation()
         }
     }
 
-    // MARK: - 添加到书架
+    // MARK: - 点开详情（不入架）
 
-    func addToBookshelf(result: SearchResult) async throws -> Book {
+    /// 点搜索结果进详情：已有书直接用（在架/仅阅读记录状态不动）；
+    /// 没有则建「仅阅读记录」书（isHistoryOnly，不进书架），
+    /// 详情页点「加入书架」才正式入架。与发现页 bookForDetail 一致。
+    func prepareBookForDetail(result: SearchResult) async throws -> Book {
         let context = CoreDataStack.shared.viewContext
 
         if let existing = findBook(bookUrl: result.bookUrl, origin: result.sourceUrl, in: context) {
@@ -345,6 +394,8 @@ final class SearchViewModel: ObservableObject {
         }
 
         let book = Book.create(in: context)
+        book.isHistoryOnly = true
+        book.durChapterTime = 0
         book.name = result.name
         book.author = result.author
         book.coverUrl = result.coverUrl

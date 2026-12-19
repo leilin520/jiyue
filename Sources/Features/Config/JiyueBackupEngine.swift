@@ -109,7 +109,11 @@ enum JiyueBackupEngine {
     static func count<T: NSManagedObject>(_ request: NSFetchRequest<T>) -> Int {
         (try? context.count(for: request)) ?? 0
     }
-    static var bookCount: Int { count(Book.fetchRequest()) }
+    static var bookCount: Int {
+        let request = Book.fetchRequest()
+        request.predicate = NSPredicate(format: "isHistoryOnly == NO")
+        return count(request)
+    }
     static var sourceCount: Int { count(BookSource.fetchRequest()) }
     static var ruleCount: Int { count(ReplaceRule.fetchRequest()) }
     static var cookieCount: Int { count(Cookie.fetchRequest()) }
@@ -193,7 +197,10 @@ enum JiyueBackupEngine {
         func json(_ object: Any) throws -> Data {
             try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         }
-        let books = (try? context.fetch(Book.fetchRequest())) ?? []
+        // 安卓备份只导出书架里的书，仅阅读记录的不进 bookshelf.json
+        let bookRequest = Book.fetchRequest()
+        bookRequest.predicate = NSPredicate(format: "isHistoryOnly == NO")
+        let books = (try? context.fetch(bookRequest)) ?? []
         let sources = (try? context.fetch(BookSource.fetchRequest())) ?? []
         let rules = (try? context.fetch(ReplaceRule.fetchRequest())) ?? []
         let bookmarks = (try? context.fetch(Bookmark.fetchRequest())) ?? []

@@ -503,23 +503,82 @@ struct ReaderHeaderFooterSection: View {
 
     private var layout: ReadLayoutConfig { store.config }
 
+    private var textColorBinding: Binding<Color> {
+        Binding(
+            get: { Color(hex: layout.headerFooterTextColorHex) ?? .gray },
+            set: { color in
+                store.update {
+                    $0.headerFooterTextColorHex = UIColor(color).readerHexString
+                    $0.headerFooterTextColorCustom = true
+                }
+            })
+    }
+
+    private var separatorColorBinding: Binding<Color> {
+        Binding(
+            get: { Color(hex: layout.headerFooterSeparatorColorHex) ?? .gray },
+            set: { color in
+                store.update {
+                    $0.headerFooterSeparatorColorHex = UIColor(color).readerHexString
+                    $0.headerFooterSeparatorColorCustom = true
+                }
+            })
+    }
+
     var body: some View {
         Section("页眉页脚") {
-            SegmentedRow(title: "页眉位置",
-                         selection: store.binding(\.headerAlignment),
-                         options: ReaderBarAlignment.allCases.map { ($0, $0.displayName) })
-            SegmentedRow(title: "页脚位置",
-                         selection: store.binding(\.footerAlignment),
-                         options: ReaderBarAlignment.allCases.map { ($0, $0.displayName) })
-                .disabled(layout.headerFooterSharedLayout)
-                .opacity(layout.headerFooterSharedLayout ? 0.4 : 1)
+            BarVisibilityPickerRow(title: "页眉显示",
+                                   selection: store.binding(\.headerVisibility))
+            Group {
+                BarContentPickerRow(title: "页眉左",
+                                    selection: store.binding(\.headerLeftContent))
+                BarContentPickerRow(title: "页眉中",
+                                    selection: store.binding(\.headerCenterContent))
+                BarContentPickerRow(title: "页眉右",
+                                    selection: store.binding(\.headerRightContent))
+            }
+            .disabled(layout.headerVisibility == .hide)
+            .opacity(layout.headerVisibility == .hide ? 0.4 : 1)
+
+            BarVisibilityPickerRow(title: "页脚显示",
+                                   selection: store.binding(\.footerVisibility))
+            Group {
+                BarContentPickerRow(title: "页脚左",
+                                    selection: store.binding(\.footerLeftContent))
+                BarContentPickerRow(title: "页脚中",
+                                    selection: store.binding(\.footerCenterContent))
+                BarContentPickerRow(title: "页脚右",
+                                    selection: store.binding(\.footerRightContent))
+            }
+            .disabled(layout.footerVisibility == .hide
+                      || layout.headerFooterSharedLayout)
+            .opacity(layout.footerVisibility == .hide
+                     || layout.headerFooterSharedLayout ? 0.4 : 1)
+
             Toggle("共享布局", isOn: store.binding(\.headerFooterSharedLayout))
-            Text("共享布局开启时，页脚位置跟随页眉。页眉显示章节名，页脚显示页码与进度。")
+            Text("共享布局开启时，页脚左/中/右三格跟随页眉三格（页脚自己的设置保留，关掉后恢复）。「状态栏显示时隐藏」：点按唤出菜单、状态栏出现时页眉/页脚隐藏，菜单收起后恢复，不重新分页。进度(%)为全书进度（按章节与当前页估算），页数是本章页码，章节进度是当前章/总章数。")
                 .font(.caption)
                 .foregroundColor(.secondary)
-            Toggle("显示页眉", isOn: store.binding(\.showHeader))
-            Toggle("显示页脚", isOn: store.binding(\.showFooter))
+
+            SegmentedRow(title: "文字颜色",
+                         selection: store.binding(\.headerFooterTextColorCustom),
+                         options: [(false, "跟随内容"), (true, "自定义")])
+            if layout.headerFooterTextColorCustom {
+                ColorPicker("页眉页脚文字颜色",
+                            selection: textColorBinding, supportsOpacity: false)
+            }
             Toggle("分隔线", isOn: store.binding(\.showHeaderFooterSeparator))
+            SegmentedRow(title: "分隔线颜色",
+                         selection: store.binding(\.headerFooterSeparatorColorCustom),
+                         options: [(false, "默认"), (true, "自定义")])
+                .disabled(!layout.showHeaderFooterSeparator)
+                .opacity(layout.showHeaderFooterSeparator ? 1 : 0.4)
+            if layout.headerFooterSeparatorColorCustom
+                && layout.showHeaderFooterSeparator {
+                ColorPicker("分隔线颜色",
+                            selection: separatorColorBinding, supportsOpacity: false)
+            }
+
             LayoutSliderRow(title: "页眉上边距",
                             value: store.binding(\.headerTopMargin),
                             range: 0...40, step: 2,
@@ -535,6 +594,46 @@ struct ReaderHeaderFooterSection: View {
             Text("边距从屏幕边缘量起，0 为页眉贴顶、页脚贴底，调大才向内移。")
                 .font(.caption)
                 .foregroundColor(.secondary)
+        }
+    }
+}
+
+/// 页眉/页脚单格内容选择行（菜单式，12 个选项）
+struct BarContentPickerRow: View {
+    let title: String
+    @Binding var selection: ReaderBarContent
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title)
+            Spacer()
+            Picker(title, selection: $selection) {
+                ForEach(ReaderBarContent.allCases) { content in
+                    Text(content.displayName).tag(content)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+        }
+    }
+}
+
+/// 页眉/页脚显示方式选择行（显示 / 隐藏 / 状态栏显示时隐藏）
+struct BarVisibilityPickerRow: View {
+    let title: String
+    @Binding var selection: ReaderBarVisibility
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title)
+            Spacer()
+            Picker(title, selection: $selection) {
+                ForEach(ReaderBarVisibility.allCases) { visibility in
+                    Text(visibility.displayName).tag(visibility)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
         }
     }
 }

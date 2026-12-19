@@ -46,7 +46,8 @@ struct ReaderView: View {
                 // 安全区边距传给 PagedReaderView：页眉/页脚边距从屏幕
                 // 物理边缘量起，要靠它把页眉/页脚推出安全区贴边。
                 PagedReaderView(viewModel: viewModel,
-                                safeAreaInsets: geometry.safeAreaInsets) {
+                                safeAreaInsets: geometry.safeAreaInsets,
+                                statusBarVisible: showUI) {
                     autoPageTurnManager.handleTouch()
                     withAnimation { showUI.toggle() }
                 }
@@ -434,22 +435,38 @@ struct ReaderView: View {
         min(max(0, Int(sliderChapter.rounded())), max(0, viewModel.totalChapters - 1))
     }
 
+    /// 底栏章节行：章节数与章节名同行相邻，如「第1/1,140章 第一章 …」
+    /// （拖动滑杆时显示目标章）。章数带千分位。
+    private var bottomChapterLine: String {
+        let index = isScrubbing ? scrubTargetIndex : viewModel.currentChapterIndex
+        let title = isScrubbing
+            ? (viewModel.chapters.indices.contains(scrubTargetIndex)
+               ? viewModel.chapters[scrubTargetIndex].title : "")
+            : (viewModel.currentChapter?.title ?? "")
+        let count = "第\(Self.groupedNumber(index + 1))/\(Self.groupedNumber(viewModel.totalChapters))章"
+        return title.isEmpty ? count : "\(count) \(title)"
+    }
+
+    private static let groupedFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter
+    }()
+
+    private static func groupedNumber(_ value: Int) -> String {
+        groupedFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
     private var bottomBar: some View {
         VStack(spacing: 0) {
             VStack(spacing: 8) {
-                HStack {
-                    Text("第\((isScrubbing ? scrubTargetIndex : viewModel.currentChapterIndex) + 1)/\(viewModel.totalChapters)章")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    Text(isScrubbing
-                         ? (viewModel.chapters.indices.contains(scrubTargetIndex)
-                            ? viewModel.chapters[scrubTargetIndex].title : "")
-                         : (viewModel.currentChapter?.title ?? ""))
-                        .font(.caption)
-                        .foregroundColor(isScrubbing ? .accentColor : .secondary)
-                        .lineLimit(1)
-                }
+                Text(bottomChapterLine)
+                    .font(.caption)
+                    .foregroundColor(isScrubbing ? .accentColor : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack(spacing: 12) {
                     Button("上一章") {

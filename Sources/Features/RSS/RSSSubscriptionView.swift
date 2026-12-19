@@ -673,15 +673,23 @@ struct RSSSubscriptionView: View {
     }
 
     private var topBarButtons: some View {
-        HStack(spacing: 14) {
+        // 顶栏功能按钮放大到 20（显式字号压过顶栏环境字号）；
+        // 两颗按钮并排，单颗宽 28 避免挤压中间分段
+        HStack(spacing: 2) {
             Button {
                 gridMode.toggle()
             } label: {
                 Image(systemName: gridMode ? "list.bullet" : "square.grid.2x2")
+                    .font(.system(size: 20, weight: .medium))
+                    .frame(width: 28, height: 42)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel(gridMode ? "列表" : "图册")
             Button { showingImport = true } label: {
                 Image(systemName: "square.and.arrow.down")
+                    .font(.system(size: 20, weight: .medium))
+                    .frame(width: 28, height: 42)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("导入订阅源")
         }
@@ -743,20 +751,23 @@ struct RSSSubscriptionView: View {
         .scrollContentBackground(.hidden)
     }
 
+    /// 图册模式：3 列大格子，图标 80pt（旧版 56），名称在下
+    /// 最多 2 行定高，同排格子对齐。列表模式不动。
     private var gridList: some View {
         ScrollView {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3),
-                      spacing: 16) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3),
+                      spacing: 20) {
                 ForEach(filtered) { source in
                     Button {
                         open(source)
                     } label: {
-                        VStack(spacing: 6) {
-                            RssSourceIcon(source: source, size: 56)
+                        VStack(spacing: 8) {
+                            RssSourceIcon(source: source, size: 80)
                             Text(source.name)
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.system(size: 13, weight: .medium))
                                 .lineLimit(2)
                                 .multilineTextAlignment(.center)
+                                .frame(height: 34, alignment: .top)
                         }
                         .frame(maxWidth: .infinity)
                         .contentShape(Rectangle())
@@ -774,7 +785,8 @@ struct RSSSubscriptionView: View {
                     }
                 }
             }
-            .padding(12)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
         }
     }
 }
@@ -930,7 +942,10 @@ struct RssSourceIcon: View {
     private var placeholder: some View {
         ZStack {
             Color.secondary.opacity(0.12)
+            // 占位图标随格子尺寸缩放，图册 80pt 格子不再是
+            // 小图标飘在大色块中间
             Image(systemName: "antenna.radiowaves.left.and.right")
+                .font(.system(size: size * 0.42, weight: .medium))
                 .foregroundColor(.accentColor)
         }
     }

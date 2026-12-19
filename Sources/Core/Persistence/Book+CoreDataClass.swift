@@ -39,6 +39,9 @@ public class Book: NSManagedObject {
     
     // MARK: - 书架管理
     @NSManaged public var canUpdate: Bool
+    /// true = 只在阅读记录里，不进书架（搜索/发现打开详情时创建，
+    /// 点「加入书架」才置 false；存量书迁移默认 false 仍在书架）
+    @NSManaged public var isHistoryOnly: Bool
     @NSManaged public var order: Int32
     @NSManaged public var originOrder: Int32
     @NSManaged public var customTag: String?

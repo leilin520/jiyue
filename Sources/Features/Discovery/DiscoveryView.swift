@@ -439,14 +439,42 @@ final class DiscoveryViewModel: ObservableObject {
         }
     }
 
+    /// 点卡片进详情：已有书直接用；没有则建「仅阅读记录」书
+    /// （不进书架，读了进阅读记录，详情点加入书架才入架）
+    func bookForDetail(_ book: DiscoveredBook) -> Book {
+        let context = CoreDataStack.shared.viewContext
+        let request = Book.fetchRequest()
+        request.predicate = NSPredicate(format: "bookUrl == %@ AND origin == %@",
+                                        book.bookUrl, book.sourceUrl)
+        request.fetchLimit = 1
+        if let existing = try? context.fetch(request).first {
+            return existing
+        }
+        let newBook = makeBook(book, in: context)
+        newBook.isHistoryOnly = true
+        newBook.durChapterTime = 0
+        try? CoreDataStack.shared.save()
+        return newBook
+    }
+
     func addToBookshelf(_ book: DiscoveredBook) {
         let context = CoreDataStack.shared.viewContext
         let request = Book.fetchRequest()
         request.predicate = NSPredicate(format: "bookUrl == %@", book.bookUrl)
         if let existing = try? context.fetch(request), !existing.isEmpty {
+            // 已有（含仅阅读记录的）点 + 就正式入架
+            existing.forEach { $0.isHistoryOnly = false }
+            try? CoreDataStack.shared.save()
             addedBookIds.insert(book.id)
             return
         }
+        let newBook = makeBook(book, in: context)
+        try? CoreDataStack.shared.save()
+        addedBookIds.insert(book.id)
+    }
+
+    private func makeBook(_ book: DiscoveredBook,
+                          in context: NSManagedObjectContext) -> Book {
         let newBook = Book.create(in: context)
         newBook.name = book.name
         newBook.author = book.author
@@ -465,8 +493,7 @@ final class DiscoveryViewModel: ObservableObject {
         if let source = try? context.fetch(sourceRequest).first {
             newBook.source = source
         }
-        try? CoreDataStack.shared.save()
-        addedBookIds.insert(book.id)
+        return newBook
     }
 }
 
@@ -476,6 +503,7 @@ struct DiscoveryView: View {
     @StateObject private var viewModel = DiscoveryViewModel()
     @Environment(\.jiyuePageActive) private var pageActive
     @State private var showSourceGallery = false
+    @State private var detailBook: Book?
 
     var body: some View {
         ScrollView {
@@ -523,6 +551,11 @@ struct DiscoveryView: View {
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $detailBook) { book in
+            NavigationStack {
+                BookDetailView(book: book)
+            }
         }
     }
 
@@ -606,7 +639,10 @@ struct DiscoveryView: View {
                 ForEach(viewModel.books) { book in
                     DiscoveredBookCard(
                         book: book,
-                        added: viewModel.addedBookIds.contains(book.id)
+                        added: viewModel.addedBookIds.contains(book.id),
+                        onOpenDetail: {
+                            detailBook = viewModel.bookForDetail(book)
+                        }
                     ) {
                         viewModel.addToBookshelf(book)
                     }
@@ -673,6 +709,7 @@ struct CategoryTag: View {
 struct DiscoveredBookCard: View {
     let book: DiscoveredBook
     var added: Bool = false
+    var onOpenDetail: () -> Void = {}
     let onAddToBookshelf: () -> Void
 
     var body: some View {
@@ -708,6 +745,8 @@ struct DiscoveredBookCard: View {
         .padding(12)
         .background(Color(.systemBackground).opacity(0.65))
         .cornerRadius(12)
+        .contentShape(Rectangle())
+        .onTapGesture { onOpenDetail() }
     }
 }
 

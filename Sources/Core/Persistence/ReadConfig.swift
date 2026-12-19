@@ -183,6 +183,7 @@ enum ReaderTitleAlignment: String, Codable, CaseIterable, Identifiable {
 }
 
 /// 页眉/页脚位置：靠左 / 居中 / 隐藏
+/// （旧版字段，仅保留给旧存档解码迁移，新模型见 ReaderBarContent 三格）
 enum ReaderBarAlignment: String, Codable, CaseIterable, Identifiable {
     case left
     case center
@@ -196,6 +197,63 @@ enum ReaderBarAlignment: String, Codable, CaseIterable, Identifiable {
         case .hidden: return "隐藏"
         }
     }
+}
+
+/// 页眉/页脚单格内容（安卓阅读样式：左/中/右三格各自可选）
+enum ReaderBarContent: String, Codable, CaseIterable, Identifiable {
+    case none                   // 无
+    case bookName               // 书名
+    case chapterTitle           // 标题（章节名）
+    case time                   // 时间
+    case battery                // 电量（图标）
+    case batteryPercent         // 电量%
+    case page                   // 页数 x/y（本章页）
+    case progressPercent        // 进度(%)（全书进度）
+    case chapterProgress        // 章节进度 xx/yyy
+    case pageAndProgress        // 页数及进度
+    case timeAndBattery         // 时间及电量（图标）
+    case timeAndBatteryPercent  // 时间及电量%
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .none: return "无"
+        case .bookName: return "书名"
+        case .chapterTitle: return "标题"
+        case .time: return "时间"
+        case .battery: return "电量"
+        case .batteryPercent: return "电量%"
+        case .page: return "页数"
+        case .progressPercent: return "进度(%)"
+        case .chapterProgress: return "章节进度"
+        case .pageAndProgress: return "页数及进度"
+        case .timeAndBattery: return "时间及电量"
+        case .timeAndBatteryPercent: return "时间及电量%"
+        }
+    }
+}
+
+/// 页眉/页脚显示方式：显示 / 隐藏 / 状态栏显示时隐藏
+enum ReaderBarVisibility: String, Codable, CaseIterable, Identifiable {
+    case show
+    case hide
+    case hideWhenStatusBarVisible
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .show: return "显示"
+        case .hide: return "隐藏"
+        case .hideWhenStatusBarVisible: return "状态栏显示时隐藏"
+        }
+    }
+}
+
+/// 页眉/页脚三格位置
+enum ReaderBarPosition: CaseIterable {
+    case left
+    case center
+    case right
 }
 
 // MARK: - 排版配置
@@ -243,13 +301,30 @@ struct ReadLayoutConfig: Codable, Equatable {
     var chapterAfterSpacing: Double = 24 // 章后距（章末正文下方）
 
     // 排版页 - 页眉页脚
+    // 旧版字段（位置 + 显示开关）：仅保留解码迁移用，渲染/设置走下面三格新模型；
+    // 新存档仍会把它们一并编码（值不再更新），旧版本读新存档时页眉页脚回到旧样子。
     var headerAlignment: ReaderBarAlignment = .left
     var footerAlignment: ReaderBarAlignment = .center
-    /// 共享布局：页脚位置跟随页眉
-    var headerFooterSharedLayout: Bool = false
     var showHeader: Bool = true
     var showFooter: Bool = true
+    /// 共享布局：页脚三格内容跟随页眉三格（旧版为页脚位置跟随页眉，语义延续）
+    var headerFooterSharedLayout: Bool = false
     var showHeaderFooterSeparator: Bool = true
+    // 三格内容（默认等价旧版：页眉左=章节名，页脚中=页数及进度）
+    var headerLeftContent: ReaderBarContent = .chapterTitle
+    var headerCenterContent: ReaderBarContent = .none
+    var headerRightContent: ReaderBarContent = .none
+    var footerLeftContent: ReaderBarContent = .none
+    var footerCenterContent: ReaderBarContent = .pageAndProgress
+    var footerRightContent: ReaderBarContent = .none
+    var headerVisibility: ReaderBarVisibility = .show
+    var footerVisibility: ReaderBarVisibility = .show
+    /// 页眉页脚文字颜色：false=跟随内容（正文色 60%），true=自定义 hex（不透明）
+    var headerFooterTextColorCustom: Bool = false
+    var headerFooterTextColorHex: String = "#808080"
+    /// 分隔线颜色：false=默认（随正文色淡化），true=自定义 hex
+    var headerFooterSeparatorColorCustom: Bool = false
+    var headerFooterSeparatorColorHex: String = "#808080"
     /// 页眉上边距 (pt)：页眉文字上方留白，默认 8 与旧版 30pt 页眉栏等高
     var headerTopMargin: Double = 8
     /// 页脚下边距 (pt)：页脚文字下方留白，默认 8 与旧版 30pt 页脚栏等高
@@ -265,12 +340,45 @@ struct ReadLayoutConfig: Codable, Equatable {
         theme == .custom ? customTextHex : theme.textHex
     }
 
-    /// 页脚实际位置（共享布局时跟随页眉）
-    var effectiveFooterAlignment: ReaderBarAlignment {
-        headerFooterSharedLayout ? headerAlignment : footerAlignment
+    /// 页眉某格内容
+    func headerContent(at position: ReaderBarPosition) -> ReaderBarContent {
+        switch position {
+        case .left: return headerLeftContent
+        case .center: return headerCenterContent
+        case .right: return headerRightContent
+        }
     }
-    var isHeaderVisible: Bool { showHeader && headerAlignment != .hidden }
-    var isFooterVisible: Bool { showFooter && effectiveFooterAlignment != .hidden }
+
+    /// 页脚某格实际内容（共享布局开启时跟随页眉对应格）
+    func footerContent(at position: ReaderBarPosition) -> ReaderBarContent {
+        if headerFooterSharedLayout { return headerContent(at: position) }
+        switch position {
+        case .left: return footerLeftContent
+        case .center: return footerCenterContent
+        case .right: return footerRightContent
+        }
+    }
+
+    /// 布局层面是否占位（显示 / 状态栏显示时隐藏 都占位，
+    /// 这样状态栏显隐时不重新分页；只有「隐藏」才把正文区让出来）
+    var isHeaderVisible: Bool { headerVisibility != .hide }
+    var isFooterVisible: Bool { footerVisibility != .hide }
+
+    /// 此刻是否真画出来（状态栏显示时隐藏：菜单/状态栏在时不画）
+    func headerVisible(statusBarVisible: Bool) -> Bool {
+        switch headerVisibility {
+        case .show: return true
+        case .hide: return false
+        case .hideWhenStatusBarVisible: return !statusBarVisible
+        }
+    }
+    func footerVisible(statusBarVisible: Bool) -> Bool {
+        switch footerVisibility {
+        case .show: return true
+        case .hide: return false
+        case .hideWhenStatusBarVisible: return !statusBarVisible
+        }
+    }
 
     // 缺字段容错解码：以后加字段，旧存档不丢
     init(from decoder: Decoder) throws {
@@ -313,6 +421,42 @@ struct ReadLayoutConfig: Codable, Equatable {
         showHeaderFooterSeparator = try c.decodeIfPresent(Bool.self, forKey: .showHeaderFooterSeparator) ?? d.showHeaderFooterSeparator
         headerTopMargin = try c.decodeIfPresent(Double.self, forKey: .headerTopMargin) ?? d.headerTopMargin
         footerBottomMargin = try c.decodeIfPresent(Double.self, forKey: .footerBottomMargin) ?? d.footerBottomMargin
+        headerFooterTextColorCustom = try c.decodeIfPresent(Bool.self, forKey: .headerFooterTextColorCustom) ?? d.headerFooterTextColorCustom
+        headerFooterTextColorHex = try c.decodeIfPresent(String.self, forKey: .headerFooterTextColorHex) ?? d.headerFooterTextColorHex
+        headerFooterSeparatorColorCustom = try c.decodeIfPresent(Bool.self, forKey: .headerFooterSeparatorColorCustom) ?? d.headerFooterSeparatorColorCustom
+        headerFooterSeparatorColorHex = try c.decodeIfPresent(String.self, forKey: .headerFooterSeparatorColorHex) ?? d.headerFooterSeparatorColorHex
+
+        // 三格新模型：新存档直接读；旧存档（无任何新键）按旧位置+开关迁移，
+        // 旧页眉内容恒为章节名、旧页脚恒为页码进度，落到旧位置对应的那一格。
+        let hasBarContents = c.contains(.headerLeftContent) || c.contains(.headerCenterContent)
+            || c.contains(.headerRightContent) || c.contains(.footerLeftContent)
+            || c.contains(.footerCenterContent) || c.contains(.footerRightContent)
+            || c.contains(.headerVisibility) || c.contains(.footerVisibility)
+        if hasBarContents {
+            headerLeftContent = try c.decodeIfPresent(ReaderBarContent.self, forKey: .headerLeftContent) ?? d.headerLeftContent
+            headerCenterContent = try c.decodeIfPresent(ReaderBarContent.self, forKey: .headerCenterContent) ?? d.headerCenterContent
+            headerRightContent = try c.decodeIfPresent(ReaderBarContent.self, forKey: .headerRightContent) ?? d.headerRightContent
+            footerLeftContent = try c.decodeIfPresent(ReaderBarContent.self, forKey: .footerLeftContent) ?? d.footerLeftContent
+            footerCenterContent = try c.decodeIfPresent(ReaderBarContent.self, forKey: .footerCenterContent) ?? d.footerCenterContent
+            footerRightContent = try c.decodeIfPresent(ReaderBarContent.self, forKey: .footerRightContent) ?? d.footerRightContent
+            headerVisibility = try c.decodeIfPresent(ReaderBarVisibility.self, forKey: .headerVisibility) ?? d.headerVisibility
+            footerVisibility = try c.decodeIfPresent(ReaderBarVisibility.self, forKey: .footerVisibility) ?? d.footerVisibility
+        } else {
+            // 页眉：隐藏（开关关或位置=隐藏）-> 隐藏，格子留默认左=章节名，
+            // 重新打开显示时有内容；靠左/居中 -> 章节名落左/中格。
+            headerVisibility = (showHeader && headerAlignment != .hidden) ? .show : .hide
+            headerLeftContent = headerAlignment == .center ? .none : .chapterTitle
+            headerCenterContent = headerAlignment == .center ? .chapterTitle : .none
+            headerRightContent = .none
+            // 页脚：旧共享布局时实际位置跟随页眉，显隐按实际位置算；
+            // 格子按页脚自己的旧位置落，关掉共享布局后仍是原来那一格。
+            let effectiveFooterAlignment = headerFooterSharedLayout
+                ? headerAlignment : footerAlignment
+            footerVisibility = (showFooter && effectiveFooterAlignment != .hidden) ? .show : .hide
+            footerLeftContent = footerAlignment == .center ? .none : .pageAndProgress
+            footerCenterContent = footerAlignment == .center ? .pageAndProgress : .none
+            footerRightContent = .none
+        }
     }
 
     // MARK: 排版预设

@@ -147,11 +147,17 @@ struct BookDetailView: View {
                     Task { await viewModel.switchToAlternate(result) }
                 },
                 onSelectSource: { source in
-                    viewModel.adoptSource(source)
+                    Task { await viewModel.switchToSource(source) }
                 })
         }
         .fullScreenCover(isPresented: $navigatingToReader) {
             ReaderView(book: book)
+        }
+        // 换源/刷新/缓存/入架的成败反馈（旧版只置状态、从未呈现）
+        .alert("提示", isPresented: $viewModel.showingAlert) {
+            Button("确定", role: .cancel) { }
+        } message: {
+            Text(viewModel.alertMessage)
         }
         .background {
             // 背景模糊效果：封面图放 .background 不参与布局；
@@ -287,21 +293,37 @@ struct BookDetailView: View {
         }
     }
     
-    // MARK: - 操作按钮
+    // MARK: - 操作按钮（开始阅读 / 换源 / 加入书架 同一行；
+    // 目录入口在下方目录卡的「查看全部章节」）
     private var actionButtons: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 12) {
             Button(action: {
+                // 未入架的书也能直接读，不自动入架
                 if viewModel.startReading() {
                     navigatingToReader = true
                 }
             }) {
                 Label(book.readProgress > 0 ? "继续阅读" : "开始阅读", systemImage: "book.fill")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            
-            Button(action: { showingChapterList = true }) {
-                Label("目录", systemImage: "list.bullet")
+
+            Button(action: { showingSourceSelection = true }) {
+                Label("换源", systemImage: "arrow.2.circlepath")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+
+            Button(action: { viewModel.toggleBookshelf() }) {
+                Label(viewModel.isInBookshelf ? "已加入" : "加入书架",
+                      systemImage: viewModel.isInBookshelf
+                          ? "checkmark.circle.fill" : "plus.circle")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
@@ -453,6 +475,8 @@ class BookDetailViewModel: ObservableObject {
     @Published var alertMessage = ""
     @Published var currentSource: BookSource?
     @Published var previewChapters: [ChapterPreview] = []
+    /// 是否已在书架（isHistoryOnly 的书只是阅读记录，不在书架）
+    @Published var isInBookshelf = false
     
     let book: Book
     private let context = CoreDataStack.shared.viewContext
@@ -461,6 +485,7 @@ class BookDetailViewModel: ObservableObject {
     init(book: Book) {
         self.book = book
         self.currentSource = book.source
+        self.isInBookshelf = !book.isHistoryOnly
         self.isFavorite = Self.tags(from: book.customTag).contains(Self.favoriteTag)
     }
     
@@ -551,6 +576,20 @@ class BookDetailViewModel: ObservableObject {
             try? await WebBook.getBookInfo(source: source, book: book)
             let count = try await refreshChapterList(source: source)
             book.totalChapterNum = Int32(count)
+            // 保留阅读进度：先按当前章节标题在新目录里对齐，
+            // 对不上则保留原序号但钳到新目录范围内
+            if count > 0 {
+                if let title = book.durChapterTitle, !title.isEmpty,
+                   let chapters = try? context.fetch(
+                       BookChapter.fetchRequest(byBookId: book.bookId)),
+                   let matched = chapters.first(where: { $0.title == title }) {
+                    book.durChapterIndex = matched.index
+                } else if book.durChapterIndex >= Int32(count) {
+                    book.durChapterIndex = Int32(count - 1)
+                    book.durChapterPos = 0
+                }
+                if book.durChapterIndex < 0 { book.durChapterIndex = 0 }
+            }
             try CoreDataStack.shared.save()
             await loadChapters()
             showingAlert = true
@@ -561,14 +600,82 @@ class BookDetailViewModel: ObservableObject {
         }
     }
 
-    /// 全部书源列表里选源（无聚合列表时）：至少把书的源关联/origin
-    /// 真改过去，不再只是界面上打个勾。
-    func adoptSource(_ source: BookSource) {
-        book.source = source
-        book.origin = source.bookSourceUrl
-        book.originName = source.bookSourceName
-        currentSource = source
-        try? CoreDataStack.shared.save()
+    /// 全部书源列表里选源（书架进详情、无聚合列表时）：真切换。
+    /// 先按书名在目标源搜索，书名规范化相等、且作者规范化相等
+    /// （或一方为空）才算匹配；匹配到才走 switchToAlternate
+    /// 换 bookUrl/origin/封面、清旧章节、重拉详情目录、保留进度。
+    /// 匹配不到/搜索失败不改动任何数据，只提示。旧版 adoptSource
+    /// 只改 origin 不换 bookUrl/章节，会把书弄坏。
+    func switchToSource(_ source: BookSource) async {
+        if source.sourceId == currentSource?.sourceId
+            || (Book.normalizedSourceURL(source.bookSourceUrl) != nil
+                && Book.normalizedSourceURL(source.bookSourceUrl)
+                    == Book.normalizedSourceURL(book.origin)) {
+            showingAlert = true
+            alertMessage = "已是当前书源「\(source.bookSourceName)」"
+            return
+        }
+        guard let searchUrl = source.searchUrl,
+              !searchUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            showingAlert = true
+            alertMessage = "「\(source.bookSourceName)」没有搜索规则，无法换源，未做改动"
+            return
+        }
+        isLoading = true
+        defer { isLoading = false }
+        let targetName = SearchViewModel.normalized(book.name)
+        let targetAuthor = SearchViewModel.normalized(book.author, isAuthor: true)
+        do {
+            let results = try await WebBook.searchBook(
+                source: source, key: book.name)
+            let candidates = results.filter {
+                !$0.bookUrl.isEmpty
+                    && SearchViewModel.normalized($0.name) == targetName
+            }
+            // 作者都非空且相等的最可信；其次一方作者为空的
+            let matched = candidates.first {
+                let author = SearchViewModel.normalized($0.author, isAuthor: true)
+                return !author.isEmpty && author == targetAuthor
+            } ?? candidates.first {
+                let author = SearchViewModel.normalized($0.author, isAuthor: true)
+                return author.isEmpty || targetAuthor.isEmpty
+            }
+            guard let matched else {
+                showingAlert = true
+                alertMessage = "未在「\(source.bookSourceName)」找到《\(book.name)》，未做改动"
+                return
+            }
+            await switchToAlternate(SearchViewModel.SearchResult(
+                name: matched.name, author: matched.author,
+                coverUrl: matched.coverUrl, intro: matched.intro,
+                kind: matched.kind,
+                sourceName: source.bookSourceName,
+                sourceId: source.sourceId,
+                sourceUrl: source.bookSourceUrl,
+                bookUrl: matched.bookUrl))
+        } catch {
+            showingAlert = true
+            alertMessage = "在「\(source.bookSourceName)」搜索失败，未做改动：\(error.localizedDescription)"
+        }
+    }
+
+    /// 加入/移出书架：只有点这里才入架（打开详情/开始阅读都不
+    /// 自动入架）。移出只是退回「仅阅读记录」，书与进度保留。
+    func toggleBookshelf() {
+        let wasHistoryOnly = book.isHistoryOnly
+        book.isHistoryOnly = !wasHistoryOnly
+        do {
+            try CoreDataStack.shared.save()
+            isInBookshelf = !book.isHistoryOnly
+            showingAlert = true
+            alertMessage = isInBookshelf ? "已加入书架" : "已移出书架"
+        } catch {
+            context.rollback()
+            isInBookshelf = !book.isHistoryOnly
+            showingAlert = true
+            alertMessage = "操作失败：\(error.localizedDescription)"
+        }
     }
 
     func toggleFavorite() {
@@ -860,7 +967,8 @@ struct SourceSelectionSheet: View {
                         }
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            selectedSource = source
+                            // 不预打勾：匹配成功真切换后 VM 才更新
+                            // currentSource，失败保持原源
                             onSelectSource?(source)
                             dismiss()
                         }
