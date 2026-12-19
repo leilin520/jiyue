@@ -1,9 +1,12 @@
 import SwiftUI
+#if !JIYUE_APP
 import GnoixPluginKit
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
 
+#if !JIYUE_APP
 @MainActor
 public final class JiyueModule: GnoixModule {
     public static var descriptor = GnoixModuleDescriptor(
@@ -45,6 +48,7 @@ public final class JiyueModule: GnoixModule {
 
     public func moduleWillUnload() {}
 }
+#endif
 
 /// 己阅根视图：头像最左 + 书架/发现/订阅分段胶囊 + 搜索/当前页功能按钮右上角。
 /// 墓碑模式：三页首次访问才构建，之后保活冻结——非当前页不显示、

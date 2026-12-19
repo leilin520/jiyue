@@ -72,3 +72,45 @@ targets:
       DEFINES_MODULE: "YES"
       HEADER_SEARCH_PATHS: $(inherited) $(SDKROOT)/usr/include/libxml2
       OTHER_LDFLAGS: $(inherited) -lz -lxml2 -lsqlite3
+
+  # 己阅独立 App（IPA 版）：同源码 + @main 入口，插件入口排除，
+  # JIYUE_APP 条件编译关掉 PluginKit 依赖。未签名打包，需自签安装。
+  JiyueApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    info:
+      path: AppInfo.plist
+    sources:
+      - path: Sources
+        excludes:
+          - "JuyueApp/**"
+          - "JuyueCore/**"
+          - "LegadoCore/**"
+          - "App/Features/**"
+          - "App/Compatibility.swift"
+          - "App/DemoContent.swift"
+          - "App/DesignSystem.swift"
+          - "App/RootTabView.swift"
+          - "App/LegadoApp.swift"
+          - "VendorSwiftSoup/ArrayExt.swift"
+          - "VendorSwiftSoup/Connection.swift"
+          - "VendorSwiftSoup/DataUtil.swift"
+          - "VendorSwiftSoup/HttpStatusException.swift"
+          - "VendorSwiftSoup/SerializationException.swift"
+          - "VendorSwiftSoup/SimpleDictionary.swift"
+          - "VendorSwiftSoup/SwiftSoup.swift"
+          - "VendorSwiftSoup/UnfairLock.swift"
+          - "Core/Persistence/Legado.xcdatamodeld/**"
+          - "JiyuePluginEntry.swift"
+      - Resources/Legado.xcdatamodeld
+      - Resources/Assets.xcassets
+    settings:
+      PRODUCT_NAME: Jiyue
+      PRODUCT_BUNDLE_IDENTIFIER: com.leilin520.jiyue
+      SWIFT_VERSION: "5.0"
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) JIYUE_APP"
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      TARGETED_DEVICE_FAMILY: "1,2"
+      HEADER_SEARCH_PATHS: $(inherited) $(SDKROOT)/usr/include/libxml2
+      OTHER_LDFLAGS: $(inherited) -lz -lxml2 -lsqlite3
