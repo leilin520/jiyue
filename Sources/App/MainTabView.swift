@@ -10,7 +10,8 @@ import UniformTypeIdentifiers
 
 /// 顶栏右上角按钮（按当前页切换）：顶栏在 JiyueRootView（JiyueModule.swift），
 /// 书架/发现/订阅三页各自把自己的按钮注册进来，顶栏只显示与当前页匹配的那组。
-/// 页下标：0 书架 / 1 发现 / 2 订阅。注册走异步，避免在视图更新中发布变更；
+/// 页下标：0 书架 / 1 发现 / 2 订阅（IPA 版另有 3 漫画 / 4 我的）。
+/// 注册走异步，避免在视图更新中发布变更；
 /// 带页下标校验，快速切页时旧页的迟到注册不会串到新页上。
 @MainActor
 final class JiyueTopBarState: ObservableObject {
@@ -22,6 +23,9 @@ final class JiyueTopBarState: ObservableObject {
     /// true，RSSSubscriptionView 以它为 sheet 绑定打开订阅源搜索
     /// （按名称/分组过滤），点结果在订阅页自己的导航栈打开该源。
     @Published var rssSearchPresented = false
+    /// IPA 版漫画页顶栏搜索：同理跨到 MangaTabRootView 打开漫画搜书
+    /// （仅 JIYUE_APP 的漫画 tab 使用，插件版无此页、永不置 true）。
+    @Published var mangaSearchPresented = false
 
     func register(page: Int, trailing: AnyView) {
         // 同步注册：各页都在 onAppear/onChange 里调用（不在 body 更新中，
@@ -148,7 +152,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.2.0")
+                        Text("1.3.0")
                             .foregroundColor(.secondary)
                     }
                     
@@ -189,7 +193,7 @@ struct AboutView: View {
                         .font(.title)
                         .fontWeight(.bold)
                     
-                    Text("版本 1.2.0")
+                    Text("版本 1.3.0")
                         .font(.headline)
                         .foregroundColor(.secondary)
                     

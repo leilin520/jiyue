@@ -157,10 +157,33 @@ class AnalyzeUrl {
         ctx.setObject(baseUrl ?? "", forKeyedSubscript: "baseUrl" as NSString)
         ctx.setObject(baseUrl ?? "", forKeyedSubscript: "sourceUrl" as NSString)
         let javaObject = JSValue(newObjectIn: ctx)
-        let identity: @convention(block) (String) -> String = { v in v }
-        javaObject?.setObject(identity, forKeyedSubscript: "t2s" as NSString)
-        javaObject?.setObject(identity, forKeyedSubscript: "s2t" as NSString)
+        let t2sBlock: @convention(block) (String) -> String = {
+            RuleEngine.convertScript($0, traditionalToSimplified: true)
+        }
+        let s2tBlock: @convention(block) (String) -> String = {
+            RuleEngine.convertScript($0, traditionalToSimplified: false)
+        }
+        javaObject?.setObject(t2sBlock, forKeyedSubscript: "t2s" as NSString)
+        javaObject?.setObject(s2tBlock, forKeyedSubscript: "s2t" as NSString)
+        let putBlock: @convention(block) (String, String) -> String = { key, value in
+            RuleEngine.putVariable(sourceUrl: baseUrl, key: key, value: value)
+            return value
+        }
+        let getBlock: @convention(block) (String) -> String = { key in
+            RuleEngine.getVariable(sourceUrl: baseUrl, key: key)
+        }
+        javaObject?.setObject(putBlock, forKeyedSubscript: "put" as NSString)
+        javaObject?.setObject(getBlock, forKeyedSubscript: "get" as NSString)
         ctx.setObject(javaObject, forKeyedSubscript: "java" as NSString)
+        // header 脚本里引用 source.bookSourceUrl/getVariable 的不少，
+        // 旧版没注入 source 对象整段 ReferenceError、header 全丢
+        let sourceObject = JSValue(newObjectIn: ctx)
+        sourceObject?.setObject(baseUrl ?? "", forKeyedSubscript: "bookSourceUrl" as NSString)
+        let getVarBlock: @convention(block) () -> String = {
+            RuleEngine.getVariable(sourceUrl: baseUrl, key: "__sourceVariable")
+        }
+        sourceObject?.setObject(getVarBlock, forKeyedSubscript: "getVariable" as NSString)
+        ctx.setObject(sourceObject, forKeyedSubscript: "source" as NSString)
         guard let value = ctx.evaluateScript("(function(){\n" + script + "\n})()"),
               !value.isUndefined, !value.isNull else { return header }
         if value.isString { return value.toString() ?? header }
@@ -301,8 +324,23 @@ class AnalyzeUrl {
             return (result.html, result.finalURL)
         }
         
-        let (data, response) = try await URLSession.shared.data(for: request)
-        
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError where error.code == .timedOut {
+            throw WebBookError.parseFailed(
+                "请求超时（\(Int(timeout))秒）：\(analyzedUrl.url)")
+        }
+        // 404/410/5xx 的错误页不是正文/目录，旧版照样拿去解析，
+        // 最后只报「没有解析到图片/目录为空」看不出原因。401/403
+        // 保留 body（登录墙/验证页有些源规则能解析）。
+        if let http = response as? HTTPURLResponse,
+           http.statusCode == 404 || http.statusCode == 410
+            || http.statusCode >= 500 {
+            throw WebBookError.parseFailed(
+                "服务器返回 HTTP \(http.statusCode)：\(analyzedUrl.url)")
+        }
+
         // 处理编码
         let encoding = detectEncoding(data: data, response: response, charset: analyzedUrl.charset)
         let body = String(data: data, encoding: encoding) ?? String(data: data, encoding: .utf8) ?? ""

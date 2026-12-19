@@ -17,6 +17,8 @@ class ElementContext {
     var jsLib: String?
     var sourceUrl: String?
     var sourceName: String?
+    /// 书源 header（java.ajax 同步请求时带上 UA/Referer 等）
+    var sourceHeader: String?
 
     init(element: Any, baseUrl: String? = nil) {
         self.element = element
@@ -375,7 +377,8 @@ class RuleEngine {
     /// - Returns: 元素上下文数组
     func getElements(ruleStr: String?, body: String, baseUrl: String?,
                      jsLib: String? = nil, sourceUrl: String? = nil,
-                     sourceName: String? = nil) throws -> [ElementContext] {
+                     sourceName: String? = nil,
+                     sourceHeader: String? = nil) throws -> [ElementContext] {
         guard let rawRule = ruleStr else { return [] }
         var rule = rawRule.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rule.isEmpty else { return [] }
@@ -385,6 +388,7 @@ class RuleEngine {
                 context.jsLib = jsLib
                 context.sourceUrl = sourceUrl
                 context.sourceName = sourceName
+                context.sourceHeader = sourceHeader
             }
             return contexts
         }
@@ -393,6 +397,7 @@ class RuleEngine {
             context.jsLib = jsLib
             context.sourceUrl = sourceUrl
             context.sourceName = sourceName
+            context.sourceHeader = sourceHeader
             return context
         }
 
@@ -411,7 +416,8 @@ class RuleEngine {
             guard !transformed.isEmpty else { return [] }
             return try getElements(ruleStr: rest, body: transformed, baseUrl: baseUrl,
                                    jsLib: jsLib, sourceUrl: sourceUrl,
-                                   sourceName: sourceName)
+                                   sourceName: sourceName,
+                                   sourceHeader: sourceHeader)
         }
 
         // @js: 列表规则：脚本 return 数组/JSON 字符串/HTML 片段
@@ -437,7 +443,8 @@ class RuleEngine {
             if !head.isEmpty {
                 let headElements = try getElements(
                     ruleStr: head, body: body, baseUrl: baseUrl,
-                    jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName)
+                    jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName,
+                    sourceHeader: sourceHeader)
                 let resultText = Self.elementsResultText(headElements)
                 func finish(_ jsResult: String) -> [ElementContext] {
                     if jsResult.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -461,7 +468,8 @@ class RuleEngine {
                     }
                     return try getElements(
                         ruleStr: tail, body: jsResult, baseUrl: baseUrl,
-                        jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName)
+                        jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName,
+                    sourceHeader: sourceHeader)
                 }
                 let js = String(rule[marker.range.upperBound...])
                 let jsResult = Self.evalJS(
@@ -482,7 +490,8 @@ class RuleEngine {
                 for part in rule.components(separatedBy: "||") {
                     let elements = try getElements(
                         ruleStr: part, body: body, baseUrl: baseUrl,
-                        jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName)
+                        jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName,
+                    sourceHeader: sourceHeader)
                     if !elements.isEmpty { return elements }
                 }
                 return []
@@ -492,7 +501,8 @@ class RuleEngine {
                 for part in rule.components(separatedBy: "&&") {
                     merged.append(contentsOf: try getElements(
                         ruleStr: part, body: body, baseUrl: baseUrl,
-                        jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName))
+                        jsLib: jsLib, sourceUrl: sourceUrl, sourceName: sourceName,
+                    sourceHeader: sourceHeader))
                 }
                 return merged
             }
@@ -529,6 +539,18 @@ class RuleEngine {
                 return array.map { ElementContext(element: $0, baseUrl: baseUrl) }
             }
             return [ElementContext(element: json, baseUrl: baseUrl)]
+        }
+        if trimmed.hasPrefix("<"),
+           let fragment = try? SwiftSoup.parseBodyFragment(trimmed),
+           let body = fragment.body() {
+            let children = body.children().array()
+            if children.count > 1 {
+                // java.getElements 返回的多个元素 outerHtml 拼串，
+                // 按顶层子元素拆回逐个章节/书籍元素
+                return children.map {
+                    ElementContext(element: $0, baseUrl: baseUrl)
+                }
+            }
         }
         return [ElementContext(element: trimmed, baseUrl: baseUrl)]
     }
@@ -763,20 +785,43 @@ class RuleEngine {
         var p = path.trimmingCharacters(in: .whitespacesAndNewlines)
         if p.hasPrefix("$.") { p = String(p.dropFirst(2)) }
         else if p.hasPrefix("$") { p = String(p.dropFirst()) }
-        p = p.replacingOccurrences(of: "[*]", with: "")
-        // a[0].b → a.0.b
+        // a[0].b → a.0.b；a[*].b 展开数组逐项取 b（漫画 JSON 正文
+        // $.data[*].url 常见，旧版把 [*] 删掉后在数组上取字段恒空）
+        p = p.replacingOccurrences(of: "[*]", with: ".\u{2}")
         p = p.replacingOccurrences(of: "[", with: ".")
              .replacingOccurrences(of: "]", with: "")
         var current: Any? = root
         for key in p.split(separator: ".").map(String.init) where !key.isEmpty {
+            if key == "\u{2}" {
+                guard let array = current as? [Any] else { return nil }
+                current = array
+                continue
+            }
             if let dict = current as? [String: Any] {
                 current = dict[key]
-            } else if let array = current as? [Any], let i = Int(key),
-                      array.indices.contains(i) {
-                current = array[i]
+            } else if let array = current as? [Any] {
+                if let i = Int(key) {
+                    let index = i < 0 ? array.count + i : i
+                    current = array.indices.contains(index) ? array[index] : nil
+                } else {
+                    // [*] 展开后对每项取字段，扁平化一层
+                    var values: [Any] = []
+                    for item in array {
+                        if let dict = item as? [String: Any],
+                           let value = dict[key] {
+                            if let nested = value as? [Any] {
+                                values.append(contentsOf: nested)
+                            } else {
+                                values.append(value)
+                            }
+                        }
+                    }
+                    current = values
+                }
             } else {
                 return nil
             }
+            if current == nil { return nil }
         }
         return current
     }
@@ -811,10 +856,13 @@ class RuleEngine {
             return chained
         }
 
-        // 规则##正则##替换（替换可空，末尾可带 $1 引用）
+        // 规则##正则##替换（替换可空，末尾可带 $1 引用）。
+        // JS 开头的规则代码里可能含 ## 字面量，不能在此拆；
+        // </js> 后的 ## 尾巴由 getStringInner 递归处理。
         var replacePattern: String?
         var replaceWith = ""
-        if let range = rule.range(of: "##") {
+        if !rule.hasPrefix("<js>"), !rule.lowercased().hasPrefix("@js:"),
+           let range = rule.range(of: "##") {
             let tail = String(rule[range.upperBound...])
             rule = String(rule[..<range.lowerBound])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -823,16 +871,29 @@ class RuleEngine {
             replaceWith = parts.count > 1 ? parts[1] : ""
         }
 
-        let result = getStringInner(rule: rule, elementContext: elementContext,
-                                    baseUrl: base, rawURLAttrs: rawURLAttrs)
+        // 规则以 ## 开头（##正则##$1###）：没有选择器段，安卓语义是对
+        // 元素 outerHtml（JSON 元素为 JSON 文本）做正则替换。旧版对
+        // element.text() 做替换，data-ct/data-cs 这类属性里的章节名/
+        // 章节 id 永远匹配不到，目录章名/章 URL 全错（18禁漫即此）。
+        let result = (rule.isEmpty && replacePattern != nil)
+            ? Self.elementText(elementContext)
+            : getStringInner(rule: rule, elementContext: elementContext,
+                             baseUrl: base, rawURLAttrs: rawURLAttrs)
 
+        var output = result
         if let pattern = replacePattern, !pattern.isEmpty,
            let regex = try? NSRegularExpression(pattern: pattern) {
-            return regex.stringByReplacingMatches(
+            output = regex.stringByReplacingMatches(
                 in: result, range: NSRange(result.startIndex..., in: result),
                 withTemplate: Self.safeReplacementTemplate(replaceWith))
         }
-        return result
+        // 替换串里带 {{Get('x')}} 模板（禁漫 chapterUrl 拼 shunt）
+        if replacePattern != nil, replaceWith.contains("{{"),
+           output.contains("{{") {
+            output = evalTemplate(output, elementContext: elementContext,
+                                  baseUrl: base, rawURLAttrs: rawURLAttrs)
+        }
+        return output
     }
 
 
@@ -867,6 +928,7 @@ class RuleEngine {
             subContext.jsLib = elementContext.jsLib
             subContext.sourceUrl = elementContext.sourceUrl
             subContext.sourceName = elementContext.sourceName
+            subContext.sourceHeader = elementContext.sourceHeader
             return getString(ruleStr: tail, elementContext: subContext,
                              baseUrl: baseUrl)
         }
@@ -914,6 +976,7 @@ class RuleEngine {
             subContext.jsLib = elementContext.jsLib
             subContext.sourceUrl = elementContext.sourceUrl
             subContext.sourceName = elementContext.sourceName
+            subContext.sourceHeader = elementContext.sourceHeader
             return getString(ruleStr: rest, elementContext: subContext,
                              baseUrl: baseUrl, rawURLAttrs: rawURLAttrs)
         }
@@ -986,9 +1049,16 @@ class RuleEngine {
         if let atRange = rule.range(of: "/@", options: .backwards) {
             let xpath = String(rule[..<atRange.lowerBound])
             let attr = String(rule[atRange.upperBound...])
-            return Array(doc.xpath(xpath)).first?[attr] ?? ""
+            // //img/@src 这类要全部图片，旧版只取第一个
+            return Array(doc.xpath(xpath))
+                .compactMap { $0[attr] }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
         }
-        return Array(doc.xpath(rule)).first?.text ?? ""
+        return Array(doc.xpath(rule))
+            .compactMap { $0.text }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
     }
 
     static func scalarText(_ number: NSNumber) -> String {
@@ -1036,6 +1106,86 @@ class RuleEngine {
             return ""
         }
         return text
+    }
+
+    // MARK: - 书源变量存储（java.put/get、source.putVariable、cache）
+
+    /// 跨规则调用的变量表：详情 tocUrl 里 java.put('bi', mid)，目录
+    /// chapterUrl 里 java.get('bi') 拼正文 URL（18禁漫等漫画源全靠
+    /// 这个）。旧版 put/get 是空桩，get 恒返回 ""，拼出的正文 URL
+    /// 缺参数直接 404，表现为「本章没有解析到图片」。按书源 URL 分桶，
+    /// 进程内保留（安卓是按书存变量，这里同源多书共用一桶，详情→
+    /// 目录→正文是连续链路，实际够用）。
+    private static var variableStore: [String: [String: String]] = [:]
+    private static let variableStoreLock = NSLock()
+
+    static func putVariable(sourceUrl: String?, key: String, value: String) {
+        let bucket = sourceUrl ?? ""
+        variableStoreLock.lock()
+        variableStore[bucket, default: [:]][key] = value
+        variableStoreLock.unlock()
+    }
+
+    static func getVariable(sourceUrl: String?, key: String) -> String {
+        variableStoreLock.lock()
+        defer { variableStoreLock.unlock() }
+        return variableStore[sourceUrl ?? ""]?[key] ?? ""
+    }
+
+    /// java.t2s/s2t 真繁简转换（系统 CFStringTransform），旧版恒等
+    /// 返回，繁体站点的书名/章名与搜索关键词对不上。
+    static func convertScript(_ text: String, traditionalToSimplified: Bool) -> String {
+        let mutable = NSMutableString(string: text)
+        CFStringTransform(mutable, nil,
+                          (traditionalToSimplified ? "Hant-Hans" : "Hans-Hant") as CFString,
+                          false)
+        return mutable as String
+    }
+
+    /// java.ajax 同步请求：不少漫画源正文 JS 里 ajax 拉章节 API 再拼
+    /// 图片列表，旧桩恒返回 "" 整章无图。规则求值本就是同步流水线，
+    /// 这里信号量等结果，15 秒封顶防卡死；带书源 header 与 baseUrl
+    /// 相对解析。只在规则 JS 里调用，不走主线程网络栈本身。
+    static func syncAjax(url rawUrl: String, baseUrl: String?,
+                         sourceHeader: String?) -> String {
+        let analyzed = AnalyzeUrl.analyze(
+            ruleUrl: rawUrl, baseUrl: baseUrl,
+            sourceHeader: sourceHeader, sourceVariable: nil)
+        guard let url = URL(string: analyzed.url)
+            ?? URL(string: analyzed.url.addingPercentEncoding(
+                withAllowedCharacters: .urlQueryAllowed) ?? analyzed.url)
+        else { return "" }
+        var request = URLRequest(url: url)
+        request.httpMethod = analyzed.method.rawValue
+        request.timeoutInterval = 15
+        for (key, value) in analyzed.headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if let body = analyzed.body {
+            request.httpBody = body.data(using: .utf8)
+            if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                request.setValue("application/x-www-form-urlencoded",
+                                 forHTTPHeaderField: "Content-Type")
+            }
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        var output = ""
+        let task = URLSession.shared.dataTask(with: request) { data, _, _ in
+            if let data {
+                output = String(data: data, encoding: .utf8)
+                    ?? String(data: data, encoding: String.Encoding(
+                        rawValue: CFStringConvertEncodingToNSStringEncoding(
+                            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))))
+                    ?? ""
+            }
+            semaphore.signal()
+        }
+        task.resume()
+        if semaphore.wait(timeout: .now() + 16) == .timedOut {
+            task.cancel()
+            return ""
+        }
+        return output
     }
 
     /// 执行书源 JS 规则。任何脚本异常都只返回空串（或变换模式下返回
@@ -1092,6 +1242,11 @@ class RuleEngine {
           get: function() { return ""; }, put: function() {},
           delete: function() {}, getFile: function() { return ""; }
         };
+        var book = { type: 0, name: "", author: "", origin: "",
+                     bookUrl: baseUrl, tocUrl: "", durChapterIndex: 0,
+                     getVariable: function() { return ""; },
+                     putVariable: function() {} };
+        var chapter = { title: "", url: baseUrl, index: 0 };
         """)
         // java.getString(规则)：在当前元素上求值（如
         // java.getString('$.last_chapter_name')、'class.x@text'），
@@ -1106,6 +1261,108 @@ class RuleEngine {
             }
             java.setObject(getStringBlock, forKeyedSubscript: "getString" as NSString)
         }
+        // java.put/get、source 变量、cache、ajax、base64、繁简：真实现
+        // 覆盖上面的空桩（见 variableStore 注释，漫画源链路靠它们）
+        let sourceKey = elementContext.sourceUrl
+        if let java = ctx.objectForKeyedSubscript("java") {
+            // value 可能是数字/对象（java.put('n', 1)），用 JSValue
+            // 接再转字符串，String 参数桥接非字符串会抛异常
+            let putBlock: @convention(block) (String, JSValue) -> String = { key, value in
+                let text = Self.jsValueString(value)
+                Self.putVariable(sourceUrl: sourceKey, key: key, value: text)
+                return text
+            }
+            java.setObject(putBlock, forKeyedSubscript: "put" as NSString)
+            let getBlock: @convention(block) (String) -> String = { key in
+                Self.getVariable(sourceUrl: sourceKey, key: key)
+            }
+            java.setObject(getBlock, forKeyedSubscript: "get" as NSString)
+            let ajaxBlock: @convention(block) (JSValue) -> String = { value in
+                // java.ajax(url) 或 java.ajax({url: ...}) 两种写法
+                var url = Self.jsValueString(value)
+                if value.isObject,
+                   let dict = value.toDictionary(),
+                   let dictUrl = dict["url"] as? String {
+                    url = dictUrl
+                }
+                return Self.syncAjax(url: url, baseUrl: baseUrl,
+                                     sourceHeader: elementContext.sourceHeader)
+            }
+            java.setObject(ajaxBlock, forKeyedSubscript: "ajax" as NSString)
+            let b64Encode: @convention(block) (String) -> String = { text in
+                Data(text.utf8).base64EncodedString()
+            }
+            java.setObject(b64Encode, forKeyedSubscript: "base64Encode" as NSString)
+            let b64Decode: @convention(block) (String) -> String = { text in
+                guard let data = Data(base64Encoded: text) else { return "" }
+                return String(data: data, encoding: .utf8) ?? ""
+            }
+            java.setObject(b64Decode, forKeyedSubscript: "base64Decode" as NSString)
+            let t2sBlock: @convention(block) (String) -> String = { text in
+                Self.convertScript(text, traditionalToSimplified: true)
+            }
+            java.setObject(t2sBlock, forKeyedSubscript: "t2s" as NSString)
+            let s2tBlock: @convention(block) (String) -> String = { text in
+                Self.convertScript(text, traditionalToSimplified: false)
+            }
+            java.setObject(s2tBlock, forKeyedSubscript: "s2t" as NSString)
+        }
+        if let sourceObj = ctx.objectForKeyedSubscript("source") {
+            let getVarBlock: @convention(block) () -> String = {
+                Self.getVariable(sourceUrl: sourceKey, key: "__sourceVariable")
+            }
+            sourceObj.setObject(getVarBlock, forKeyedSubscript: "getVariable" as NSString)
+            let putVarBlock: @convention(block) (JSValue) -> Void = { value in
+                Self.putVariable(sourceUrl: sourceKey,
+                                 key: "__sourceVariable",
+                                 value: Self.jsValueString(value))
+            }
+            sourceObj.setObject(putVarBlock, forKeyedSubscript: "putVariable" as NSString)
+            sourceObj.setObject(putVarBlock, forKeyedSubscript: "setVariable" as NSString)
+        }
+        if let cacheObj = ctx.objectForKeyedSubscript("cache") {
+            let cacheGet: @convention(block) (String) -> String = { key in
+                Self.getVariable(sourceUrl: sourceKey, key: "cache:" + key)
+            }
+            cacheObj.setObject(cacheGet, forKeyedSubscript: "get" as NSString)
+            let cachePut: @convention(block) (String, JSValue) -> Void = { key, value in
+                Self.putVariable(sourceUrl: sourceKey,
+                                 key: "cache:" + key,
+                                 value: Self.jsValueString(value))
+            }
+            cacheObj.setObject(cachePut, forKeyedSubscript: "put" as NSString)
+        }
+        // java.connect(url).body()、java.getStringList(规则) 用 JS 包装
+        ctx.evaluateScript("""
+        java.connect = function(u) {
+          var b = java.ajax(u);
+          return { body: function() { return b; },
+                   url: function() { return u; },
+                   headers: function() { return {}; },
+                   code: function() { return b ? 200 : 0; } };
+        };
+        java.getStringList = function(rule) {
+          var text = java.getString(rule);
+          return text ? text.split('\\n') : [];
+        };
+        """)
+        // java.getElements(规则)：包子/笔趣等漫画源目录与正文 JS 靠它
+        // 取元素数组再逐个 attr()/text()，旧桩未定义整段脚本失败。
+        // 元素包装对象带 __elementId，脚本直接 return 元素数组时
+        // evalJS 把它们转回 outerHtml 拼串。
+        if let java = ctx.objectForKeyedSubscript("java") {
+            let getElementsBlock: @convention(block) (String) -> [JSValue] = { rule in
+                Self.jsElementWrappers(rule: rule, elementContext: elementContext,
+                                       baseUrl: baseUrl, context: ctx)
+            }
+            java.setObject(getElementsBlock, forKeyedSubscript: "getElements" as NSString)
+            let getElementBlock: @convention(block) (String) -> JSValue = { rule in
+                Self.jsElementWrappers(rule: rule, elementContext: elementContext,
+                                       baseUrl: baseUrl, context: ctx).first
+                    ?? JSValue(nullIn: ctx)
+            }
+            java.setObject(getElementBlock, forKeyedSubscript: "getElement" as NSString)
+        }
         // 书源 jsLib：自定义函数库，先于规则脚本执行
         if let jsLib = elementContext.jsLib,
            !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1113,16 +1370,109 @@ class RuleEngine {
         }
         let value = ctx.evaluateScript(Self.sanitizeJSDeclarations(js))
         if let value, !value.isUndefined, !value.isNull {
-            return jsValueString(value)
+            return Self.jsResultString(value)
         }
         // 脚本可能只给 result 赋值而不 return
         if let reassigned = ctx.objectForKeyedSubscript("result"),
            !reassigned.isUndefined, !reassigned.isNull {
-            let text = jsValueString(reassigned)
+            let text = Self.jsResultString(reassigned)
             if text != resultText { return text }
             if fallbackToResult { return resultText }
         }
         return fallbackToResult ? resultText : ""
+    }
+
+    /// java.getElements 返回的元素注册表（__elementId → 上下文），
+    /// 脚本 return 元素/元素数组时转回 outerHtml
+    private static var elementRegistry: [String: ElementContext] = [:]
+
+    private static func jsElementWrappers(rule: String,
+                                          elementContext: ElementContext,
+                                          baseUrl: String?,
+                                          context ctx: JSContext) -> [JSValue] {
+        guard !rule.contains("@js:"), !rule.contains("<js>") else { return [] }
+        let body = elementText(elementContext)
+        let elements = (try? RuleEngine().getElements(
+            ruleStr: rule, body: body, baseUrl: baseUrl,
+            jsLib: elementContext.jsLib, sourceUrl: elementContext.sourceUrl,
+            sourceName: elementContext.sourceName,
+            sourceHeader: elementContext.sourceHeader)) ?? []
+        return elements.map { item in
+            let id = UUID().uuidString
+            variableStoreLock.lock()
+            if elementRegistry.count > 2000 { elementRegistry.removeAll() }
+            elementRegistry[id] = item
+            variableStoreLock.unlock()
+            let wrapper = JSValue(newObjectIn: ctx) ?? JSValue(nullIn: ctx)!
+            wrapper.setObject(id, forKeyedSubscript: "__elementId" as NSString)
+            let attrBlock: @convention(block) (JSValue, JSValue) -> String = { nameValue, setValue in
+                let name = Self.jsValueString(nameValue)
+                guard let element = item.element as? Element else { return "" }
+                if !setValue.isUndefined && !setValue.isNull {
+                    try? element.attr(name, Self.jsValueString(setValue))
+                    return Self.jsValueString(setValue)
+                }
+                return (try? element.attr(name)) ?? ""
+            }
+            wrapper.setObject(attrBlock, forKeyedSubscript: "attr" as NSString)
+            let textBlock: @convention(block) () -> String = {
+                RuleEngine().getString(ruleStr: "text", elementContext: item,
+                                       baseUrl: baseUrl)
+            }
+            wrapper.setObject(textBlock, forKeyedSubscript: "text" as NSString)
+            let htmlBlock: @convention(block) () -> String = {
+                Self.elementText(item)
+            }
+            wrapper.setObject(htmlBlock, forKeyedSubscript: "html" as NSString)
+            wrapper.setObject(htmlBlock, forKeyedSubscript: "outerHtml" as NSString)
+            wrapper.setObject(htmlBlock, forKeyedSubscript: "toString" as NSString)
+            return wrapper
+        }
+    }
+
+    /// JS 返回值 → 字符串：元素包装对象/数组转 outerHtml 拼串，
+    /// 其余走 jsValueString
+    private static func jsResultString(_ value: JSValue) -> String {
+        func elementHtml(_ item: JSValue) -> String? {
+            guard item.isObject,
+                  let id = item.objectForKeyedSubscript("__elementId")?.toString(),
+                  !id.isEmpty, id != "undefined" else { return nil }
+            variableStoreLock.lock()
+            let context = elementRegistry[id]
+            variableStoreLock.unlock()
+            guard let context else { return nil }
+            return elementText(context)
+        }
+        if let html = elementHtml(value) { return html }
+        if value.isArray, let array = value.toArray() {
+            let parts = array.compactMap { item -> String? in
+                guard let jsItem = JSValue(object: item, in: value.context)
+                else { return nil }
+                return elementHtml(jsItem) ?? {
+                    let text = jsValueString(jsItem)
+                    return text.isEmpty ? nil : text
+                }()
+            }
+            if !parts.isEmpty { return parts.joined(separator: "\n") }
+        }
+        return jsValueString(value)
+    }
+
+    /// 对整段文本执行 JS 变换（ruleBookInfo.init、ruleContent
+    /// replaceRegex 的 @js: 形式）：result 为输入文本，脚本返回值
+    /// 或改写后的 result 为输出，失败原样返回。
+    static func evalJSTransform(_ js: String, input: String,
+                                baseUrl: String?, jsLib: String?,
+                                sourceUrl: String?, sourceName: String?,
+                                sourceHeader: String?) -> String {
+        let context = ElementContext(element: input, baseUrl: baseUrl)
+        context.jsLib = jsLib
+        context.sourceUrl = sourceUrl
+        context.sourceName = sourceName
+        context.sourceHeader = sourceHeader
+        let output = evalJS(js, elementContext: context, baseUrl: baseUrl,
+                            fallbackToResult: true)
+        return output.isEmpty ? input : output
     }
 
     /// 脚本/jsLib 里 `let result`、`const baseUrl` 等声明会与我们注入的
@@ -1167,6 +1517,17 @@ class RuleEngine {
                 output += getString(ruleStr: String(expr.dropFirst()),
                                     elementContext: elementContext, baseUrl: baseUrl,
                                     rawURLAttrs: rawURLAttrs)
+            } else if expr.hasPrefix("Get(") || expr.hasPrefix("get(") {
+                // {{Get('shunt')}}：读 java.put/source 变量
+                let key = expr
+                    .replacingOccurrences(of: "Get('", with: "")
+                    .replacingOccurrences(of: "get('", with: "")
+                    .replacingOccurrences(of: "Get(\"", with: "")
+                    .replacingOccurrences(of: "get(\"", with: "")
+                    .replacingOccurrences(of: "')", with: "")
+                    .replacingOccurrences(of: "\")", with: "")
+                output += Self.getVariable(
+                    sourceUrl: elementContext.sourceUrl, key: key)
             } else {
                 output += Self.evalJS(expr, elementContext: elementContext, baseUrl: baseUrl)
             }
@@ -1218,9 +1579,17 @@ class RuleEngine {
             if current.isEmpty { return "" }
         }
 
-        guard let found = current.first else { return "" }
-        return try extractAttr(element: found, attr: attr, baseUrl: baseUrl,
-                               rawURLAttrs: rawURLAttrs)
+        // 安卓语义：选择器匹配多个元素时全部取值逐行拼（img@src 取
+        // 本章所有图、span@text 取所有段）。旧版只取第一个，漫画
+        // 正文恒只有一张图（或被后续 JS/replaceRegex 弄没）。
+        var values: [String] = []
+        for found in current {
+            let value = try extractAttr(element: found, attr: attr,
+                                        baseUrl: baseUrl,
+                                        rawURLAttrs: rawURLAttrs)
+            if !value.isEmpty { values.append(value) }
+        }
+        return values.joined(separator: "\n")
     }
     
     /// 从元素提取指定属性
@@ -1248,7 +1617,16 @@ class RuleEngine {
                 let value = try element.attr(name)
                 return resolveUrl(value, baseUrl: baseUrl)
             }
-            return try element.attr(attr)
+            // data-original/data-lazy-src 等懒加载图片属性同样是 URL，
+            // 相对路径要绝对化（链式 JS 时 rawURLAttrs 保持原样）
+            let value = try element.attr(attr)
+            let urlLike: Set<String> = ["data-original", "data-lazy-src",
+                                        "data-url", "data-img", "original",
+                                        "data-echo", "data-actualsrc"]
+            if urlLike.contains(attr.lowercased()) {
+                return rawURLAttrs ? value : resolveUrl(value, baseUrl: baseUrl)
+            }
+            return value
         }
     }
 
@@ -1258,7 +1636,19 @@ class RuleEngine {
         if let str = value as? String { return str }
         if let num = value as? NSNumber { return Self.scalarText(num) }
         if let dict = value as? [String: Any] { return Self.jsonText(dict) }
-        if let array = value as? [Any] { return Self.jsonText(array) }
+        if let array = value as? [Any] {
+            // 字符串/数字数组（图片 URL 列表等）逐行拼，漫画正文靠这个；
+            // 对象数组才给 JSON 文本喂后续 JS
+            let scalars = array.compactMap { item -> String? in
+                if let str = item as? String { return str }
+                if let num = item as? NSNumber { return Self.scalarText(num) }
+                return nil
+            }
+            if scalars.count == array.count {
+                return scalars.filter { !$0.isEmpty }.joined(separator: "\n")
+            }
+            return Self.jsonText(array)
+        }
         return ""
     }
 

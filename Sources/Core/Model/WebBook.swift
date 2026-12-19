@@ -194,35 +194,45 @@ class WebBook {
         guard !body.isEmpty else {
             throw WebBookError.emptyResponse
         }
-        
+
+        // ruleBookInfo.init：先对整页做 JS 变换（繁简/解密/拼 JSON），
+        // 后续字段都在变换后的内容上取（旧版完全忽略 init）
+        var infoBody = body
+        if let initRule = infoRule.initRule,
+           !initRule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            infoBody = Self.applyInitRule(initRule, body: body, source: source,
+                                          baseUrl: redirectUrl)
+        }
+
         // 2. 解析书籍信息
-        let isJson = body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") ||
-                     body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[")
-        
+        let isJson = infoBody.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") ||
+                     infoBody.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[")
+
         let context = ExecutionContext()
         if isJson {
-            context.jsonString = body
+            context.jsonString = infoBody
         } else {
-            context.document = try SwiftSoup.parse(body)
+            context.document = try SwiftSoup.parse(infoBody)
         }
         context.baseURL = URL(string: redirectUrl)
-        
+
         let elementCtx = ElementContext(
-            element: isJson ? (try JSONSerialization.jsonObject(with: body.data(using: .utf8)!) as Any) :
-                     (try SwiftSoup.parse(body) as Any),
+            element: isJson ? ((try? JSONSerialization.jsonObject(with: infoBody.data(using: .utf8) ?? Data())) ?? infoBody) :
+                     ((try? SwiftSoup.parse(infoBody)) ?? infoBody),
             baseUrl: redirectUrl
         )
         elementCtx.jsLib = source.jsLib
         elementCtx.sourceUrl = source.bookSourceUrl
         elementCtx.sourceName = source.bookSourceName
+        elementCtx.sourceHeader = source.header
 
         // 3. 填充书籍信息
         if let name = infoRule.name {
-            let parsed = ruleEngine.getString(ruleStr: name, elementContext: elementCtx, baseUrl: redirectUrl)
+            let parsed = firstLine(ruleEngine.getString(ruleStr: name, elementContext: elementCtx, baseUrl: redirectUrl))
             if !parsed.isEmpty { book.name = parsed }
         }
         if let author = infoRule.author {
-            let parsed = ruleEngine.getString(ruleStr: author, elementContext: elementCtx, baseUrl: redirectUrl)
+            let parsed = firstLine(ruleEngine.getString(ruleStr: author, elementContext: elementCtx, baseUrl: redirectUrl))
             if !parsed.isEmpty { book.author = parsed }
         }
         if let intro = infoRule.intro {
@@ -232,15 +242,17 @@ class WebBook {
         if let coverUrl = infoRule.coverUrl {
             // 链式 JS 规则可能返回相对路径，消费点统一绝对化
             let parsed = absolutize(
-                ruleEngine.getString(ruleStr: coverUrl, elementContext: elementCtx, baseUrl: redirectUrl),
+                firstLine(ruleEngine.getString(ruleStr: coverUrl, elementContext: elementCtx, baseUrl: redirectUrl)),
                 baseUrl: redirectUrl)
             if !parsed.isEmpty { book.coverUrl = parsed }
         }
         if let tocUrl = infoRule.tocUrl {
             let parsed = absolutize(
-                ruleEngine.getString(ruleStr: tocUrl, elementContext: elementCtx, baseUrl: redirectUrl),
+                firstLine(ruleEngine.getString(ruleStr: tocUrl, elementContext: elementCtx, baseUrl: redirectUrl)),
                 baseUrl: redirectUrl)
-            if !parsed.isEmpty { book.tocUrl = parsed }
+            // 规则取不到 tocUrl 就清掉旧值，目录回退到详情页本身；
+            // 旧版保留旧源 tocUrl，换源后目录拉的是上一个源的地址
+            book.tocUrl = parsed
         }
         if let lastChapter = infoRule.lastChapter {
             let parsed = ruleEngine.getString(ruleStr: lastChapter, elementContext: elementCtx, baseUrl: redirectUrl)
@@ -285,7 +297,8 @@ class WebBook {
             baseUrl: redirectUrl,
             jsLib: source.jsLib,
             sourceUrl: source.bookSourceUrl,
-            sourceName: source.bookSourceName
+            sourceName: source.bookSourceName,
+            sourceHeader: source.header
         )
         
         for (index, elementCtx) in elements.enumerated() {
@@ -298,45 +311,48 @@ class WebBook {
                 baseUrl: redirectUrl
             )
             
-            chapter.url = absolutize(ruleEngine.getString(
+            chapter.url = absolutize(firstLine(ruleEngine.getString(
                 ruleStr: tocRule.chapterUrl,
                 elementContext: elementCtx,
                 baseUrl: redirectUrl
-            ), baseUrl: redirectUrl)
+            )), baseUrl: redirectUrl)
             
             if let isVipRule = tocRule.isVip {
                 let vipStr = ruleEngine.getString(ruleStr: isVipRule, elementContext: elementCtx)
                 chapter.isVip = vipStr == "true" || vipStr == "1"
             }
             
-            if !chapter.title.isEmpty {
+            // 有 URL 没标题（chapterName 规则不适配）也保留并给占位名，
+            // 旧版整章丢弃导致「目录为空」；无 URL 的卷标题才丢
+            if !chapter.url.isEmpty {
+                if chapter.title.isEmpty {
+                    chapter.title = "第\(chapters.count + 1)章"
+                }
                 chapters.append(chapter)
             }
         }
-        
+
         // 3. 处理目录分页（nextTocUrl）
         if let nextTocUrlRule = tocRule.nextTocUrl, !nextTocUrlRule.isEmpty {
             var nextBody = body
             var nextRedirectUrl = redirectUrl
             var visitedTocUrls: Set<String> = [nextRedirectUrl]
             var tocPageCount = 0
+            // 目录分页总时限：每页请求最长 30 秒、最多 100 页，
+            // 不设总限换源能卡几十分钟；超时就用已拉到的目录
+            let tocDeadline = Date().addingTimeInterval(60)
 
-            while true {
+            while Date() < tocDeadline {
                 tocPageCount += 1
                 if tocPageCount > 100 { break }
-                let context = ExecutionContext()
-                context.document = try SwiftSoup.parse(nextBody)
-                context.baseURL = URL(string: nextRedirectUrl)
-                
-                let elementCtx = ElementContext(
-                    element: try SwiftSoup.parse(nextBody),
-                    baseUrl: nextRedirectUrl
-                )
+                let elementCtx = Self.bodyElementContext(
+                    body: nextBody, baseUrl: nextRedirectUrl, source: source)
                 elementCtx.jsLib = source.jsLib
                 elementCtx.sourceUrl = source.bookSourceUrl
                 elementCtx.sourceName = source.bookSourceName
+        elementCtx.sourceHeader = source.header
                 let nextUrl = absolutize(
-                    ruleEngine.getString(ruleStr: nextTocUrlRule, elementContext: elementCtx, baseUrl: nextRedirectUrl),
+                    firstLine(ruleEngine.getString(ruleStr: nextTocUrlRule, elementContext: elementCtx, baseUrl: nextRedirectUrl)),
                     baseUrl: nextRedirectUrl)
                 
                 // nextUrl 在两页间来回跳、或每页章节全被过滤时，
@@ -359,7 +375,8 @@ class WebBook {
                     baseUrl: nextRedirectUrl,
                     jsLib: source.jsLib,
                     sourceUrl: source.bookSourceUrl,
-                    sourceName: source.bookSourceName
+                    sourceName: source.bookSourceName,
+                    sourceHeader: source.header
                 )
                 
                 for elementCtx in nextElements {
@@ -367,10 +384,13 @@ class WebBook {
                     chapter.index = chapters.count
                     chapter.title = ruleEngine.getString(ruleStr: tocRule.chapterName, elementContext: elementCtx, baseUrl: nextRedirectUrl)
                     chapter.url = absolutize(
-                        ruleEngine.getString(ruleStr: tocRule.chapterUrl, elementContext: elementCtx, baseUrl: nextRedirectUrl),
+                        firstLine(ruleEngine.getString(ruleStr: tocRule.chapterUrl, elementContext: elementCtx, baseUrl: nextRedirectUrl)),
                         baseUrl: nextRedirectUrl)
-                    
-                    if !chapter.title.isEmpty {
+
+                    if !chapter.url.isEmpty {
+                        if chapter.title.isEmpty {
+                            chapter.title = "第\(chapters.count + 1)章"
+                        }
                         chapters.append(chapter)
                     }
                 }
@@ -378,7 +398,11 @@ class WebBook {
                 if chapters.count > 10000 { break }
             }
         }
-        
+
+        if chapters.isEmpty {
+            throw WebBookError.parseFailed(
+                "目录规则未解析到章节（源：\(source.bookSourceName)，目录页 \(tocUrl)，响应 \(body.count) 字，chapterList 规则：\(tocRule.chapterList ?? "未配置")）")
+        }
         return chapters
     }
     
@@ -416,7 +440,8 @@ class WebBook {
         
         // 2. 解析正文
         let context = ExecutionContext()
-        let isJson = body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{")
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isJson = trimmedBody.hasPrefix("{") || trimmedBody.hasPrefix("[")
         
         if isJson {
             context.jsonString = body
@@ -426,13 +451,14 @@ class WebBook {
         context.baseURL = URL(string: redirectUrl)
         
         let elementCtx = ElementContext(
-            element: isJson ? (try JSONSerialization.jsonObject(with: body.data(using: .utf8)!) as Any) :
-                     (try SwiftSoup.parse(body) as Any),
+            element: isJson ? ((try? JSONSerialization.jsonObject(with: body.data(using: .utf8) ?? Data())) ?? body) :
+                     ((try? SwiftSoup.parse(body)) ?? body),
             baseUrl: redirectUrl
         )
         elementCtx.jsLib = source.jsLib
         elementCtx.sourceUrl = source.bookSourceUrl
         elementCtx.sourceName = source.bookSourceName
+        elementCtx.sourceHeader = source.header
 
         var content = ruleEngine.getString(ruleStr: ruleStr, elementContext: elementCtx, baseUrl: redirectUrl)
         
@@ -440,20 +466,26 @@ class WebBook {
         if let nextContentUrlRule = contentRule.nextContentUrl, !nextContentUrlRule.isEmpty {
             var nextBody = body
             var nextRedirectUrl = redirectUrl
-            
+            // 已访问集合防 A→B→A 来回跳（旧版只比当前页，能连拉 50 页
+            // 重复正文，换源后正文巨大分页卡死）；总时限 45 秒封顶
+            var visitedContentUrls: Set<String> = [nextRedirectUrl]
+            let contentDeadline = Date().addingTimeInterval(45)
+
             for _ in 0..<50 {  // 最多 50 页
-                let nextElementCtx = ElementContext(
-                    element: try SwiftSoup.parse(nextBody),
-                    baseUrl: nextRedirectUrl
-                )
+                if Date() >= contentDeadline { break }
+                let nextElementCtx = Self.bodyElementContext(
+                    body: nextBody, baseUrl: nextRedirectUrl, source: source)
                 nextElementCtx.jsLib = source.jsLib
                 nextElementCtx.sourceUrl = source.bookSourceUrl
                 nextElementCtx.sourceName = source.bookSourceName
+                nextElementCtx.sourceHeader = source.header
                 let nextUrl = absolutize(
-                    ruleEngine.getString(ruleStr: nextContentUrlRule, elementContext: nextElementCtx, baseUrl: nextRedirectUrl),
+                    firstLine(ruleEngine.getString(ruleStr: nextContentUrlRule, elementContext: nextElementCtx, baseUrl: nextRedirectUrl)),
                     baseUrl: nextRedirectUrl)
-                
-                guard !nextUrl.isEmpty, nextUrl != nextRedirectUrl else { break }
+
+                guard !nextUrl.isEmpty, !visitedContentUrls.contains(nextUrl)
+                else { break }
+                visitedContentUrls.insert(nextUrl)
                 
                 let nextAnalyzedUrl = AnalyzeUrl.analyze(
                     ruleUrl: nextUrl,
@@ -464,13 +496,12 @@ class WebBook {
                 nextBody = result.body
                 nextRedirectUrl = result.url
                 
-                let nextElementCtxInner = ElementContext(
-                    element: try SwiftSoup.parse(nextBody),
-                    baseUrl: nextRedirectUrl
-                )
+                let nextElementCtxInner = Self.bodyElementContext(
+                    body: nextBody, baseUrl: nextRedirectUrl, source: source)
                 nextElementCtxInner.jsLib = source.jsLib
                 nextElementCtxInner.sourceUrl = source.bookSourceUrl
                 nextElementCtxInner.sourceName = source.bookSourceName
+                nextElementCtxInner.sourceHeader = source.header
                 let nextContent = ruleEngine.getString(ruleStr: ruleStr, elementContext: nextElementCtxInner, baseUrl: nextRedirectUrl)
                 
                 if !nextContent.isEmpty {
@@ -481,9 +512,14 @@ class WebBook {
         
         // 4. 应用替换规则（净化）
         if let replaceRegex = contentRule.replaceRegex, !replaceRegex.isEmpty {
-            content = applyReplaceRegex(content, regex: replaceRegex)
+            content = applyReplaceRegex(content, regex: replaceRegex,
+                                        source: source, baseUrl: redirectUrl)
         }
-        
+
+        if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw WebBookError.parseFailed(
+                "正文规则未解析到内容（源：\(source.bookSourceName)，章节页 \(chapter.chapterUrl)，响应 \(body.count) 字，content 规则：\(String(ruleStr.prefix(80)))）")
+        }
         return content
     }
     
@@ -524,17 +560,15 @@ class WebBook {
             book.sourceUrl = sourceUrl
             book.sourceName = sourceName
 
-            book.name = ruleEngine.getString(ruleStr: nameRule, elementContext: elementCtx, baseUrl: baseUrl)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            book.author = ruleEngine.getString(ruleStr: authorRule, elementContext: elementCtx, baseUrl: baseUrl)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            book.name = firstLine(ruleEngine.getString(ruleStr: nameRule, elementContext: elementCtx, baseUrl: baseUrl))
+            book.author = firstLine(ruleEngine.getString(ruleStr: authorRule, elementContext: elementCtx, baseUrl: baseUrl))
             // JSON 规则取出的 bookUrl/coverUrl 常是相对路径，这里统一绝对化；
             // 带 ,{...} 配置后缀的只绝对化 URL 部分，后缀保留给后续请求/封面加载
             book.bookUrl = absolutize(
-                ruleEngine.getString(ruleStr: bookUrlRule, elementContext: elementCtx, baseUrl: baseUrl),
+                firstLine(ruleEngine.getString(ruleStr: bookUrlRule, elementContext: elementCtx, baseUrl: baseUrl)),
                 baseUrl: baseUrl)
             let cover = absolutize(
-                ruleEngine.getString(ruleStr: coverUrlRule, elementContext: elementCtx, baseUrl: baseUrl),
+                firstLine(ruleEngine.getString(ruleStr: coverUrlRule, elementContext: elementCtx, baseUrl: baseUrl)),
                 baseUrl: baseUrl)
             book.coverUrl = cover.isEmpty ? nil : cover
             book.intro = ruleEngine.getString(ruleStr: introRule, elementContext: elementCtx, baseUrl: baseUrl)
@@ -564,26 +598,106 @@ class WebBook {
         return AnalyzeUrl.resolveRelative(trimmed, baseUrl: baseUrl)
     }
     
-    // MARK: - 替换正则
-    
-    private static func applyReplaceRegex(_ content: String, regex: String) -> String {
-        var result = content
-        
-        // 支持 "pattern##replacement" 格式
-        let parts = regex.components(separatedBy: "##")
-        if parts.count >= 2 {
-            let pattern = parts[0]
-            let replacement = parts[1]
-            if let reg = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(result.startIndex..., in: result)
-                result = reg.stringByReplacingMatches(in: result, range: range, withTemplate: RuleEngine.safeReplacementTemplate(replacement))
-            }
-        } else if let reg = try? NSRegularExpression(pattern: regex) {
-            let range = NSRange(result.startIndex..., in: result)
-            result = reg.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+    // MARK: - 辅助
+
+    /// 多行结果取第一行非空（tocUrl/nextUrl/chapterUrl 规则匹配到
+    /// 多个元素时逐行拼，URL 只能用第一个）
+    private static func firstLine(_ text: String) -> String {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty } ?? ""
+    }
+
+    /// 整页 body → 元素上下文（JSON 给 JSON 对象，HTML 给 Document）
+    private static func bodyElementContext(body: String, baseUrl: String,
+                                           source: BookSource) -> ElementContext {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isJson = trimmed.hasPrefix("{") || trimmed.hasPrefix("[")
+        let element: Any
+        if isJson, let data = body.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            element = json
+        } else {
+            element = (try? SwiftSoup.parse(body)) ?? body
         }
-        
-        return result
+        let context = ElementContext(element: element, baseUrl: baseUrl)
+        context.jsLib = source.jsLib
+        context.sourceUrl = source.bookSourceUrl
+        context.sourceName = source.bookSourceName
+        context.sourceHeader = source.header
+        return context
+    }
+
+    /// ruleBookInfo.init：@js:/<js> 变换整页；普通规则当字段规则在
+    /// 整页上求值（少见），结果非空才替换。
+    private static func applyInitRule(_ initRule: String, body: String,
+                                      source: BookSource,
+                                      baseUrl: String) -> String {
+        let trimmed = initRule.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("@js:") {
+            return RuleEngine.evalJSTransform(
+                String(trimmed.dropFirst(4)), input: body, baseUrl: baseUrl,
+                jsLib: source.jsLib, sourceUrl: source.bookSourceUrl,
+                sourceName: source.bookSourceName, sourceHeader: source.header)
+        }
+        if trimmed.hasPrefix("<js>"), let close = trimmed.range(of: "</js>") {
+            let js = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 4)..<close.lowerBound])
+            return RuleEngine.evalJSTransform(
+                js, input: body, baseUrl: baseUrl, jsLib: source.jsLib,
+                sourceUrl: source.bookSourceUrl,
+                sourceName: source.bookSourceName, sourceHeader: source.header)
+        }
+        return body
+    }
+
+    /// 带超时的异步操作：超时抛 parseFailed 说明哪一步超时，
+    /// 调用方（阅读/漫画/换源）据此报错可重试，不再无限转圈。
+    static func withTimeout<T>(_ seconds: TimeInterval, step: String,
+                               operation: @escaping () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw WebBookError.parseFailed("\(step)超时（\(Int(seconds))秒），可重试或换源")
+            }
+            guard let result = try await group.next() else {
+                throw WebBookError.parseFailed("\(step)无结果")
+            }
+            group.cancelAll()
+            return result
+        }
+    }
+
+    // MARK: - 替换正则
+
+    /// replaceRegex 格式：##pattern、##pattern##replacement（样本
+    /// 369/396 是这种，旧版按 pattern##replacement 拆，pattern 变
+    /// 空正则、replacement 变原 pattern，正文被插入垃圾串彻底弄坏，
+    /// 漫画「没有解析到图片」主因之一）；也兼容 pattern##replacement
+    /// 与 @js: 脚本变换（result 为正文）。
+    private static func applyReplaceRegex(_ content: String, regex: String,
+                                          source: BookSource,
+                                          baseUrl: String) -> String {
+        let trimmed = regex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("@js:") {
+            return RuleEngine.evalJSTransform(
+                String(trimmed.dropFirst(4)), input: content, baseUrl: baseUrl,
+                jsLib: source.jsLib, sourceUrl: source.bookSourceUrl,
+                sourceName: source.bookSourceName, sourceHeader: source.header)
+        }
+        var patternPart = trimmed
+        if patternPart.hasPrefix("##") {
+            patternPart = String(patternPart.dropFirst(2))
+        }
+        let parts = patternPart.components(separatedBy: "##")
+        guard let pattern = parts.first, !pattern.isEmpty,
+              let reg = try? NSRegularExpression(pattern: pattern) else {
+            return content
+        }
+        let replacement = parts.count > 1 ? parts[1] : ""
+        return reg.stringByReplacingMatches(
+            in: content, range: NSRange(content.startIndex..., in: content),
+            withTemplate: RuleEngine.safeReplacementTemplate(replacement))
     }
 }
 

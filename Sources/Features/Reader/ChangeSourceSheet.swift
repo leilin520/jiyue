@@ -64,9 +64,15 @@ class ChangeSourceViewModel: ObservableObject {
             return
         }
 
-        // 按类型过滤：小说书排除漫画源，漫画书只留漫画源
+        // 按类型过滤：小说书排除漫画源，漫画书只留漫画源。
+        // 漫画书没有漫画源时直接报错，不回退搜小说源（换上也看不了图）
         let isMangaBook = book.type == 2
         let filtered = sources.filter { $0.isImage == isMangaBook }
+        if isMangaBook && filtered.isEmpty {
+            errorMessage = "没有可用的漫画书源（请先导入漫画源）"
+            isSearching = false
+            return
+        }
         let usableSources = filtered.isEmpty ? sources : filtered
         // 主线程快照，子任务不碰 CoreData 对象；当前源排最前
         let originNormEarly = Book.normalizedSourceURL(book.origin)
@@ -199,10 +205,14 @@ class ChangeSourceViewModel: ObservableObject {
         book.source = result.source
 
         do {
-            // 先拉详情拿 tocUrl（失败不致命，目录可能就在详情页）
-            try? await WebBook.getBookInfo(source: result.source, book: book)
-            let webChapters = try await WebBook.getChapterList(
-                source: result.source, book: book)
+            // 先拉详情拿 tocUrl（失败不致命，目录可能就在详情页）；
+            // 详情+目录各设总超时，旧版无超时换源能无限转圈
+            try? await WebBook.withTimeout(30, step: "拉取新源详情") {
+                try await WebBook.getBookInfo(source: result.source, book: book)
+            }
+            let webChapters = try await WebBook.withTimeout(60, step: "拉取新源目录") {
+                try await WebBook.getChapterList(source: result.source, book: book)
+            }
             let usable = webChapters.filter { !$0.url.isEmpty }
             guard !usable.isEmpty else {
                 throw NSError(domain: "JiyueChangeSource", code: 1, userInfo: [
@@ -353,7 +363,10 @@ struct ChangeSourceSheet: View {
     private var resultListView: some View {
         List {
             ForEach(viewModel.results) { result in
-                SourceResultRow(result: result) {
+                SourceResultRow(
+                    result: result,
+                    isSwitching: viewModel.switchingSourceId == result.id,
+                    isDisabled: viewModel.switchingSourceId != nil) {
                     Task {
                         do {
                             try await viewModel.changeSource(
@@ -377,6 +390,8 @@ struct ChangeSourceSheet: View {
 
 struct SourceResultRow: View {
     let result: ChangeSourceResult
+    var isSwitching: Bool = false
+    var isDisabled: Bool = false
     let onSelect: () -> Void
     
     var body: some View {
@@ -421,9 +436,11 @@ struct SourceResultRow: View {
                 }
                 
                 Spacer()
-                
-                // 选择箭头
-                if !result.isCurrentSource {
+
+                if isSwitching {
+                    ProgressView()
+                } else if !result.isCurrentSource {
+                    // 选择箭头
                     Image(systemName: "chevron.right")
                         .foregroundColor(.secondary)
                         .font(.caption)
@@ -431,6 +448,6 @@ struct SourceResultRow: View {
             }
             .padding(.vertical, 4)
         }
-        .disabled(result.isCurrentSource)
+        .disabled(result.isCurrentSource || isDisabled)
     }
 }

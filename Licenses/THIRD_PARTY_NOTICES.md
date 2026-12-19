@@ -8,6 +8,11 @@
 - 许可：GPL-3.0，完整文本见 [LICENSE-GPL-3.0.txt](LICENSE-GPL-3.0.txt)；Legado 相关许可见 [Legado-LICENSE.txt](Legado-LICENSE.txt)。
 - 材料：阅读器主体代码（书架、发现、订阅、搜索、阅读、听书、书源规则引擎等），经插件化改造后并入本插件 Sources/。
 
+## 漫画 tab（仅 IPA 版，移植自漫画插件）
+
+- 材料：己阅独立 App（IPA 版）底部「漫画」tab 的全部代码，位于 Sources/MangaTab/，移植自 lei 自有的 Gnoix 漫画插件（MangaReader，导入开源阅读 Legado 漫画源与 Venera 源）；类型统一加 MangaTab 前缀，SwiftSoup 复用己阅已并入的 VendorSwiftSoup，未重复引入。插件版不包含此目录（project.yml 插件 target excludes MangaTab/**，且文件内有 #if JIYUE_APP 条件编译）。
+- 许可：与本项目整体一致，按 GPL-3.0 分发，完整文本见 [LICENSE-GPL-3.0.txt](LICENSE-GPL-3.0.txt)；分发 IPA 产物时须同时提供对应源码与本许可说明。Venera 源运行时按其公开 JS API 重新实现，未包含 Venera 本体代码。
+
 ## SwiftSoup（源码并入）
 
 - 项目：<https://github.com/scinfu/SwiftSoup>。

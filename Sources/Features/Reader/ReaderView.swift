@@ -114,7 +114,7 @@ struct ReaderView: View {
 
                 AutoPageTurnOverlay(manager: autoPageTurnManager)
 
-                // 加载指示器
+                // 加载指示器：不拦截触摸，加载/分页中底栏换源仍可点
                 if viewModel.isLoading {
                     ProgressView()
                         .scaleEffect(1.5)
@@ -122,6 +122,7 @@ struct ReaderView: View {
                         .background(Color.black.opacity(0.7))
                         .foregroundColor(.white)
                         .cornerRadius(10)
+                        .allowsHitTesting(false)
                 }
 
                 // 错误提示：书源找不到时给「换源」入口（换源成功自动重载本书），
@@ -131,13 +132,23 @@ struct ReaderView: View {
                         Text(error)
                             .foregroundColor(.white)
                             .multilineTextAlignment(.center)
-                        if viewModel.sourceMissing && !book.isLocal {
+                        if !book.isLocal {
+                            // 任何加载错误都给重试+换源出口，不再是
+                            // 只能点掉的死路（换源慢/正文超时时尤其）
                             HStack(spacing: 12) {
-                                Button("换源") {
+                                Button("重试") {
                                     viewModel.errorMessage = nil
-                                    showingChangeSource = true
+                                    viewModel.sourceMissing = false
+                                    viewModel.loadBook(book)
                                 }
                                 .buttonStyle(.borderedProminent)
+                                Button("换源") {
+                                    viewModel.errorMessage = nil
+                                    viewModel.sourceMissing = false
+                                    showingChangeSource = true
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(.white)
                                 Button("关闭") {
                                     viewModel.errorMessage = nil
                                     viewModel.sourceMissing = false
@@ -152,8 +163,8 @@ struct ReaderView: View {
                     .cornerRadius(8)
                     .padding()
                     .onTapGesture {
-                        // 有换源按钮时不靠点按关闭，避免误触把入口点没
-                        if !viewModel.sourceMissing {
+                        // 有重试/换源按钮时不靠点按关闭，避免误触把入口点没
+                        if book.isLocal {
                             viewModel.errorMessage = nil
                         }
                     }
@@ -192,6 +203,12 @@ struct ReaderView: View {
             }
             .onChange(of: viewModel.currentPageIndex) { _ in
                 autoPageTurnManager.reset()
+            }
+            .onChange(of: viewModel.isLoading) { loading in
+                // 加载中强制显示顶/底栏，换源按钮始终可达
+                if loading && !showUI {
+                    withAnimation { showUI = true }
+                }
             }
             .onChange(of: viewModel.currentChapterIndex) { index in
                 if !isScrubbing {

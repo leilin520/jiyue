@@ -71,6 +71,11 @@ class ReaderViewModel: ObservableObject {
     // MARK: - 私有属性
     private var ruleEngine: RuleEngine = RuleEngine()
     private var loadTask: Task<Void, Never>?
+    /// 章节加载代次：换源/跳章后旧加载回来不覆盖新状态，
+    /// isLoading 也不被旧任务提前清掉或永久挂住
+    private var chapterLoadGeneration = 0
+    /// 上次加载的书+源标识，换源后清旧正文避免旧文配新标题分页
+    private var lastLoadedBookKey: String?
     private var downloadTask: Task<Void, Never>?
     private var statusTask: Task<Void, Never>?
     /// 当前章未净化的原文，替换规则改动后可直接重新净化，无需重新拉取
@@ -147,11 +152,24 @@ class ReaderViewModel: ObservableObject {
     // MARK: - 加载书籍
     func loadBook(_ book: Book) {
         loadTask?.cancel()
+        chapterLoadGeneration += 1
         currentBook = book
         isLoading = true
         errorMessage = nil
         sourceMissing = false
+        // 换了书或换了源：清旧正文/页数，旧版旧正文留着与新目录
+        // 一起重新分页，表现为换源后长时间卡「分页中…」
+        let bookKey = "\(book.bookId.uuidString)|\(book.origin)|\(book.bookUrl)"
+        if lastLoadedBookKey != bookKey {
+            lastLoadedBookKey = bookKey
+            chapterContent = nil
+            rawChapterContent = nil
+            currentChapter = nil
+            totalPages = 0
+            currentPageIndex = 0
+        }
 
+        let generation = chapterLoadGeneration
         loadTask = Task {
             do {
                 try Task.checkCancellation()
@@ -172,10 +190,14 @@ class ReaderViewModel: ObservableObject {
                     try await loadChapter(at: chapterIndex, restorePageIndex: restorePage)
                 }
                 
-                isLoading = false
+                if generation == chapterLoadGeneration
+                    || !Task.isCancelled {
+                    isLoading = false
+                }
             } catch is CancellationError {
-                isLoading = false
+                if !Task.isCancelled { isLoading = false }
             } catch {
+                guard !Task.isCancelled else { return }
                 presentError(error, prefix: "加载失败")
                 isLoading = false
             }
@@ -188,6 +210,7 @@ class ReaderViewModel: ObservableObject {
         
         let context = CoreDataStack.shared.viewContext
         var chapters = try context.fetch(request)
+            .filter { !$0.isDeleted }
 
         if chapters.isEmpty, !book.isLocal {
             // origin 存的是书源 URL（安卓备份/搜索/发现/换源一致），
@@ -237,17 +260,36 @@ class ReaderViewModel: ObservableObject {
         // 先拉正文、成功后再切章号/标题/页码。旧版先切状态再拉取：
         // 加载期间旧正文配新标题重新分页、页码 100000 越界整页空白；
         // 拉取失败时进度已落盘到没读到的章。失败则状态原样不动。
+        chapterLoadGeneration += 1
+        let generation = chapterLoadGeneration
         isLoading = true
         let target = chapters[index]
+        guard !target.isDeleted else {
+            isLoading = false
+            throw ReaderError.parseFailed("本章已被删除（可能刚换源），请重试")
+        }
 
         do {
             let content: String
-            if let cachedContent = try? await loadCachedChapter(target) {
+            if let cachedContent = try? await loadCachedChapter(target),
+               !cachedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 content = cachedContent
             } else {
-                content = try await fetchChapterContent(target)
-                // 缓存写失败不该让已拉到的正文整章失败
-                try? await cacheChapter(target, content: content)
+                // 正文拉取总超时 45 秒（含 nextContentUrl 分页），
+                // 超时报错可重试/换源，旧版每页 30 秒×50 页无限等
+                content = try await WebBook.withTimeout(45, step: "拉取本章正文") {
+                    try await self.fetchChapterContent(target)
+                }
+                guard generation == chapterLoadGeneration else { return }
+                if !target.isDeleted {
+                    // 缓存写失败不该让已拉到的正文整章失败
+                    try? await cacheChapter(target, content: content)
+                }
+            }
+            guard generation == chapterLoadGeneration else { return }
+            guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ReaderError.parseFailed(
+                    "本章正文为空（\(target.title)），可重试或换源")
             }
 
             currentChapterIndex = index
@@ -258,6 +300,7 @@ class ReaderViewModel: ObservableObject {
             currentPageIndex = max(0, restorePageIndex ?? 0)
             durChapterPos = Int32(currentPageIndex)
             isLoading = false
+            errorMessage = nil
             saveProgress()
 
             // 预加载前后章节
@@ -269,12 +312,14 @@ class ReaderViewModel: ObservableObject {
                 )
             }
         } catch {
+            // 过期加载（已换源/跳章）的失败不弹错、不清新加载状态
+            guard generation == chapterLoadGeneration else { return }
             presentError(error, prefix: "加载章节失败")
             isLoading = false
             throw error
         }
     }
-    
+
     // MARK: - 章节导航
     func prevChapter() async {
         guard currentChapterIndex > 0 else { return }
@@ -343,10 +388,14 @@ class ReaderViewModel: ObservableObject {
     func refreshCurrentChapter() async {
         guard !isLoading, chapters.indices.contains(currentChapterIndex) else { return }
         let chapter = chapters[currentChapterIndex]
+        guard !chapter.isDeleted else { return }
         let page = currentPageIndex
         isLoading = true
         do {
-            let content = try await fetchChapterContent(chapter)
+            let content = try await WebBook.withTimeout(45, step: "刷新本章正文") {
+                try await self.fetchChapterContent(chapter)
+            }
+            guard !chapter.isDeleted else { isLoading = false; return }
             rawChapterContent = content
             chapterContent = applyReplaceRulesIfNeeded(content, chapter: chapter)
             updateWordCount(chapter, content: content)

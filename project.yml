@@ -42,8 +42,11 @@ targets:
     sources:
       # 整包覆盖旧己阅仓库时旧文件不会被删（JuyueApp/JuyueCore 等），
       # 必须 excludes 掉，否则旧代码会和新代码一起编译、重复类型必挂。
+      # MangaTab/** 是 IPA 版漫画 tab，插件版不编译（文件内另有
+      # #if JIYUE_APP 双保险）；JiyueApp target 不排除、正常包含。
       - path: Sources
         excludes:
+          - "MangaTab/**"
           - "JuyueApp/**"
           - "JuyueCore/**"
           - "LegadoCore/**"

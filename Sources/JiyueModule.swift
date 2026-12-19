@@ -14,7 +14,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "1.2.0"
+        version: "1.3.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -50,15 +50,22 @@ public final class JiyueModule: GnoixModule {
 }
 #endif
 
-/// 己阅根视图：头像最左 + 书架/发现/订阅分段胶囊 + 搜索/当前页功能按钮右上角。
-/// 墓碑模式：三页首次访问才构建，之后保活冻结——非当前页不显示、
+/// 己阅根视图。
+/// 插件版：头像最左 + 书架/发现/订阅分段胶囊 + 搜索/当前页功能按钮
+/// 右上角，无底部栏、无漫画页。
+/// IPA 版（JIYUE_APP）：顶栏只留左自定义图标 + 右搜索/功能按钮
+/// （中间无胶囊），底部五栏导航 书架/发现/订阅/漫画/我的；
+/// 漫画页为移植的漫画插件（Sources/MangaTab/，阅读+Venera 两类源），
+/// 我的为现有设置页（阅读统计入口在其中）。
+/// 墓碑模式：各页首次访问才构建，之后保活冻结——非当前页不显示、
 /// 不可交互、不刷新、网络任务由各页按 jiyuePageActive 取消/暂停；
 /// 切回解冻，状态与滚动位置保留，不重建。
-/// 顶栏搜索按当前页分流：书架/发现打开书籍搜索，订阅页打开订阅源
-/// 搜索（按名称/分组过滤订阅源列表，见 JiyueTopBarState.rssSearchPresented）；
+/// 顶栏搜索按当前页分流：书架/发现/我的打开书籍搜索，订阅页打开
+/// 订阅源搜索（见 JiyueTopBarState.rssSearchPresented），IPA 漫画页
+/// 打开漫画搜书（mangaSearchPresented）；
 /// 右上角按钮由各页注册（JiyueTopBarState，见 MainTabView.swift）：
-/// 书架 ellipsis.circle 菜单、发现刷新、订阅列表/图册切换与导入。
-/// 阅读时隐藏插件顶栏胶囊
+/// 书架 ellipsis.circle 菜单、发现刷新、订阅列表/图册切换与导入、
+/// IPA 漫画功能菜单。阅读时隐藏顶栏（IPA 版同时隐藏底栏）。
 @MainActor
 final class JiyueChrome: ObservableObject {
     static let shared = JiyueChrome()
@@ -88,8 +95,24 @@ struct JiyueRootView: View {
                 if visitedPages.contains(2) {
                     page(2) { NavigationStack { RSSSubscriptionView() } }
                 }
+                #if JIYUE_APP
+                // IPA 版五栏：3 漫画（MangaTab，阅读+Venera 两类源）/
+                // 4 我的（现有设置页，阅读统计入口在其中）。
+                // 插件版无此两页，顶栏三栏不变。
+                if visitedPages.contains(3) {
+                    page(3) { MangaTabRootView() }
+                }
+                if visitedPages.contains(4) {
+                    page(4) { SettingsView() }
+                }
+                #endif
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #if JIYUE_APP
+            if !chrome.readerActive {
+                bottomBar
+            }
+            #endif
         }
         .onChange(of: selection) { newValue in
             visitedPages.insert(newValue)
@@ -123,6 +146,66 @@ struct JiyueRootView: View {
             .zIndex(selection == index ? 1 : 0)
     }
 
+    #if JIYUE_APP
+    /// IPA 版顶栏：左自定义图标、右搜索+当前页功能按钮，中间不放
+    /// 分段胶囊（导航在底部五栏）。外观与插件版顶栏同一胶囊条。
+    private var topBar: some View {
+        HStack(spacing: 0) {
+            TopBarIconView()
+            Spacer()
+            searchAndTrailing
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(height: 56)
+        .background(.ultraThinMaterial, in: Capsule())
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+    }
+
+    /// IPA 版底部导航：书架 / 发现 / 订阅 / 漫画 / 我的。
+    /// 切页只改 selection，墓碑保活与冻结逻辑与插件版一致。
+    private var bottomBar: some View {
+        HStack(spacing: 0) {
+            ForEach([(0, "书架", "books.vertical.fill"),
+                     (1, "发现", "safari"),
+                     (2, "订阅", "dot.radiowaves.left.and.right"),
+                     (3, "漫画", "photo.stack.fill"),
+                     (4, "我的", "person.crop.circle.fill")],
+                    id: \.0) { index, title, icon in
+                Button {
+                    selection = index
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: icon)
+                            .font(.system(size: 20,
+                                          weight: selection == index ? .semibold : .regular))
+                        Text(title)
+                            .font(.system(size: 11,
+                                          weight: selection == index ? .semibold : .regular))
+                    }
+                    .foregroundColor(selection == index ? .accentColor : .secondary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityAddTraits(selection == index ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.top, 4)
+        .background {
+            ZStack(alignment: .top) {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .ignoresSafeArea(edges: .bottom)
+                Divider()
+            }
+        }
+    }
+    #else
     private var topBar: some View {
         // 三段居中：左右两区等宽（头像靠左、按钮靠右），中间分段
         // 固定宽，右边按钮颗数随页面变（订阅 2 颗、其余 1 颗）也
@@ -141,32 +224,8 @@ struct JiyueRootView: View {
                     .frame(width: segmentWidth)
                     // 中间三栏上移一点（仍严格居中，左右等宽不变）
                     .offset(y: -2)
-                HStack(spacing: 4) {
-                    Button {
-                        // 搜索与当前页关联：订阅页搜订阅源（名称/分组），
-                        // 书架/发现搜书，行为不变
-                        if selection == 2 {
-                            topBarState.rssSearchPresented = true
-                        } else {
-                            showsSearch = true
-                        }
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 20, weight: .semibold))
-                            .frame(width: 28, height: 42)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(selection == 2 ? "搜索订阅源" : "搜索书籍")
-                    // 当前页注册的右上角按钮（书架 ellipsis 菜单 / 发现刷新 /
-                    // 订阅切换与导入）；页下标不匹配时不显示，避免串页。
-                    // font 环境传进 AnyView，各页图标一并放大到 20。
-                    if topBarState.trailingPage == selection,
-                       let trailing = topBarState.trailing {
-                        trailing
-                            .font(.system(size: 20, weight: .medium))
-                    }
-                }
-                .frame(width: sideWidth, alignment: .trailing)
+                searchAndTrailing
+                    .frame(width: sideWidth, alignment: .trailing)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -176,8 +235,50 @@ struct JiyueRootView: View {
         .padding(.horizontal, 10)
         .padding(.top, 2)
     }
+    #endif
 
+    /// 顶栏右上角：搜索 + 当前页注册的功能按钮。
+    /// 搜索按当前页分流：订阅页搜订阅源，IPA 漫画页搜漫画，
+    /// 其余（书架/发现/我的）搜书。
+    private var searchAndTrailing: some View {
+        HStack(spacing: 4) {
+            Button {
+                // 页 3（漫画）仅 IPA 版存在，插件版 selection 永不为 3
+                switch selection {
+                case 2: topBarState.rssSearchPresented = true
+                case 3: topBarState.mangaSearchPresented = true
+                default: showsSearch = true
+                }
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 20, weight: .semibold))
+                    .frame(width: 28, height: 42)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(searchAccessibilityLabel)
+            // 当前页注册的右上角按钮（书架 ellipsis 菜单 / 发现刷新 /
+            // 订阅切换与导入 / IPA 漫画功能菜单）；页下标不匹配时不
+            // 显示，避免串页。font 环境传进 AnyView，各页图标一并
+            // 放大到 20。
+            if topBarState.trailingPage == selection,
+               let trailing = topBarState.trailing {
+                trailing
+                    .font(.system(size: 20, weight: .medium))
+            }
+        }
+    }
+
+    private var searchAccessibilityLabel: String {
+        switch selection {
+        case 2: return "搜索订阅源"
+        case 3: return "搜索漫画"
+        default: return "搜索书籍"
+        }
+    }
+
+    #if !JIYUE_APP
     /// 书架/发现/订阅胶囊气泡：整组一个胶囊底，选中项白色胶囊气泡
+    /// （仅插件版顶栏使用；IPA 版导航在底部五栏，顶栏无胶囊）
     private var segmentControl: some View {
         HStack(spacing: 2) {
             ForEach([(0, "书架"), (1, "发现"), (2, "订阅")], id: \.0) { index, title in
@@ -215,4 +316,5 @@ struct JiyueRootView: View {
                 .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
         }
     }
+    #endif
 }

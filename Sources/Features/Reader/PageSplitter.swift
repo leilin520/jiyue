@@ -231,7 +231,8 @@ final class PageSplitter {
         }
 
         // 页末匀空白：把每页剩余高度匀到行距里（末页太短不匀）
-        if config.layout.justifyPageBottom {
+        // 页数太多时逐页 measure 的额外排版成本翻倍，跳过匀空白
+        if config.layout.justifyPageBottom, pages.count <= 60 {
             pages = pages.enumerated().map { index, page in
                 justifyPageBottom(page, config: config,
                                   isLastPage: index == pages.count - 1)
@@ -394,10 +395,14 @@ final class PageSplitter {
     }
 
     private static var separatorImageCache: [String: UIImage] = [:]
+    private static let separatorCacheLock = NSLock()
 
     private static func separatorImage(lines: Int, width: CGFloat, color: UIColor) -> UIImage {
         let key = "\(lines)|\(Int(width))|\(color.readerHexString)"
-        if let cached = separatorImageCache[key] { return cached }
+        separatorCacheLock.lock()
+        let cached = separatorImageCache[key]
+        separatorCacheLock.unlock()
+        if let cached { return cached }
         let height = separatorHeight(lines: lines)
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: max(width, 1),
                                                              height: height))
@@ -415,8 +420,10 @@ final class PageSplitter {
             }
             cg.strokePath()
         }
+        separatorCacheLock.lock()
         if separatorImageCache.count > 24 { separatorImageCache.removeAll() }
         separatorImageCache[key] = image
+        separatorCacheLock.unlock()
         return image
     }
 
@@ -568,6 +575,20 @@ final class PageSplitter {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
 
+        // 换源后新源正文可能带整页 HTML/img 标签（规则没净化干净）：
+        // 标签原样进 TextKit 会排成几百页乱码且分页极慢。剥标签、
+        // <br>/<p> 转换行、图片占位；剥完为空且原文有图时给明确提示
+        if result.contains("<") {
+            result = stripHTML(result)
+        }
+        // 超长正文封顶（正常一章几千到几万字；几十万字多半是
+        // nextContentUrl 串了整本书或规则抓了整页），防分页卡死
+        let maxLength = 200_000
+        if result.count > maxLength {
+            result = String(result.prefix(maxLength))
+                + "\n（本章内容过长，已截断显示；可换源重试）"
+        }
+
         // 简繁转换（系统 CFStringTransform）
         switch layout.scriptConversion {
         case .original:
@@ -585,11 +606,48 @@ final class PageSplitter {
             result = smartSegment(result)
         }
 
-        // 压缩连续空行、去首尾空白
-        while result.contains("\n\n\n") {
-            result = result.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        // 压缩连续空行（单次正则，旧版 while+全串替换长文 O(n²)）、
+        // 去首尾空白
+        if let regex = try? NSRegularExpression(pattern: "\n{3,}") {
+            result = regex.stringByReplacingMatches(
+                in: result, range: NSRange(result.startIndex..., in: result),
+                withTemplate: "\n\n")
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 剥 HTML：块级标签转换行、img 占位、其余标签删除、实体解码。
+    /// 只在正文含 "<" 时走，正则均为线性扫描。
+    private static func stripHTML(_ text: String) -> String {
+        var result = text
+        func replace(_ pattern: String, _ template: String) {
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern, options: [.caseInsensitive]) else { return }
+            result = regex.stringByReplacingMatches(
+                in: result, range: NSRange(result.startIndex..., in: result),
+                withTemplate: template)
+        }
+        let hadImage = result.lowercased().contains("<img")
+        replace(#"<script[\s\S]*?</script>"#, "")
+        replace(#"<style[\s\S]*?</style>"#, "")
+        replace(#"<br\s*/?>"#, "\n")
+        replace(#"</(p|div|li|h[1-6]|tr|section|article)>"#, "\n")
+        replace(#"<img[^>]*>"#, "[图片]")
+        replace(#"<[^>]+>"#, "")
+        result = result
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+        if result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || result.trimmingCharacters(in: .whitespacesAndNewlines) == "[图片]" {
+            return hadImage
+                ? "本章为图片内容，文本阅读器无法显示。请返回用漫画方式打开，或换源重试。"
+                : result
+        }
+        return result
     }
 
     private static func convertScript(_ text: String, transform: String) -> String {
@@ -604,10 +662,14 @@ final class PageSplitter {
         let sentenceEnders: Set<Character> = ["。", "！", "？", "…", "」", "』", "”", "’", ".", "!", "?"]
         var paragraphs: [String] = []
         var buffer = ""
+        // buffer.count 是 O(n) 字素计数，每行都查会让长章 O(n²)
+        // （换源后超长无换行正文卡「分页中」主因之一），增量维护
+        var bufferCount = 0
         func flush() {
             let trimmed = buffer.trimmingCharacters(in: .whitespaces)
             if !trimmed.isEmpty { paragraphs.append(trimmed) }
             buffer = ""
+            bufferCount = 0
         }
         for rawLine in text.components(separatedBy: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -617,14 +679,16 @@ final class PageSplitter {
             }
             if buffer.isEmpty {
                 buffer = line
+                bufferCount = line.count
             } else {
                 // 中英文之间补空格，纯中文直接拼
                 let needSpace = buffer.last.map { $0.isASCII && $0.isLetter } == true
                     && line.first.map { $0.isASCII && $0.isLetter } == true
                 buffer += (needSpace ? " " : "") + line
+                bufferCount += line.count + (needSpace ? 1 : 0)
             }
             let endsSentence = buffer.last.map { sentenceEnders.contains($0) } == true
-            if buffer.count >= targetLength && endsSentence {
+            if bufferCount >= targetLength && endsSentence {
                 flush()
             }
         }
@@ -646,24 +710,31 @@ final class PageSplitter {
                 continue
             }
             var chunk = ""
+            // chunk.count 每字查一次是 O(n²)，增量计数
+            var chunkCount = 0
             var index = paragraph.startIndex
             while index < paragraph.endIndex {
                 let char = paragraph[index]
                 chunk.append(char)
+                chunkCount += 1
                 let next = paragraph.index(after: index)
                 let isSentenceEnd = "。！？…".contains(char)
                 // 句末标点后跟右引号/右括号时连它们一起收尾
                 let nextIsCloser = next < paragraph.endIndex
                     && "」』”’）】".contains(paragraph[next])
-                if chunk.count >= target && isSentenceEnd && !nextIsCloser {
+                // 无句末标点的超长段（URL/图片标签串）硬切，防单段
+                // 几万字进 TextKit 一行排不完
+                if (chunkCount >= target && isSentenceEnd && !nextIsCloser)
+                    || chunkCount >= maxParagraph * 2 {
                     output.append(chunk)
                     chunk = ""
+                    chunkCount = 0
                 }
                 index = next
             }
             if !chunk.isEmpty {
                 // 尾巴太短就并回上一段，避免孤段
-                if chunk.count < 40, let last = output.last, last.count < maxParagraph {
+                if chunkCount < 40, let last = output.last, last.count < maxParagraph {
                     output[output.count - 1] = last + chunk
                 } else {
                     output.append(chunk)

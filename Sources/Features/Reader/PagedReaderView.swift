@@ -32,6 +32,10 @@ struct PagedReaderView: View {
     @State private var pages: [NSAttributedString] = []
     @State private var fullText: NSAttributedString?
     @State private var containerSize: CGSize = .zero
+    /// 异步分页状态：分页在后台跑，主线程不阻塞，底栏换源随时可点
+    @State private var isPaginating = false
+    @State private var paginationSlow = false
+    @State private var splitGeneration = 0
 
     private var layout: ReadLayoutConfig { layoutStore.config }
 
@@ -113,7 +117,16 @@ struct PagedReaderView: View {
                             if viewModel.isLoading {
                                 ProgressView()
                             } else if viewModel.chapterContent != nil {
-                                ProgressView("分页中...")
+                                VStack(spacing: 10) {
+                                    ProgressView("分页中...")
+                                    if paginationSlow {
+                                        Text("本章内容较长，分页较慢。可点底栏换源，或稍候。")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                            .multilineTextAlignment(.center)
+                                            .padding(.horizontal)
+                                    }
+                                }
                             } else {
                                 Text("暂无内容")
                                     .foregroundColor(.secondary)
@@ -453,25 +466,84 @@ struct PagedReaderView: View {
 
     // MARK: - 分页 / 同步
 
+    /// 异步分页：旧版在主线程同步 TextKit 排版，换源后正文超长/
+    /// 带图片标签时整界面冻住，底栏换源点了没反应、卡「分页中…」。
+    /// 现在后台计算 + 代次丢弃过期结果 + 看门狗：8 秒没好提示可
+    /// 换源，15 秒还没好用纯文本粗分兜底先能读（后台结果回来再替换）。
     private func splitPages() {
         guard let content = viewModel.chapterContent, !content.isEmpty else {
+            splitGeneration += 1
             pages = []
             fullText = nil
+            isPaginating = false
+            paginationSlow = false
             return
         }
         guard containerSize.width > 0, containerSize.height > 0 else { return }
 
+        splitGeneration += 1
+        let generation = splitGeneration
         let config = PageConfig(layout: layout, containerSize: containerSize)
-        let result = PageSplitCache.shared.getOrSplit(
-            text: content, title: viewModel.currentChapter?.title, config: config)
+        let title = viewModel.currentChapter?.title
+        isPaginating = true
+        paginationSlow = false
 
-        let oldPage = viewModel.currentPageIndex
-        pages = result.pages
-        fullText = result.fullText
-        viewModel.totalPages = result.totalPages
-        if oldPage >= pages.count {
-            viewModel.currentPageIndex = max(0, pages.count - 1)
+        Task.detached(priority: .userInitiated) {
+            let result = PageSplitCache.shared.getOrSplit(
+                text: content, title: title, config: config)
+            await MainActor.run {
+                guard generation == splitGeneration else { return }
+                isPaginating = false
+                paginationSlow = false
+                let oldPage = viewModel.currentPageIndex
+                pages = result.pages
+                fullText = result.fullText
+                viewModel.totalPages = result.totalPages
+                if oldPage >= pages.count {
+                    viewModel.currentPageIndex = max(0, pages.count - 1)
+                }
+            }
         }
+
+        // 看门狗
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard generation == splitGeneration, isPaginating else { return }
+            paginationSlow = true
+            try? await Task.sleep(nanoseconds: 7_000_000_000)
+            guard generation == splitGeneration, isPaginating,
+                  pages.isEmpty else { return }
+            // 兜底：按字数粗分纯文本页，先能读、能换源，不再无限转圈
+            let fallback = Self.fallbackPages(content: content, config: config)
+            pages = fallback
+            fullText = fallback.first
+            viewModel.totalPages = fallback.count
+            if viewModel.currentPageIndex >= fallback.count {
+                viewModel.currentPageIndex = max(0, fallback.count - 1)
+            }
+        }
+    }
+
+    /// 看门狗兜底分页：剥标签后按约一页字数切块（不做 TextKit 排版）
+    private static func fallbackPages(content: String,
+                                      config: PageConfig) -> [NSAttributedString] {
+        let processed = PageSplitter.preprocess(content, layout: config.layout)
+        let charsPerPage = 900
+        var result: [NSAttributedString] = []
+        var index = processed.startIndex
+        while index < processed.endIndex {
+            let end = processed.index(index, offsetBy: charsPerPage,
+                                      limitedBy: processed.endIndex)
+                ?? processed.endIndex
+            let chunk = String(processed[index..<end])
+            result.append(PageSplitter.buildAttributedString(
+                processedText: chunk, title: nil, config: config))
+            index = end
+            if result.count > 500 { break }
+        }
+        return result.isEmpty
+            ? [NSAttributedString(string: "本章内容为空，可换源重试")]
+            : result
     }
 
     /// 把排版配置镜像到 ViewModel（旧代码/工具栏读 viewModel 的字段）
