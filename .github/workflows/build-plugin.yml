@@ -103,10 +103,22 @@ jobs:
             build
           APP=DerivedDataApp/Build/Products/Release-iphoneos/Jiyue.app
           test -f "$APP/Jiyue" || { echo "app binary missing"; exit 1; }
+          test -f "$APP/Info.plist" || { echo "app Info.plist missing"; exit 1; }
+          test -f "$APP/Assets.car" || { echo "app Assets.car (icon) missing"; exit 1; }
+          echo "--- app Info.plist ---"
+          plutil -p "$APP/Info.plist"
+          plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw "$APP/Info.plist" || { echo "CFBundleIcons missing in built Info.plist"; exit 1; }
+          ls "$APP" | grep -i "AppIcon\|Assets.car" || { echo "no icon files in .app"; exit 1; }
           rm -rf Payload Jiyue.ipa
           mkdir Payload
           cp -R "$APP" Payload/
-          ditto -c -k Payload Jiyue.ipa
+          # 必须 --keepParent：不加 ditto 会剥掉 Payload 层，IPA 里只剩
+          # Jiyue.app，LiveContainer 等按 Payload/*.app 找会报没有文件。
+          ditto -c -k --norsrc --keepParent Payload Jiyue.ipa
+          echo "--- ipa contents (must start with Payload/Jiyue.app/) ---"
+          unzip -l Jiyue.ipa | head -30
+          unzip -l Jiyue.ipa | grep -q "Payload/Jiyue.app/Info.plist" || { echo "IPA structure wrong: no Payload/Jiyue.app/Info.plist"; exit 1; }
+          unzip -l Jiyue.ipa | grep -q "Payload/Jiyue.app/Jiyue" || { echo "IPA structure wrong: no Payload/Jiyue.app/Jiyue"; exit 1; }
           ls -lh Jiyue.ipa
 
       - name: Upload IPA artifact
@@ -123,8 +135,8 @@ jobs:
           TAG="v$VERSION"
           NOTES="己阅 $VERSION
 
-          - Jiyue.ipa：独立 App 版（未签名，需 AltStore/自签工具签名后安装；数据与 Gnoix 插件版不互通，可用安卓备份导入迁移）
-          - jiyue.gnoixplugin.zip：Gnoix 插件版，解压后在 Gnoix 插件管理里导入 zip
+          - Jiyue.ipa：独立 App 版，LiveContainer/AltStore/自签工具装这个（未签名；数据与 Gnoix 插件版不互通，可用安卓备份导入迁移）
+          - jiyue.gnoixplugin.zip：Gnoix 插件版，在 Gnoix 插件管理里导入 zip（插件版没有桌面图标，在 Gnoix 里打开，属正常）
 
           基于 oilycn/legado-ios（GPL-3.0）二创，非官方版。"
           if gh release view "$TAG" >/dev/null 2>&1; then
