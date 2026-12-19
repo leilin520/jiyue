@@ -505,7 +505,7 @@ enum MangaTabLegadoEngine {
         if text.hasPrefix("["),
            let data = text.data(using: .utf8),
            let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-            return array.compactMap { item in
+            return array.compactMap { item -> MangaTabExploreCategory? in
                 guard let title = item["title"] as? String, let url = item["url"] as? String else { return nil }
                 return MangaTabExploreCategory(title: title, url: url)
             }

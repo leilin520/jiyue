@@ -578,7 +578,7 @@ enum MangaTabSourceImporter {
         if let data = trimmed.data(using: .utf8),
            let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
            let first = array.first, first["fileName"] != nil, first["key"] != nil {
-            let entries = array.compactMap { item in
+            let entries: [MangaTabVeneraIndexEntry] = array.compactMap { item in
                 guard let name = item["name"] as? String,
                       let fileName = item["fileName"] as? String,
                       let key = item["key"] as? String else { return nil }
