@@ -104,12 +104,12 @@ final class SearchViewModel: ObservableObject {
     }
 
     /// 规范化要剔除的字符集（静态一份，不再每次现拼）
-    private static let normalizedDropSet = CharacterSet.whitespacesAndNewlines
+    private nonisolated static let normalizedDropSet = CharacterSet.whitespacesAndNewlines
         .union(.punctuationCharacters).union(.symbols)
 
     /// 规范化书名/作者用于聚合与精准匹配：去空白标点、去《》、
     /// 作者去「作者：」前缀与「著」后缀、统一小写。
-    static func normalized(_ raw: String, isAuthor: Bool = false) -> String {
+    nonisolated static func normalized(_ raw: String, isAuthor: Bool = false) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if isAuthor {
             for prefix in ["作者：", "作者:", "作者"] where s.hasPrefix(prefix) {
