@@ -291,7 +291,8 @@ class AnalyzeUrl {
     static func getResponseBody(
         analyzedUrl: AnalyzedUrl,
         charset: String.Encoding = .utf8,
-        timeout: TimeInterval = 30
+        timeout: TimeInterval = 30,
+        maxBodyBytes: Int? = nil
     ) async throws -> (body: String, url: String) {
         // URL 里可能带中文/空格（关键词未编码等），编码后重试一次
         let url = URL(string: analyzedUrl.url)
@@ -304,6 +305,9 @@ class AnalyzeUrl {
         var request = URLRequest(url: url)
         request.httpMethod = analyzedUrl.method.rawValue
         request.timeoutInterval = timeout
+        // 书源页面不进 URLCache：换源/聚合搜索扫几千源时，
+        // 缓存的响应体在内存里常驻累积，是内存被杀的累积项
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         
         // 设置 headers
         for (key, value) in analyzedUrl.headers {
@@ -341,9 +345,13 @@ class AnalyzeUrl {
                 "服务器返回 HTTP \(http.statusCode)：\(analyzedUrl.url)")
         }
 
-        // 处理编码
+        // 处理编码（搜索类调用传 maxBodyBytes 封顶：个别源返回
+        // 几十 MB 页面/二进制时截断，宁可该源解析失败也不爆内存）
+        let capped: Data = maxBodyBytes.map { Data(data.prefix($0)) } ?? data
         let encoding = detectEncoding(data: data, response: response, charset: analyzedUrl.charset)
-        let body = String(data: data, encoding: encoding) ?? String(data: data, encoding: .utf8) ?? ""
+        let body = String(data: capped, encoding: encoding)
+            ?? String(data: capped, encoding: .utf8)
+            ?? String(decoding: capped, as: UTF8.self)
         
         let finalUrl = (response as? HTTPURLResponse)?.url?.absoluteString ?? analyzedUrl.url
         

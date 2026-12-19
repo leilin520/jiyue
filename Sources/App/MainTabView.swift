@@ -86,6 +86,23 @@ struct MainTabView: View {
     }
 }
 
+/// 「我的」页导航条：IPA 版「我的」二字已上移到根视图顶栏那一行
+/// 居中（JiyueModule topBar），本页导航条整条隐藏免得上下两个
+/// 「我的」，推入的子页各自有标题/返回不受影响；插件版保持原样。
+private struct JiyueMyPageNavModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if JIYUE_APP
+        content
+            .navigationTitle("")
+            .toolbar(.hidden, for: .navigationBar)
+        #else
+        content
+            .navigationTitle("我的")
+            .navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+}
+
 // MARK: - 设置视图（完善版）
 struct SettingsView: View {
     @AppStorage("app_theme") private var appTheme: String = "system"
@@ -152,7 +169,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.3.0")
+                        Text("1.4.0")
                             .foregroundColor(.secondary)
                     }
                     
@@ -166,8 +183,7 @@ struct SettingsView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("我的")
-            .navigationBarTitleDisplayMode(.inline)
+            .modifier(JiyueMyPageNavModifier())
             .preferredColorScheme(appTheme == "dark" ? .dark : (appTheme == "light" ? .light : nil))
             .sheet(isPresented: $showingAbout) {
                 AboutView()
@@ -193,7 +209,7 @@ struct AboutView: View {
                         .font(.title)
                         .fontWeight(.bold)
                     
-                    Text("版本 1.3.0")
+                    Text("版本 1.4.0")
                         .font(.headline)
                         .foregroundColor(.secondary)
                     

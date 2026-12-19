@@ -14,7 +14,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "1.3.0"
+        version: "1.4.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -53,8 +53,10 @@ public final class JiyueModule: GnoixModule {
 /// 己阅根视图。
 /// 插件版：头像最左 + 书架/发现/订阅分段胶囊 + 搜索/当前页功能按钮
 /// 右上角，无底部栏、无漫画页。
-/// IPA 版（JIYUE_APP）：顶栏只留左自定义图标 + 右搜索/功能按钮
-/// （中间无胶囊），底部五栏导航 书架/发现/订阅/漫画/我的；
+/// IPA 版（JIYUE_APP）：顶栏无整条胶囊底——左边是当前页二字标题
+/// （书架/发现/订阅/漫画），右边搜索+功能按钮一组独立胶囊气泡；
+/// 「我的」页顶栏只留居中的「我的」二字（无图标/搜索/气泡）。
+/// 底部五栏导航 书架/发现/订阅/漫画/我的；
 /// 漫画页为移植的漫画插件（Sources/MangaTab/，阅读+Venera 两类源），
 /// 我的为现有设置页（阅读统计入口在其中）。
 /// 墓碑模式：各页首次访问才构建，之后保活冻结——非当前页不显示、
@@ -147,20 +149,43 @@ struct JiyueRootView: View {
     }
 
     #if JIYUE_APP
-    /// IPA 版顶栏：左自定义图标、右搜索+当前页功能按钮，中间不放
-    /// 分段胶囊（导航在底部五栏）。外观与插件版顶栏同一胶囊条。
+    /// IPA 版顶栏（lei 截图要求）：整条胶囊导航底去掉。书架/发现/
+    /// 订阅/漫画页左边改对应二字标题（不再放自定义图标），右边
+    /// 搜索+当前页功能按钮做一组独立胶囊气泡；「我的」页上面导航
+    /// 条整条删除，只把「我的」二字上移到这一行居中（设置页自己的
+    /// 导航标题在 MainTabView 里同步隐藏，避免上下两个「我的」）。
+    /// 插件版顶栏在 #else 分支，不受影响。
     private var topBar: some View {
-        HStack(spacing: 0) {
-            TopBarIconView()
-            Spacer()
-            searchAndTrailing
+        Group {
+            if selection == 4 {
+                Text("我的")
+                    .font(.system(size: 20, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    Text(ipaPageTitle)
+                        .font(.system(size: 20, weight: .semibold))
+                    Spacer()
+                    searchAndTrailing
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 16)
         .frame(height: 56)
-        .background(.ultraThinMaterial, in: Capsule())
-        .padding(.horizontal, 10)
         .padding(.top, 2)
+    }
+
+    /// IPA 版顶栏左标题：与底部五栏同名
+    private var ipaPageTitle: String {
+        switch selection {
+        case 1: return "发现"
+        case 2: return "订阅"
+        case 3: return "漫画"
+        default: return "书架"
+        }
     }
 
     /// IPA 版底部导航：书架 / 发现 / 订阅 / 漫画 / 我的。

@@ -58,6 +58,39 @@ struct WebSourceSnapshot {
         // 有效发现规则：ruleExplore 为空时回退搜索规则（见 BookSource）
         exploreRule = source.getEffectiveExploreRule()
     }
+
+    /// 字段直填（换源的字典 fetch 用，不实例化 CoreData 对象）
+    init(sourceId: UUID, url: String, name: String, header: String?,
+         variable: String?, jsLib: String?, searchUrl: String?,
+         exploreUrl: String?, searchRule: BookSource.SearchRule?,
+         exploreRule: BookSource.ExploreRule?) {
+        self.sourceId = sourceId
+        self.url = url
+        self.name = name
+        self.header = header
+        self.variable = variable
+        self.jsLib = jsLib
+        self.searchUrl = searchUrl
+        self.exploreUrl = exploreUrl
+        self.searchRule = searchRule
+        self.exploreRule = exploreRule
+    }
+
+    /// 搜索专用瘦身快照：不带 exploreUrl（个别源几十 KB）与
+    /// 发现规则。换源/聚合搜索要同时持有几千份快照，全量快照
+    /// 是常驻内存的大头。
+    init(searchOnlySource source: BookSource) {
+        sourceId = source.sourceId
+        url = source.bookSourceUrl
+        name = source.bookSourceName
+        header = source.header
+        variable = source.variable
+        jsLib = source.jsLib
+        searchUrl = source.searchUrl
+        exploreUrl = nil
+        searchRule = source.getSearchRule()
+        exploreRule = nil
+    }
 }
 
 /// WebBook 核心操作类
@@ -81,7 +114,8 @@ class WebBook {
         snapshot: WebSourceSnapshot,
         key: String,
         page: Int = 1,
-        timeout: TimeInterval = 15
+        timeout: TimeInterval = 15,
+        maxResults: Int? = nil
     ) async throws -> [SearchBookResult] {
         guard let searchUrl = snapshot.searchUrl, !searchUrl.isEmpty else {
             throw WebBookError.noSearchUrl
@@ -99,13 +133,18 @@ class WebBook {
             sourceHeader: snapshot.header,
             sourceVariable: snapshot.variable
         )
+        // 搜索响应封顶 3MB：几千源并发搜索时单源大响应直接
+        // 撑爆内存，截断后该源解析失败跳过即可
         let (body, redirectUrl) = try await AnalyzeUrl.getResponseBody(
-            analyzedUrl: analyzedUrl, timeout: timeout)
+            analyzedUrl: analyzedUrl, timeout: timeout,
+            maxBodyBytes: 3 * 1024 * 1024)
         guard !body.isEmpty else {
             throw WebBookError.emptyResponse
         }
+        if Task.isCancelled { throw CancellationError() }
 
-        return try parseBookList(
+        return try autoreleasepool {
+            try parseBookList(
             sourceUrl: snapshot.url,
             sourceName: snapshot.name,
             body: body,
@@ -119,8 +158,10 @@ class WebBook {
             kindRule: searchRule.kind,
             lastChapterRule: searchRule.lastChapter,
             wordCountRule: searchRule.wordCount,
-            jsLib: snapshot.jsLib
-        )
+            jsLib: snapshot.jsLib,
+            limit: maxResults
+            )
+        }
     }
 
     // MARK: - 发现
@@ -221,6 +262,7 @@ class WebBook {
                      ((try? SwiftSoup.parse(infoBody)) ?? infoBody),
             baseUrl: redirectUrl
         )
+        elementCtx.rawText = infoBody
         elementCtx.jsLib = source.jsLib
         elementCtx.sourceUrl = source.bookSourceUrl
         elementCtx.sourceName = source.bookSourceName
@@ -455,6 +497,7 @@ class WebBook {
                      ((try? SwiftSoup.parse(body)) ?? body),
             baseUrl: redirectUrl
         )
+        elementCtx.rawText = body
         elementCtx.jsLib = source.jsLib
         elementCtx.sourceUrl = source.bookSourceUrl
         elementCtx.sourceName = source.bookSourceName
@@ -540,7 +583,8 @@ class WebBook {
         kindRule: String? = nil,
         lastChapterRule: String?,
         wordCountRule: String?,
-        jsLib: String? = nil
+        jsLib: String? = nil,
+        limit: Int? = nil
     ) throws -> [SearchBookResult] {
         // 单源解析失败（规则不适配/站点返回异常页）只抛 Swift 错误，
         // 调用方按单源失败跳过；规则求值内部已保证不抛 ObjC 异常
@@ -555,7 +599,14 @@ class WebBook {
 
         var books: [SearchBookResult] = []
 
+        // 换源只需找到同名书，元素数封顶（limit）；逐项
+        // autoreleasepool 释放规则求值的临时字符串/DOM 片段，
+        // 几千源×几百条结果时不让临时对象累积到任务结束；
+        // 取消后立即停，不再继续解析。
         for elementCtx in elements {
+            if Task.isCancelled { break }
+            if let limit, books.count >= limit { break }
+            autoreleasepool {
             var book = SearchBookResult()
             book.sourceUrl = sourceUrl
             book.sourceName = sourceName
@@ -571,7 +622,11 @@ class WebBook {
                 firstLine(ruleEngine.getString(ruleStr: coverUrlRule, elementContext: elementCtx, baseUrl: baseUrl)),
                 baseUrl: baseUrl)
             book.coverUrl = cover.isEmpty ? nil : cover
-            book.intro = ruleEngine.getString(ruleStr: introRule, elementContext: elementCtx, baseUrl: baseUrl)
+            // intro 截断：个别源 intro 规则取到整页文本，
+            // 几千源结果常驻时是内存大头，展示只需开头
+            book.intro = String(ruleEngine.getString(
+                ruleStr: introRule, elementContext: elementCtx,
+                baseUrl: baseUrl).prefix(1000))
             let kind = ruleEngine.getString(ruleStr: kindRule, elementContext: elementCtx, baseUrl: baseUrl)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             book.kind = kind.isEmpty ? nil : kind
@@ -581,6 +636,7 @@ class WebBook {
             // 过滤无效结果
             if !book.name.isEmpty && !book.bookUrl.isEmpty {
                 books.append(book)
+            }
             }
         }
 
@@ -621,6 +677,7 @@ class WebBook {
             element = (try? SwiftSoup.parse(body)) ?? body
         }
         let context = ElementContext(element: element, baseUrl: baseUrl)
+        context.rawText = body
         context.jsLib = source.jsLib
         context.sourceUrl = source.bookSourceUrl
         context.sourceName = source.bookSourceName

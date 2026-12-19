@@ -11,10 +11,16 @@ import CoreData
 
 // MARK: - 换源数据模型
 
-/// 换源搜索结果
+/// 换源搜索结果。只存字符串/UUID，不持有 BookSource
+/// NSManagedObject：旧版结果里带 CoreData 对象、子任务里从
+/// sourceById 字典取对象跨线程构造结果，且整表源对象被搜索
+/// 任务全程钉住（几千源 fault 全字段），是换源内存累积与
+/// 跨线程访问的来源。真正换源时按 sourceId 在主线程现查。
 struct ChangeSourceResult: Identifiable {
     let id = UUID()
-    let source: BookSource
+    let sourceId: UUID
+    let sourceName: String
+    let sourceUrl: String
     let latestChapter: String
     let chapterCount: Int
     let bookUrl: String
@@ -39,125 +45,242 @@ class ChangeSourceViewModel: ObservableObject {
     @Published var switchingSourceId: UUID?
 
     private var searchTask: Task<Void, Never>?
+    /// 搜索代次：取消/重搜后旧任务的结果与状态更新全部作废，
+    /// 旧版取消只 cancel 非结构化任务，关 sheet 根本停不掉，
+    /// 新旧两轮搜索叠加并发（32+32）爆内存。
+    private var generation = 0
 
-    /// 搜索可用书源：滑动窗口并发 32、单源 5 秒超时、增量出结果、
-    /// 找到 30 个即停（几千源不必全搜完）；按书类型过滤源
-    /// （小说不搜漫画源、漫画只搜漫画源），当前源排最前优先搜。
-    /// 旧版每批 8 个串行 await 且无超时，几千个源永远搜不完，
-    /// 表现为底栏换源点了没用；匹配也只认原文相等，标点/作者
-    /// 写法不同就漏。现按归一化书名+作者匹配（作者任一为空可过）。
+    // 限内存参数：阅读中换源时宿主还压着阅读器/漫画图，
+    // 并发从 32 降到 8；单源总超时竞速 8 秒（网络 5 秒 +
+    // 解析余量，JS 卡死也释放槽位）；整轮 60 秒封顶；
+    // 找到 30 个即停。快源搜完闪、慢源过程中闪都是累积
+    // 内存被杀，靠降并发+封顶+及时释放压峰值。
+    private let maxConcurrent = 8
+    private let perSourceTimeout: TimeInterval = 8
+    private let overallDeadline: TimeInterval = 60
+    private let maxResultsToFind = 30
+
+    /// 搜索可用书源：滑动窗口并发、单源超时竞速、增量出结果、
+    /// 找到足够结果即停；按书类型过滤源（小说不搜漫画源、
+    /// 漫画只搜漫画源），当前源排最前优先搜。快照走字典
+    /// fetch 只取搜索需要的列，不实例化几千个 CoreData 对象
+    /// fault 全字段（exploreUrl/各规则 JSON 全进内存）。
     func searchSources(for book: Book) async {
-        searchTask?.cancel()
+        cancelSearch()
+        generation += 1
+        let gen = generation
         isSearching = true
         searchProgress = 0
         results = []
         errorMessage = nil
+        searchedCount = 0
 
-        let context = CoreDataStack.shared.viewContext
-        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
-        request.predicate = NSPredicate(format: "enabled == YES AND searchUrl != nil AND searchUrl != ''")
-        request.sortDescriptors = [NSSortDescriptor(key: "weight", ascending: false)]
-
-        guard let sources = try? context.fetch(request), !sources.isEmpty else {
-            errorMessage = "没有可用的书源"
-            isSearching = false
-            return
-        }
-
-        // 按类型过滤：小说书排除漫画源，漫画书只留漫画源。
-        // 漫画书没有漫画源时直接报错，不回退搜小说源（换上也看不了图）
         let isMangaBook = book.type == 2
-        let filtered = sources.filter { $0.isImage == isMangaBook }
-        if isMangaBook && filtered.isEmpty {
-            errorMessage = "没有可用的漫画书源（请先导入漫画源）"
+        var snapshots = Self.fetchSearchSnapshots(isMangaBook: isMangaBook)
+        if snapshots.isEmpty && !isMangaBook {
+            // 小说书没有非漫画源时回退搜全部（旧行为）
+            snapshots = Self.fetchSearchSnapshots(isMangaBook: nil)
+        }
+        guard !snapshots.isEmpty else {
+            errorMessage = isMangaBook
+                ? "没有可用的漫画书源（请先导入漫画源）"
+                : "没有可用的书源"
             isSearching = false
             return
         }
-        let usableSources = filtered.isEmpty ? sources : filtered
-        // 主线程快照，子任务不碰 CoreData 对象；当前源排最前
-        let originNormEarly = Book.normalizedSourceURL(book.origin)
-        let ordered = usableSources.sorted { a, b in
-            let aCurrent = originNormEarly != nil
-                && Book.normalizedSourceURL(a.bookSourceUrl) == originNormEarly
-            let bCurrent = originNormEarly != nil
-                && Book.normalizedSourceURL(b.bookSourceUrl) == originNormEarly
-            if aCurrent != bCurrent { return aCurrent }
-            return a.weight > b.weight
+        // 当前源排最前，其余保持 weight 降序（fetch 已排序）
+        let originNorm = Book.normalizedSourceURL(book.origin)
+        if let originNorm,
+           let currentIndex = snapshots.firstIndex(where: {
+               Book.normalizedSourceURL($0.url) == originNorm
+           }), currentIndex > 0 {
+            let current = snapshots.remove(at: currentIndex)
+            snapshots.insert(current, at: 0)
         }
-        let snapshots = ordered.map { WebSourceSnapshot(source: $0) }
-        let sourceById = Dictionary(uniqueKeysWithValues: ordered.map { ($0.sourceId, $0) })
         let bookName = book.name
         let bookAuthor = book.author
-        let originNorm = Book.normalizedSourceURL(book.origin)
         let total = snapshots.count
-        searchedCount = 0
         totalCount = total
+        let concurrency = maxConcurrent
+        let timeout = perSourceTimeout
+        let deadline = Date().addingTimeInterval(overallDeadline)
+        let maxFind = maxResultsToFind
 
         let task = Task { [weak self] in
             var completed = 0
             await withTaskGroup(of: ChangeSourceResult?.self) { group in
-                var iterator = snapshots.makeIterator()
+                var nextIndex = 0
                 func enqueueNext() {
-                    guard let snapshot = iterator.next() else { return }
+                    guard nextIndex < snapshots.count else { return }
+                    let snapshot = snapshots[nextIndex]
+                    nextIndex += 1
                     group.addTask {
-                        if Task.isCancelled { return nil }
-                        guard let found = try? await WebBook.searchBook(
-                            snapshot: snapshot, key: bookName, timeout: 5) else {
-                            return nil
-                        }
-                        let targetName = SearchViewModel.normalized(bookName)
-                        let targetAuthor = SearchViewModel.normalized(bookAuthor, isAuthor: true)
-                        let matched = found.first { item in
-                            guard SearchViewModel.normalized(item.name) == targetName else {
-                                return false
-                            }
-                            let author = SearchViewModel.normalized(item.author, isAuthor: true)
-                            return targetAuthor.isEmpty || author.isEmpty || author == targetAuthor
-                        }
-                        guard let matched, let source = sourceById[snapshot.sourceId] else {
-                            return nil
-                        }
-                        return ChangeSourceResult(
-                            source: source,
-                            latestChapter: matched.lastChapter ?? "未知",
-                            chapterCount: 0,
-                            bookUrl: matched.bookUrl,
-                            tocUrl: "",
-                            isCurrentSource: originNorm != nil
-                                && Book.normalizedSourceURL(snapshot.url) == originNorm,
-                            coverUrl: matched.coverUrl,
-                            intro: matched.intro)
+                        await Self.searchOne(
+                            snapshot: snapshot, bookName: bookName,
+                            bookAuthor: bookAuthor, originNorm: originNorm,
+                            timeout: timeout)
                     }
                 }
-                for _ in 0..<min(32, total) { enqueueNext() }
+                for _ in 0..<min(concurrency, total) { enqueueNext() }
                 while let result = await group.next() {
-                    completed += 1
-                    if let result {
-                        self?.results.append(result)
-                        self?.sortResults()
-                    }
-                    self?.searchedCount = completed
-                    self?.searchProgress = Double(completed) / Double(total)
-                    // 找到足够结果就停，不必把几千源搜完
-                    if (self?.results.count ?? 0) >= 30 {
+                    guard let self, gen == self.generation,
+                          !Task.isCancelled else {
                         group.cancelAll()
-                        break
+                        return
                     }
-                    if Task.isCancelled {
+                    completed += 1
+                    if let result,
+                       !self.results.contains(where: {
+                           $0.sourceId == result.sourceId
+                       }) {
+                        self.results.append(result)
+                        self.sortResults()
+                    }
+                    self.searchedCount = completed
+                    self.searchProgress = Double(completed) / Double(total)
+                    if self.results.count >= maxFind
+                        || Date() >= deadline {
                         group.cancelAll()
                         break
                     }
                     enqueueNext()
                 }
             }
-            guard let self, !Task.isCancelled else { return }
+            guard let self, gen == self.generation else { return }
             self.isSearching = false
+            self.searchTask = nil
             if self.results.isEmpty {
                 self.errorMessage = "未找到其他可用书源"
             }
         }
         searchTask = task
-        await task.value
+        // sheet 的 .task 被取消（关 sheet）时真停搜索，
+        // 不等非结构化任务自己跑完
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.cancelSearch()
+            }
+        }
+    }
+
+    /// 字典 fetch 搜索快照：只取搜索需要的列。isMangaBook
+    /// 为 nil 时不限类型。无搜索规则 bookList 的源直接滤掉，
+    /// 不占并发槽位。
+    private static func fetchSearchSnapshots(
+        isMangaBook: Bool?
+    ) -> [WebSourceSnapshot] {
+        let context = CoreDataStack.shared.viewContext
+        let request = NSFetchRequest<NSDictionary>(entityName: "BookSource")
+        request.resultType = .dictionaryResultType
+        var predicate = "enabled == YES AND searchUrl != nil AND searchUrl != ''"
+        if let isMangaBook {
+            predicate += isMangaBook
+                ? " AND bookSourceType == 2"
+                : " AND bookSourceType != 2"
+        }
+        request.predicate = NSPredicate(format: predicate)
+        request.sortDescriptors = [
+            NSSortDescriptor(key: "weight", ascending: false)
+        ]
+        request.propertiesToFetch = [
+            "sourceId", "bookSourceUrl", "bookSourceName", "header",
+            "variable", "jsLib", "searchUrl", "ruleSearchData",
+        ]
+        request.fetchBatchSize = 200
+        guard let rows = try? context.fetch(request) else { return [] }
+        var snapshots: [WebSourceSnapshot] = []
+        snapshots.reserveCapacity(rows.count)
+        for row in rows {
+            autoreleasepool {
+                guard let sourceId = row["sourceId"] as? UUID,
+                      let url = row["bookSourceUrl"] as? String,
+                      let ruleData = row["ruleSearchData"] as? Data,
+                      let rule = try? JSONDecoder().decode(
+                          BookSource.SearchRule.self, from: ruleData),
+                      let bookList = rule.bookList, !bookList.isEmpty
+                else { return }
+                snapshots.append(WebSourceSnapshot(
+                    sourceId: sourceId,
+                    url: url,
+                    name: row["bookSourceName"] as? String ?? "",
+                    header: row["header"] as? String,
+                    variable: row["variable"] as? String,
+                    jsLib: row["jsLib"] as? String,
+                    searchUrl: row["searchUrl"] as? String,
+                    exploreUrl: nil,
+                    searchRule: rule,
+                    exploreRule: nil))
+            }
+        }
+        return snapshots
+    }
+
+    /// 单源搜索 + 超时竞速：超时/取消立即释放槽位并取消底层
+    /// 任务（URLSession 与 java.ajax 都响应取消；纯 JS 死循环
+    /// 无法中断，但不再继续派新源叠加）。只解析前 60 条结果
+    /// 找同名书，不把整页结果全物化。
+    private nonisolated static func searchOne(
+        snapshot: WebSourceSnapshot, bookName: String,
+        bookAuthor: String, originNorm: String?,
+        timeout: TimeInterval
+    ) async -> ChangeSourceResult? {
+        let box = ChangeSourceRaceBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.setContinuation(continuation)
+                let work = Task {
+                    let found = try? await WebBook.searchBook(
+                        snapshot: snapshot, key: bookName, timeout: 5,
+                        maxResults: 60)
+                    guard let found, !Task.isCancelled else {
+                        box.resume(with: nil)
+                        return
+                    }
+                    let targetName = SearchViewModel.normalized(bookName)
+                    let targetAuthor = SearchViewModel.normalized(
+                        bookAuthor, isAuthor: true)
+                    let matched = found.first { item in
+                        guard SearchViewModel.normalized(item.name)
+                                == targetName else { return false }
+                        let author = SearchViewModel.normalized(
+                            item.author, isAuthor: true)
+                        return targetAuthor.isEmpty || author.isEmpty
+                            || author == targetAuthor
+                    }
+                    guard let matched else {
+                        box.resume(with: nil)
+                        return
+                    }
+                    box.resume(with: ChangeSourceResult(
+                        sourceId: snapshot.sourceId,
+                        sourceName: snapshot.name,
+                        sourceUrl: snapshot.url,
+                        latestChapter: matched.lastChapter ?? "未知",
+                        chapterCount: 0,
+                        bookUrl: matched.bookUrl,
+                        tocUrl: "",
+                        isCurrentSource: originNorm != nil
+                            && Book.normalizedSourceURL(snapshot.url)
+                                == originNorm,
+                        coverUrl: matched.coverUrl,
+                        intro: matched.intro.map {
+                            String($0.prefix(500))
+                        }))
+                }
+                let timer = Task {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(timeout * 1_000_000_000))
+                    if box.resume(with: nil) {
+                        work.cancel()
+                    }
+                }
+                box.setTasks(work: work, timer: timer)
+            }
+        } onCancel: {
+            box.cancel()
+        }
     }
 
     /// 执行换源：先拉详情+目录校验，目录非空才删旧章提交；
@@ -167,7 +290,25 @@ class ChangeSourceViewModel: ObservableObject {
         result: ChangeSourceResult,
         for book: Book
     ) async throws {
+        // 切换前先停搜索，释放搜索占用的内存/并发
+        cancelSearch()
         let context = CoreDataStack.shared.viewContext
+        guard !book.isDeleted else {
+            throw NSError(domain: "JiyueChangeSource", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "本书已被删除"])
+        }
+        // 按 sourceId 现查源对象（结果里不持有 CoreData 对象），
+        // 源已被删时明确报错，不访问已删对象
+        let sourceRequest: NSFetchRequest<BookSource> =
+            BookSource.fetchRequest()
+        sourceRequest.fetchLimit = 1
+        sourceRequest.predicate = NSPredicate(
+            format: "sourceId == %@", result.sourceId as CVarArg)
+        guard let source = try? context.fetch(sourceRequest).first,
+              !source.isDeleted else {
+            throw NSError(domain: "JiyueChangeSource", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "该书源已被删除，请重新搜索"])
+        }
         switchingSourceId = result.id
         defer { switchingSourceId = nil }
 
@@ -196,22 +337,22 @@ class ChangeSourceViewModel: ObservableObject {
             book.durChapterIndex = oldIndex
         }
 
-        book.origin = result.source.bookSourceUrl
-        book.originName = result.source.bookSourceName
+        book.origin = source.bookSourceUrl
+        book.originName = source.bookSourceName
         book.bookUrl = result.bookUrl
         book.tocUrl = ""
         if let cover = result.coverUrl, !cover.isEmpty { book.coverUrl = cover }
         if let intro = result.intro, !intro.isEmpty { book.intro = intro }
-        book.source = result.source
+        book.source = source
 
         do {
             // 先拉详情拿 tocUrl（失败不致命，目录可能就在详情页）；
             // 详情+目录各设总超时，旧版无超时换源能无限转圈
             try? await WebBook.withTimeout(30, step: "拉取新源详情") {
-                try await WebBook.getBookInfo(source: result.source, book: book)
+                try await WebBook.getBookInfo(source: source, book: book)
             }
             let webChapters = try await WebBook.withTimeout(60, step: "拉取新源目录") {
-                try await WebBook.getChapterList(source: result.source, book: book)
+                try await WebBook.getChapterList(source: source, book: book)
             }
             let usable = webChapters.filter { !$0.url.isEmpty }
             guard !usable.isEmpty else {
@@ -232,7 +373,7 @@ class ChangeSourceViewModel: ObservableObject {
                     title: web.title
                 )
                 chapter.book = book
-                chapter.sourceId = result.source.sourceId.uuidString
+                chapter.sourceId = source.sourceId.uuidString
                 chapter.isVIP = web.isVip
             }
             book.totalChapterNum = Int32(usable.count)
@@ -255,8 +396,10 @@ class ChangeSourceViewModel: ObservableObject {
         }
     }
 
-    /// 取消搜索
+    /// 取消搜索：代次作废 + 取消任务，旧任务即使还在收尾
+    /// 也不再更新状态/追加结果
     func cancelSearch() {
+        generation += 1
         searchTask?.cancel()
         searchTask = nil
         isSearching = false
@@ -269,6 +412,65 @@ class ChangeSourceViewModel: ObservableObject {
             if b.isCurrentSource { return false }
             return a.chapterCount > b.chapterCount
         }
+    }
+}
+
+/// 单源搜索竞速盒子：continuation 只恢复一次；超时/取消时
+/// 取消底层 work 并立即恢复，不等它跑完。取消可能早于
+/// continuation 就绪，先存 pendingValue，就绪时补恢复。
+private final class ChangeSourceRaceBox {
+    private let lock = NSLock()
+    private var resumed = false
+    private var cancelled = false
+    private var pendingValue: ChangeSourceResult??
+    private var continuation:
+        CheckedContinuation<ChangeSourceResult?, Never>?
+    private var work: Task<Void, Never>?
+    private var timer: Task<Void, Never>?
+
+    func setContinuation(
+        _ continuation: CheckedContinuation<ChangeSourceResult?, Never>
+    ) {
+        lock.lock()
+        self.continuation = continuation
+        let pending = pendingValue
+        pendingValue = nil
+        lock.unlock()
+        if let pending { continuation.resume(returning: pending) }
+    }
+
+    func setTasks(work: Task<Void, Never>, timer: Task<Void, Never>) {
+        lock.lock()
+        self.work = work
+        self.timer = timer
+        let shouldCancel = cancelled
+        lock.unlock()
+        if shouldCancel { work.cancel(); timer.cancel() }
+    }
+
+    @discardableResult
+    func resume(with value: ChangeSourceResult?) -> Bool {
+        lock.lock()
+        guard !resumed else { lock.unlock(); return false }
+        resumed = true
+        let continuation = self.continuation
+        if continuation == nil { pendingValue = value }
+        let timer = self.timer
+        lock.unlock()
+        timer?.cancel()
+        continuation?.resume(returning: value)
+        return true
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let work = self.work
+        let timer = self.timer
+        lock.unlock()
+        work?.cancel()
+        timer?.cancel()
+        resume(with: nil)
     }
 }
 
@@ -335,6 +537,10 @@ struct ChangeSourceSheet: View {
             }
             .task {
                 await viewModel.searchSources(for: book)
+            }
+            .onDisappear {
+                // 关 sheet 真停搜索，释放快照与在途请求
+                viewModel.cancelSearch()
             }
         }
     }
@@ -408,7 +614,7 @@ struct SourceResultRow: View {
                 // 书源信息
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text(result.source.bookSourceName)
+                        Text(result.sourceName)
                             .font(.headline)
                             .foregroundColor(.primary)
                         

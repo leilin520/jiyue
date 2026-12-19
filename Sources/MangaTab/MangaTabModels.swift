@@ -239,8 +239,20 @@ final class MangaTabAppState: ObservableObject {
         shelfListLayout = UserDefaults.standard.string(forKey: Self.prefShelfLayout) == "list"
     }
 
-    func sources(of kind: MangaTabSourceKind) -> [MangaTabSourceRecord] { sources.filter { $0.kind == kind } }
-    func enabledSources(of kind: MangaTabSourceKind) -> [MangaTabSourceRecord] { sources.filter { $0.kind == kind && $0.enabled } }
+    /// IPA 分类：漫画页开源阅读只列漫画源（bookSourceType=2），小说源去发现页。
+    private func isMangaLegado(_ record: MangaTabSourceRecord) -> Bool {
+        guard record.kind == .legado,
+              let data = record.payload.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        return (obj["bookSourceType"] as? NSNumber)?.intValue == 2
+    }
+    func sources(of kind: MangaTabSourceKind) -> [MangaTabSourceRecord] {
+        sources.filter { $0.kind == kind && (kind != .legado || isMangaLegado($0)) }
+    }
+    func enabledSources(of kind: MangaTabSourceKind) -> [MangaTabSourceRecord] {
+        sources.filter { $0.kind == kind && $0.enabled && (kind != .legado || isMangaLegado($0)) }
+    }
     func source(id: String) -> MangaTabSourceRecord? { sources.first { $0.id == id } }
 
     func saveAll() {

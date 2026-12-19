@@ -9,6 +9,7 @@
 //
 
 import SwiftUI
+import UIKit
 import CoreData
 
 struct ReaderView: View {
@@ -17,6 +18,8 @@ struct ReaderView: View {
     @StateObject private var ttsManager = TTSManager()
     @StateObject private var autoPageTurnManager = AutoPageTurnManager()
     @StateObject private var readingEnhancementManager = ReadingEnhancementManager()
+    @ObservedObject private var layoutStore = ReadLayoutStore.shared
+    @ObservedObject private var readerBackground = ReaderBackgroundStore.shared
 
     @State private var showingSettings = false
     @State private var showingChapterList = false
@@ -42,6 +45,14 @@ struct ReaderView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
+                // 全屏唯一背景层（垫在最底、ignoresSafeArea 铺满含
+                // 安全区）：有背景图时整图+罩贯穿页眉/正文/页脚，
+                // 无图时主题背景色铺满——页眉页脚与正文同底色，
+                // 不再出现灰底色块/分界。旧版背景只挂在 .background
+                // 且颜色读 viewModel 镜像，与正文页底色可能不一致、
+                // 安全区两条带透出下层灰色。
+                readerBackdrop
+
                 // 内容区域（尺寸 = 安全区，分页宽度以此为准）；
                 // 安全区边距传给 PagedReaderView：页眉/页脚边距从屏幕
                 // 物理边缘量起，要靠它把页眉/页脚推出安全区贴边。
@@ -174,13 +185,6 @@ struct ReaderView: View {
             // 并全屏铺满，不参与布局——旧版把 ignoresSafeArea 的背景色/背景图
             // 当 ZStack 子视图，容器被撑得比屏幕大，正文左右被裁、底栏被挤出屏幕。
             .frame(width: geometry.size.width, height: geometry.size.height)
-            .background {
-                ZStack {
-                    viewModel.backgroundColor
-                    ReaderBackgroundLayer()
-                }
-                .ignoresSafeArea()
-            }
             .onAppear {
                 sliderChapter = Double(viewModel.currentChapterIndex)
                 viewModel.loadBook(book)
@@ -325,6 +329,21 @@ struct ReaderView: View {
             }
         }
         .statusBar(hidden: !showUI)
+    }
+
+    /// 全屏背景：背景图生效时整图层（ReaderBackgroundLayer 自带
+    /// 全屏铺满），否则排版主题背景色全屏铺满。颜色直接读排版
+    /// 配置，与 PagedReaderView 正文页底色同一来源，页眉/页脚
+    /// 区域与正文永远同色。
+    @ViewBuilder
+    private var readerBackdrop: some View {
+        if layoutStore.config.useBackgroundImage, readerBackground.image != nil {
+            ReaderBackgroundLayer()
+        } else {
+            Color(UIColor(readerHex: layoutStore.config.effectiveBackgroundHex) ?? .white)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        }
     }
 
     // MARK: - 顶栏（返回/书名章名/右上角功能菜单）

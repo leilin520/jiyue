@@ -34,6 +34,14 @@ struct BookshelfView: View {
     @State private var showingBackgroundPicker = false
     @State private var backgroundPhotoItem: PhotosPickerItem?
     @State private var readingBook: Book?
+    #if JIYUE_APP
+    /// IPA 合并书架：漫画书架的书也显示在主书架，点开走漫画阅读。
+    @ObservedObject private var mangaState = MangaTabAppState.shared
+    @State private var readingManga: MangaTabShelfBook?
+    private var mangaShelfBooks: [MangaTabShelfBook] {
+        viewModel.shelfFilter == .all ? mangaState.shelf : []
+    }
+    #endif
 
     // 整理书架（多选）
     @State private var organizing = false
@@ -47,7 +55,11 @@ struct BookshelfView: View {
             // 计数 init 同步算好，冷启动首帧即最终数字不闪。
             shelfFilterRow
             Group {
-                if viewModel.books.isEmpty && !viewModel.isLoading {
+                if viewModel.books.isEmpty && !viewModel.isLoading
+                    #if JIYUE_APP
+                    && mangaShelfBooks.isEmpty
+                    #endif
+                {
                     if (viewModel.filterCounts[.all] ?? 0) == 0 {
                         EmptyStateView(
                             title: "书架空空如也",
@@ -73,6 +85,14 @@ struct BookshelfView: View {
             }
         }
         .fullScreenCover(item: $readingBook) { book in JiyueReaderView(book: book) }
+        #if JIYUE_APP
+        .fullScreenCover(item: $readingManga) { book in
+            MangaTabDetailLoaderView(state: mangaState, item: MangaTabBookItem(
+                sourceID: book.sourceID, sourceName: book.sourceName, kind: book.kind,
+                bookID: book.bookID, title: book.title, cover: book.cover,
+                author: book.author, intro: "", tags: []))
+        }
+        #endif
         .jiyuePageBackground()
         // 顶栏下面不再有第二行：隐藏导航栏，书本上移紧贴顶栏；
         // ellipsis.circle 菜单注册到顶栏右上角，搜索用顶栏搜索按钮。
@@ -470,6 +490,14 @@ struct BookshelfView: View {
                     .buttonStyle(.plain)
                 }
 
+                #if JIYUE_APP
+                ForEach(mangaShelfBooks) { book in
+                    Button { if !organizing { readingManga = book } } label: {
+                        mangaGridItem(book)
+                    }
+                    .buttonStyle(.plain)
+                }
+                #endif
                 if viewModel.isLoading {
                     ProgressView()
                         .padding()
@@ -517,6 +545,15 @@ struct BookshelfView: View {
                 viewModel.removeBooks(targets)
                 Task { await viewModel.forceReload() }
             }
+            #if JIYUE_APP
+            ForEach(mangaShelfBooks) { book in
+                Button { if !organizing { readingManga = book } } label: {
+                    mangaListItem(book)
+                }
+                .buttonStyle(.plain)
+                .listRowBackground(Color.clear)
+            }
+            #endif
             // 列表模式同样分页加载（旧版只有书格有哨兵，列表
             // 超过一页 50 本永远看不到后面的）
             if viewModel.hasMore && !viewModel.books.isEmpty {
@@ -531,6 +568,53 @@ struct BookshelfView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
     }
+
+    #if JIYUE_APP
+    private func mangaGridItem(_ book: MangaTabShelfBook) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Color.gray.opacity(0.1)
+                .aspectRatio(3 / 4, contentMode: .fit)
+                .overlay {
+                    MangaTabCoverImage(url: book.cover, headers: book.coverHeaders ?? [:])
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    Text(book.isUnread ? "未读" : "第\(book.chapterIndex + 1)话")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Color.black.opacity(0.55)))
+                        .padding(4)
+                }
+                .overlay(alignment: .topLeading) {
+                    Text("漫画")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Color.blue.opacity(0.85)))
+                        .padding(4)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            Text(book.title)
+                .font(.system(size: 14))
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+        }
+    }
+
+    private func mangaListItem(_ book: MangaTabShelfBook) -> some View {
+        HStack(spacing: 12) {
+            MangaTabCoverImage(url: book.cover, headers: book.coverHeaders ?? [:])
+                .frame(width: 52, height: 70)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(book.title).font(.system(size: 16)).lineLimit(1)
+                Text("漫画 · \(book.isUnread ? "未读" : "读到第\(book.chapterIndex + 1)话")")
+                    .font(.system(size: 13)).foregroundColor(.secondary)
+            }
+            Spacer()
+        }
+    }
+    #endif
 
     private func selectionBadge(selected: Bool) -> some View {
         Image(systemName: selected ? "checkmark.circle.fill" : "circle")

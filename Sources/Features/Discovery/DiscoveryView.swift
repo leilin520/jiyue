@@ -281,6 +281,10 @@ final class DiscoveryViewModel: ObservableObject {
                                    NSSortDescriptor(key: "bookSourceName", ascending: true)]
         let all = (try? context.fetch(request)) ?? []
         sources = all.compactMap { source in
+            #if JIYUE_APP
+            // IPA 分类：发现页只列小说源，漫画源（type=2）去漫画页
+            guard source.bookSourceType != 2 else { return nil }
+            #endif
             guard let exploreUrl = source.exploreUrl,
                   !exploreUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return nil }

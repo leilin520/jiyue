@@ -208,12 +208,35 @@ struct ShelfBackgroundLayer: View {
 
 /// 阅读背景层：只用于阅读页，图来自阅读自己的存储，
 /// 开关是排版配置 useBackgroundImage，与书架背景互不影响。
+/// 与书架版不同，这里按屏幕物理尺寸整图铺满（含安全区）：
+/// 页眉/正文/页脚共用同一张整图，不切割、无分界。覆盖/仿真
+/// 翻页的单页图面（ReaderPageSurface）也是屏幕尺寸+同浓度罩，
+/// 两边严丝合缝。占位 Color.clear 先 ignoresSafeArea 扩到全屏，
+/// background 里的图以全屏为中心对齐，不受安全区偏移影响。
 struct ReaderBackgroundLayer: View {
     @ObservedObject private var store = ReaderBackgroundStore.shared
     @ObservedObject private var layoutStore = ReadLayoutStore.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        BackgroundImageLayer(
-            image: layoutStore.config.useBackgroundImage ? store.image : nil)
+        if layoutStore.config.useBackgroundImage, let image = store.image {
+            let screen = UIScreen.main.bounds.size
+            Color.clear
+                .ignoresSafeArea()
+                .background {
+                    ZStack {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: screen.width, height: screen.height)
+                            .clipped()
+                        (colorScheme == .dark ? Color.black : Color.white)
+                            .opacity(0.55)
+                            .frame(width: screen.width, height: screen.height)
+                    }
+                    .frame(width: screen.width, height: screen.height)
+                }
+                .allowsHitTesting(false)
+        }
     }
 }

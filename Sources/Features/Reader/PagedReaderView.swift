@@ -62,9 +62,11 @@ struct PagedReaderView: View {
             : Color(UIColor(readerHex: layout.effectiveBackgroundHex) ?? .white)
     }
 
-    /// 跟随内容时的页眉页脚色（正文色 60%）
+    /// 跟随内容时的页眉页脚色：与正文文字同色（不淡化），
+    /// 页眉页脚本身不铺任何底色，底色就是全屏背景层，
+    /// 与正文同底、无灰色块、无分界。
     private var contentChromeColor: Color {
-        Color(UIColor(readerHex: layout.effectiveTextHex) ?? .black).opacity(0.6)
+        Color(UIColor(readerHex: layout.effectiveTextHex) ?? .black)
     }
 
     /// 页眉页脚文字色：跟随内容 / 自定义
@@ -80,7 +82,7 @@ struct PagedReaderView: View {
         if layout.headerFooterSeparatorColorCustom {
             return Color(UIColor(readerHex: layout.headerFooterSeparatorColorHex) ?? .gray)
         }
-        return contentChromeColor.opacity(0.4)
+        return contentChromeColor.opacity(0.25)
     }
 
     var body: some View {
@@ -166,7 +168,9 @@ struct PagedReaderView: View {
                     .allowsHitTesting(false)
                 }
             }
-            .background(pageBackgroundColor.ignoresSafeArea())
+            // 不在这里再铺一层底色：全屏背景由 ReaderView 的
+            // readerBackdrop 一层铺满（图整屏或主题色），正文页
+            // 底色与之同源；这里再铺会盖住背景图/形成色带分界。
             .onAppear {
                 containerSize = pageArea
                 syncViewModelFromLayout()

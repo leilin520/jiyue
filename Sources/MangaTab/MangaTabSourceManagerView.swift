@@ -483,79 +483,21 @@ struct MangaTabSourceManagerView: View {
     }
 
     /// 自动识别：Venera 索引 / Legado JSON / Venera JS。
+    /// 识别/导入本体在 MangaTabSourceImporter（漫画页「添加 ven 源」
+    /// 按钮与本页共用同一份，不复制两份逻辑）。
     private func handleImportedText(_ text: String, originURL: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 漫画插件备份文件：直接走恢复（合并去重）
-        if trimmed.contains("\"manga-reader\""),
-           let data = trimmed.data(using: .utf8),
-           let summary = try? state.restoreBackup(data: data) {
-            notice = summary
-            return
-        }
-        // Venera 书源导出文件（本插件一键导出/多选导出的格式）
-        if let data = trimmed.data(using: .utf8),
-           let export = try? JSONDecoder().decode(MangaTabVeneraSourceExport.self, from: data),
-           export.type == "venera-sources", !export.sources.isEmpty {
-            for item in export.sources {
-                state.upsertSource(MangaTabSourceRecord(
-                    id: item.key, kind: .venera, name: item.name, url: item.url,
-                    group: "", version: item.version, enabled: true, payload: item.script,
-                    checkOK: nil, checkMessage: nil, checkDate: nil
-                ))
+        busy = true
+        MangaTabSourceImporter.handle(text: text, originURL: originURL, state: state) { result in
+            busy = false
+            switch result {
+            case .notice(let message, let importedKind):
+                if let importedKind = importedKind { kind = importedKind }
+                notice = message
+            case .index(let entries):
+                kind = .venera
+                indexEntries = entries
             }
-            kind = .venera
-            notice = "已导入 \(export.sources.count) 个 Venera 书源"
-            return
         }
-        // Venera 索引：[{name, fileName, key, version}]
-        if let data = trimmed.data(using: .utf8),
-           let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-           let first = array.first, first["fileName"] != nil, first["key"] != nil {
-            indexEntries = array.compactMap { item in
-                guard let name = item["name"] as? String,
-                      let fileName = item["fileName"] as? String,
-                      let key = item["key"] as? String else { return nil }
-                return MangaTabVeneraIndexEntry(
-                    name: name, fileName: fileName, key: key,
-                    version: item["version"] as? String ?? "",
-                    description: item["description"] as? String ?? "",
-                    indexURL: originURL
-                )
-            }
-            kind = .venera
-            return
-        }
-        // Legado JSON
-        let legadoSources = MangaTabLegadoSource.parseMany(text: trimmed)
-        if !legadoSources.isEmpty, legadoSources.allSatisfy({ !$0.url.isEmpty }) {
-            for source in legadoSources {
-                state.upsertSource(source.toRecord())
-            }
-            kind = .legado
-            notice = "已导入 \(legadoSources.count) 个阅读书源"
-            return
-        }
-        // Venera JS
-        if MangaTabVeneraEngine.className(in: trimmed) != nil {
-            busy = true
-            Task {
-                do {
-                    let info = try await MangaTabVeneraEngine.inspect(code: trimmed, directory: state.directory)
-                    state.upsertSource(MangaTabSourceRecord(
-                        id: info.key, kind: .venera, name: info.name, url: originURL,
-                        group: "", version: info.version, enabled: true, payload: trimmed,
-                        checkOK: nil, checkMessage: nil, checkDate: nil
-                    ))
-                    kind = .venera
-                    notice = "已导入 Venera 源：\(info.name)"
-                } catch {
-                    notice = "Venera 源导入失败：\(error.localizedDescription)"
-                }
-                busy = false
-            }
-            return
-        }
-        notice = "无法识别的内容：不是 Legado JSON、Venera 索引或 Venera 源代码"
     }
 
     // MARK: 检测
@@ -590,6 +532,93 @@ struct MangaTabSourceManagerView: View {
             checking = false
             notice = "检测完成：\(targets.count) 个\(kind.title)，可用 \(okCount) 个"
         }
+    }
+}
+
+// MARK: - 书源导入（书源管理页与漫画页「添加 ven 源」共用）
+
+enum MangaTabImportResult {
+    /// 提示文案 + 导入成功的书源类型（失败/恢复备份为 nil，不切页签）
+    case notice(String, MangaTabSourceKind?)
+    /// Venera 索引：调用方弹安装列表
+    case index([MangaTabVeneraIndexEntry])
+}
+
+enum MangaTabSourceImporter {
+    /// 自动识别：漫画备份 / Venera 导出文件 / Venera 索引 /
+    /// Legado JSON / Venera JS。同步识别的当场回调，Venera JS
+    /// 要异步 inspect 后回调；调用方据此关 busy 指示。
+    @MainActor
+    static func handle(text: String, originURL: String,
+                       state: MangaTabAppState,
+                       completion: @escaping (MangaTabImportResult) -> Void) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 漫画插件备份文件：直接走恢复（合并去重）
+        if trimmed.contains("\"manga-reader\""),
+           let data = trimmed.data(using: .utf8),
+           let summary = try? state.restoreBackup(data: data) {
+            completion(.notice(summary, nil))
+            return
+        }
+        // Venera 书源导出文件（本插件一键导出/多选导出的格式）
+        if let data = trimmed.data(using: .utf8),
+           let export = try? JSONDecoder().decode(MangaTabVeneraSourceExport.self, from: data),
+           export.type == "venera-sources", !export.sources.isEmpty {
+            for item in export.sources {
+                state.upsertSource(MangaTabSourceRecord(
+                    id: item.key, kind: .venera, name: item.name, url: item.url,
+                    group: "", version: item.version, enabled: true, payload: item.script,
+                    checkOK: nil, checkMessage: nil, checkDate: nil
+                ))
+            }
+            completion(.notice("已导入 \(export.sources.count) 个 Venera 书源", .venera))
+            return
+        }
+        // Venera 索引：[{name, fileName, key, version}]
+        if let data = trimmed.data(using: .utf8),
+           let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+           let first = array.first, first["fileName"] != nil, first["key"] != nil {
+            let entries = array.compactMap { item in
+                guard let name = item["name"] as? String,
+                      let fileName = item["fileName"] as? String,
+                      let key = item["key"] as? String else { return nil }
+                return MangaTabVeneraIndexEntry(
+                    name: name, fileName: fileName, key: key,
+                    version: item["version"] as? String ?? "",
+                    description: item["description"] as? String ?? "",
+                    indexURL: originURL
+                )
+            }
+            completion(.index(entries))
+            return
+        }
+        // Legado JSON
+        let legadoSources = MangaTabLegadoSource.parseMany(text: trimmed)
+        if !legadoSources.isEmpty, legadoSources.allSatisfy({ !$0.url.isEmpty }) {
+            for source in legadoSources {
+                state.upsertSource(source.toRecord())
+            }
+            completion(.notice("已导入 \(legadoSources.count) 个阅读书源", .legado))
+            return
+        }
+        // Venera JS
+        if MangaTabVeneraEngine.className(in: trimmed) != nil {
+            Task {
+                do {
+                    let info = try await MangaTabVeneraEngine.inspect(code: trimmed, directory: state.directory)
+                    state.upsertSource(MangaTabSourceRecord(
+                        id: info.key, kind: .venera, name: info.name, url: originURL,
+                        group: "", version: info.version, enabled: true, payload: trimmed,
+                        checkOK: nil, checkMessage: nil, checkDate: nil
+                    ))
+                    completion(.notice("已导入 Venera 源：\(info.name)", .venera))
+                } catch {
+                    completion(.notice("Venera 源导入失败：\(error.localizedDescription)", nil))
+                }
+            }
+            return
+        }
+        completion(.notice("无法识别的内容：不是 Legado JSON、Venera 索引或 Venera 源代码", nil))
     }
 }
 

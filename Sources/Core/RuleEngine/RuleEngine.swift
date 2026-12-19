@@ -7,6 +7,8 @@
 
 import Foundation
 import JavaScriptCore
+import CryptoKit
+import CommonCrypto
 
 // MARK: - 元素上下文（用于列表项提取）
 class ElementContext {
@@ -19,6 +21,12 @@ class ElementContext {
     var sourceName: String?
     /// 书源 header（java.ajax 同步请求时带上 UA/Referer 等）
     var sourceHeader: String?
+    /// 整页原始响应文本（正文/详情页）。安卓语义里 JS 的 src/result
+    /// 是原始页面字符串，不是 SwiftSoup 规范化后的 outerHtml
+    /// （script 里的变量、data-ctok 等属性靠原文正则提取，
+    /// 如歪瑞古德 src.match(/qTcms_S_m_murl_e="..."/)）。
+    /// 列表项上下文为 nil，src 回退到元素本身的文本。
+    var rawText: String?
 
     init(element: Any, baseUrl: String? = nil) {
         self.element = element
@@ -1120,8 +1128,19 @@ class RuleEngine {
     private static let variableStoreLock = NSLock()
 
     static func putVariable(sourceUrl: String?, key: String, value: String) {
+        // 变量表是进程级静态存储：换源/聚合搜索会扫几千个源，
+        // 不设上限时每源一桶、值还可能是整页 HTML，常驻内存只涨
+        // 不降（换源闪退的累积项之一）。超大值不存（变量本应是
+        // id/token 这类短串），桶数/单桶条数封顶，超限整体清掉
+        // 重来（变量只是详情→目录→正文的短链路缓存，清掉最多
+        // 让个别源重新走一遍详情）。
+        guard value.count <= 256 * 1024 else { return }
         let bucket = sourceUrl ?? ""
         variableStoreLock.lock()
+        if variableStore.count > 512 { variableStore.removeAll() }
+        if (variableStore[bucket]?.count ?? 0) > 256 {
+            variableStore[bucket] = [:]
+        }
         variableStore[bucket, default: [:]][key] = value
         variableStoreLock.unlock()
     }
@@ -1147,10 +1166,37 @@ class RuleEngine {
     /// 这里信号量等结果，15 秒封顶防卡死；带书源 header 与 baseUrl
     /// 相对解析。只在规则 JS 里调用，不走主线程网络栈本身。
     static func syncAjax(url rawUrl: String, baseUrl: String?,
-                         sourceHeader: String?) -> String {
-        let analyzed = AnalyzeUrl.analyze(
+                         sourceHeader: String?,
+                         pageHTML: String? = nil) -> String {
+        if Task.isCancelled { return "" }
+        var analyzed = AnalyzeUrl.analyze(
             ruleUrl: rawUrl, baseUrl: baseUrl,
             sourceHeader: sourceHeader, sourceVariable: nil)
+        // KIMICMS 系漫画站（野蛮漫画 colacomic 等）正文 API 现在
+        // 要求 body 带页面里的 data-ctok 令牌，书源脚本写于令牌
+        // 出现之前、body 里没有 ctok，API 直接 403 ctok_missing，
+        // 整章无图。当前页面 HTML 里有 data-ctok 且表单 body 缺
+        // ctok 时自动转发（与站点 reader JS 的行为一致）；cookie
+        // 由 URLSession.shared 与章节页请求共享，令牌与会话绑定
+        // 才能通过校验。
+        if var body = analyzed.body, !body.isEmpty,
+           !body.contains("ctok="),
+           let pageHTML,
+           let match = pageHTML.range(
+               of: #"data-ctok="([^"]+)""#,
+               options: .regularExpression) {
+            let attr = String(pageHTML[match])
+            if let valueStart = attr.range(of: "\""),
+               let valueEnd = attr.range(of: "\"", options: .backwards),
+               valueStart.upperBound < valueEnd.lowerBound {
+                let ctok = String(attr[valueStart.upperBound..<valueEnd.lowerBound])
+                let encoded = ctok.addingPercentEncoding(
+                    withAllowedCharacters: .alphanumerics
+                        .union(CharacterSet(charactersIn: "-._~"))) ?? ctok
+                body += "&ctok=" + encoded
+                analyzed.body = body
+            }
+        }
         guard let url = URL(string: analyzed.url)
             ?? URL(string: analyzed.url.addingPercentEncoding(
                 withAllowedCharacters: .urlQueryAllowed) ?? analyzed.url)
@@ -1158,8 +1204,15 @@ class RuleEngine {
         var request = URLRequest(url: url)
         request.httpMethod = analyzed.method.rawValue
         request.timeoutInterval = 15
+        // 规则 ajax 的响应不进 URLCache：几千源搜索时缓存的响应
+        // 体常驻内存，是换源内存只涨不降的累积项之一
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         for (key, value) in analyzed.headers {
             request.setValue(value, forHTTPHeaderField: key)
+        }
+        if request.value(forHTTPHeaderField: "Referer") == nil,
+           let baseUrl, !baseUrl.isEmpty {
+            request.setValue(baseUrl, forHTTPHeaderField: "Referer")
         }
         if let body = analyzed.body {
             request.httpBody = body.data(using: .utf8)
@@ -1172,8 +1225,12 @@ class RuleEngine {
         var output = ""
         let task = URLSession.shared.dataTask(with: request) { data, _, _ in
             if let data {
-                output = String(data: data, encoding: .utf8)
-                    ?? String(data: data, encoding: String.Encoding(
+                // 响应封顶 8MB：个别源 ajax 返回整站/二进制时
+                // 不把几十 MB 字符串塞进 JS 堆
+                let capped: Data = data.count > 8 * 1024 * 1024
+                    ? Data(data.prefix(8 * 1024 * 1024)) : data
+                output = String(data: capped, encoding: .utf8)
+                    ?? String(data: capped, encoding: String.Encoding(
                         rawValue: CFStringConvertEncodingToNSStringEncoding(
                             CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))))
                     ?? ""
@@ -1181,11 +1238,21 @@ class RuleEngine {
             semaphore.signal()
         }
         task.resume()
-        if semaphore.wait(timeout: .now() + 16) == .timedOut {
-            task.cancel()
-            return ""
+        // 分片等待并轮询取消：旧版一等 16 秒，换源取消/超时后
+        // 线程与响应数据还被占着，新一轮搜索叠加上来爆内存。
+        // 现在取消后 100ms 内放弃并取消底层请求。
+        let deadline = Date().addingTimeInterval(16)
+        while Date() < deadline {
+            if semaphore.wait(timeout: .now() + 0.1) == .success {
+                return output
+            }
+            if Task.isCancelled {
+                task.cancel()
+                return ""
+            }
         }
-        return output
+        task.cancel()
+        return ""
     }
 
     /// 执行书源 JS 规则。任何脚本异常都只返回空串（或变换模式下返回
@@ -1199,8 +1266,25 @@ class RuleEngine {
                                fallbackToResult: Bool = false,
                                resultOverride: String? = nil) -> String {
         guard let ctx = makeJSContext() else { return "" }
-        let resultText = resultOverride ?? elementText(elementContext)
+        // java.getElements 注册表只活在本次求值内：旧版是进程级
+        // 静态表、最多保留 2000 个 ElementContext，每个都引用着
+        // SwiftSoup 元素→整棵 DOM 文档；换源扫几千源时注册表
+        // 常驻几百上千棵 DOM，是内存被杀的主因之一。求值结束
+        // 立即清空，DOM 随之释放。
+        let registry = JSElementRegistry()
+        defer { registry.clear() }
+        // 单次求值的 ajax 预算：脚本死循环 ajax 时封顶，
+        // 不让一个源把线程和内存占满（正文分页拉图几十次内够用）
+        let ajaxBudget = JSAjaxBudget()
+        let elementRawText = elementContext.rawText
+            ?? elementText(elementContext)
+        let resultText = resultOverride ?? elementRawText
         ctx.setObject(resultText, forKeyedSubscript: "result" as NSString)
+        // src：安卓 Legado 注入的原始内容字符串（整页 HTML/JSON
+        // 或当前元素文本）。旧版没注入，src.match(...) 型正文
+        // 脚本（歪瑞古德等）整段 ReferenceError、整章无图，
+        // 日志里 "Can't find variable: src" 刷屏即此。
+        ctx.setObject(elementRawText, forKeyedSubscript: "src" as NSString)
         ctx.setObject(baseUrl ?? elementContext.baseUrl ?? "",
                       forKeyedSubscript: "baseUrl" as NSString)
         // $ 恒为当前 JSON 元素（链式 JS 里 result 已是前段标量，
@@ -1285,8 +1369,10 @@ class RuleEngine {
                    let dictUrl = dict["url"] as? String {
                     url = dictUrl
                 }
+                guard ajaxBudget.consume() else { return "" }
                 return Self.syncAjax(url: url, baseUrl: baseUrl,
-                                     sourceHeader: elementContext.sourceHeader)
+                                     sourceHeader: elementContext.sourceHeader,
+                                     pageHTML: elementRawText)
             }
             java.setObject(ajaxBlock, forKeyedSubscript: "ajax" as NSString)
             let b64Encode: @convention(block) (String) -> String = { text in
@@ -1294,10 +1380,65 @@ class RuleEngine {
             }
             java.setObject(b64Encode, forKeyedSubscript: "base64Encode" as NSString)
             let b64Decode: @convention(block) (String) -> String = { text in
-                guard let data = Data(base64Encoded: text) else { return "" }
-                return String(data: data, encoding: .utf8) ?? ""
+                guard let data = Self.base64Data(text) else { return "" }
+                return String(data: data, encoding: .utf8)
+                    ?? String(decoding: data, as: UTF8.self)
             }
             java.setObject(b64Decode, forKeyedSubscript: "base64Decode" as NSString)
+            // 以下为日志实测缺失的 java.*（换源搜索几千源刷屏
+            // "is not a function"）：纯函数真实现，单源脚本不再
+            // 因缺方法整段失败。
+            let b64DecodeBytes: @convention(block) (String) -> [Int] = { text in
+                (Self.base64Data(text) ?? Data())
+                    .map { Int(Int8(bitPattern: $0)) }
+            }
+            java.setObject(b64DecodeBytes,
+                           forKeyedSubscript: "base64DecodeToByteArray" as NSString)
+            let hexDecode: @convention(block) (String) -> String = { text in
+                Self.hexDecodeToString(text)
+            }
+            java.setObject(hexDecode,
+                           forKeyedSubscript: "hexDecodeToString" as NSString)
+            let hexEncode: @convention(block) (String) -> String = { text in
+                Data(text.utf8).map { String(format: "%02x", $0) }.joined()
+            }
+            java.setObject(hexEncode,
+                           forKeyedSubscript: "hexEncodeToString" as NSString)
+            let md5Block: @convention(block) (String) -> String = { text in
+                Insecure.MD5.hash(data: Data(text.utf8))
+                    .map { String(format: "%02x", $0) }.joined()
+            }
+            java.setObject(md5Block, forKeyedSubscript: "md5Encode" as NSString)
+            let timeFormatBlock: @convention(block) (Double) -> String = { time in
+                let formatter = DateFormatter()
+                formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                let seconds = time > 1e12 ? time / 1000 : time
+                return formatter.string(
+                    from: Date(timeIntervalSince1970: seconds))
+            }
+            java.setObject(timeFormatBlock,
+                           forKeyedSubscript: "timeFormat" as NSString)
+            let strToBytes: @convention(block) (String) -> [Int] = { text in
+                Data(text.utf8).map { Int(Int8(bitPattern: $0)) }
+            }
+            java.setObject(strToBytes,
+                           forKeyedSubscript: "strToBytes" as NSString)
+            let bytesToStr: @convention(block) (JSValue) -> String = { value in
+                String(decoding: JiyueSymmetricCryptoShim.bytes(from: value),
+                       as: UTF8.self)
+            }
+            java.setObject(bytesToStr,
+                           forKeyedSubscript: "bytesToStr" as NSString)
+            let cryptoBlock: @convention(block) (String, JSValue, JSValue)
+                -> JiyueSymmetricCryptoShim = { transformation, key, iv in
+                JiyueSymmetricCryptoShim(
+                    transformation: transformation,
+                    key: JiyueSymmetricCryptoShim.bytes(from: key),
+                    iv: JiyueSymmetricCryptoShim.bytes(from: iv))
+            }
+            java.setObject(cryptoBlock,
+                           forKeyedSubscript: "createSymmetricCrypto" as NSString)
             let t2sBlock: @convention(block) (String) -> String = { text in
                 Self.convertScript(text, traditionalToSimplified: true)
             }
@@ -1350,19 +1491,113 @@ class RuleEngine {
         // 取元素数组再逐个 attr()/text()，旧桩未定义整段脚本失败。
         // 元素包装对象带 __elementId，脚本直接 return 元素数组时
         // evalJS 把它们转回 outerHtml 拼串。
+        // 注意 block 只能弱捕获 ctx：强捕获时 ctx→全局→java→
+        // block→ctx 成环，JSContext 永不释放，每次求值泄漏一个
+        // 上下文及其 JS 堆（整页 result/jsLib 都在里面），换源扫
+        // 几千源即累积到内存被杀。这是本次闪退的根因之一。
         if let java = ctx.objectForKeyedSubscript("java") {
-            let getElementsBlock: @convention(block) (String) -> [JSValue] = { rule in
-                Self.jsElementWrappers(rule: rule, elementContext: elementContext,
-                                       baseUrl: baseUrl, context: ctx)
+            let ctxBox = WeakJSContextBox(ctx)
+            let getElementsBlock: @convention(block) (String) -> [JSValue] = {
+                rule in
+                guard let ctx = ctxBox.value, !Task.isCancelled
+                else { return [] }
+                return Self.jsElementWrappers(
+                    rule: rule, elementContext: elementContext,
+                    baseUrl: baseUrl, context: ctx, registry: registry)
             }
-            java.setObject(getElementsBlock, forKeyedSubscript: "getElements" as NSString)
-            let getElementBlock: @convention(block) (String) -> JSValue = { rule in
-                Self.jsElementWrappers(rule: rule, elementContext: elementContext,
-                                       baseUrl: baseUrl, context: ctx).first
-                    ?? JSValue(nullIn: ctx)
+            java.setObject(getElementsBlock,
+                           forKeyedSubscript: "__getElementsNative" as NSString)
+            let getElementsInBlock: @convention(block) (String, String)
+                -> [JSValue] = { html, rule in
+                guard let ctx = ctxBox.value, !Task.isCancelled
+                else { return [] }
+                let subContext = ElementContext(element: html, baseUrl: baseUrl)
+                subContext.jsLib = elementContext.jsLib
+                subContext.sourceUrl = elementContext.sourceUrl
+                subContext.sourceName = elementContext.sourceName
+                subContext.sourceHeader = elementContext.sourceHeader
+                return Self.jsElementWrappers(
+                    rule: rule, elementContext: subContext,
+                    baseUrl: baseUrl, context: ctx, registry: registry)
+            }
+            java.setObject(getElementsInBlock,
+                           forKeyedSubscript: "__getElementsInNative" as NSString)
+            let getElementBlock: @convention(block) (String) -> JSValue? = {
+                rule in
+                guard let ctx = ctxBox.value, !Task.isCancelled
+                else { return nil }
+                return Self.jsElementWrappers(
+                    rule: rule, elementContext: elementContext,
+                    baseUrl: baseUrl, context: ctx,
+                    registry: registry).first
             }
             java.setObject(getElementBlock, forKeyedSubscript: "getElement" as NSString)
         }
+        // jsoup Elements 语义补齐：脚本对 java.getElements 的结果
+        // 调 .size()/.first()/.attr()/.text()（安卓返回 Elements），
+        // 裸 JS 数组没有这些方法整段抛错。org.jsoup.Jsoup.parse(src)
+        // 是目录 JS 的常见写法（src=org.jsoup.Jsoup.parse(src) 后
+        // src.select(...)），一并垫上。String.prototype.toArray
+        // 对应安卓 result 为列表时的 toArray()，这里 result 是
+        // 换行拼串，按行拆。
+        ctx.evaluateScript("""
+        (function() {
+          function augmentElements(arr) {
+            if (!arr || typeof arr !== 'object') return arr;
+            arr.size = function() { return arr.length; };
+            arr.first = function() { return arr.length ? arr[0] : null; };
+            arr.last = function() {
+              return arr.length ? arr[arr.length - 1] : null;
+            };
+            arr.get = function(i) {
+              return (i >= 0 && i < arr.length) ? arr[i] : null;
+            };
+            arr.attr = function(name) {
+              return arr.length ? arr[0].attr(name) : '';
+            };
+            arr.text = function() {
+              return arr.map(function(e) { return e.text(); }).join(' ');
+            };
+            arr.html = function() {
+              return arr.map(function(e) { return e.html(); }).join('\\n');
+            };
+            arr.outerHtml = arr.html;
+            arr.each = function(fn) { arr.forEach(fn); return arr; };
+            return arr;
+          }
+          var nativeGetElements = java.__getElementsNative;
+          java.getElements = function(rule) {
+            return augmentElements(nativeGetElements(rule));
+          };
+          var nativeGetElementsIn = java.__getElementsInNative;
+          function parseDoc(html) {
+            var doc = {
+              select: function(rule) {
+                return augmentElements(nativeGetElementsIn(String(html), rule));
+              },
+              body: function() { return doc; },
+              html: function() { return String(html); },
+              outerHtml: function() { return String(html); },
+              text: function() {
+                var els = nativeGetElementsIn(String(html), 'body');
+                return els.length ? els[0].text() : '';
+              },
+              title: function() {
+                var els = nativeGetElementsIn(String(html), 'title');
+                return els.length ? els[0].text() : '';
+              }
+            };
+            return doc;
+          }
+          var org = { jsoup: { Jsoup: { parse: parseDoc } } };
+          this.org = org;
+          if (!String.prototype.toArray) {
+            String.prototype.toArray = function() {
+              return this.length ? String(this).split('\\n') : [];
+            };
+          }
+        })();
+        """)
         // 书源 jsLib：自定义函数库，先于规则脚本执行
         if let jsLib = elementContext.jsLib,
            !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1370,39 +1605,36 @@ class RuleEngine {
         }
         let value = ctx.evaluateScript(Self.sanitizeJSDeclarations(js))
         if let value, !value.isUndefined, !value.isNull {
-            return Self.jsResultString(value)
+            return Self.jsResultString(value, registry: registry)
         }
         // 脚本可能只给 result 赋值而不 return
         if let reassigned = ctx.objectForKeyedSubscript("result"),
            !reassigned.isUndefined, !reassigned.isNull {
-            let text = Self.jsResultString(reassigned)
+            let text = Self.jsResultString(reassigned, registry: registry)
             if text != resultText { return text }
             if fallbackToResult { return resultText }
         }
         return fallbackToResult ? resultText : ""
     }
 
-    /// java.getElements 返回的元素注册表（__elementId → 上下文），
-    /// 脚本 return 元素/元素数组时转回 outerHtml
-    private static var elementRegistry: [String: ElementContext] = [:]
-
     private static func jsElementWrappers(rule: String,
                                           elementContext: ElementContext,
                                           baseUrl: String?,
-                                          context ctx: JSContext) -> [JSValue] {
-        guard !rule.contains("@js:"), !rule.contains("<js>") else { return [] }
-        let body = elementText(elementContext)
+                                          context ctx: JSContext,
+                                          registry: JSElementRegistry) -> [JSValue] {
+        guard !rule.contains("@js:"), !rule.contains("<js>"),
+              !Task.isCancelled else { return [] }
+        let body = elementContext.rawText ?? elementText(elementContext)
         let elements = (try? RuleEngine().getElements(
             ruleStr: rule, body: body, baseUrl: baseUrl,
             jsLib: elementContext.jsLib, sourceUrl: elementContext.sourceUrl,
             sourceName: elementContext.sourceName,
             sourceHeader: elementContext.sourceHeader)) ?? []
-        return elements.map { item in
-            let id = UUID().uuidString
-            variableStoreLock.lock()
-            if elementRegistry.count > 2000 { elementRegistry.removeAll() }
-            elementRegistry[id] = item
-            variableStoreLock.unlock()
+        // 单次 getElements 元素数封顶，防选择器命中整页节点时
+        // 包装对象+注册表把 DOM 全钉住
+        let ctxBox = WeakJSContextBox(ctx)
+        return elements.prefix(2000).map { item in
+            let id = registry.register(item)
             let wrapper = JSValue(newObjectIn: ctx) ?? JSValue(nullIn: ctx)!
             wrapper.setObject(id, forKeyedSubscript: "__elementId" as NSString)
             let attrBlock: @convention(block) (JSValue, JSValue) -> String = { nameValue, setValue in
@@ -1426,21 +1658,37 @@ class RuleEngine {
             wrapper.setObject(htmlBlock, forKeyedSubscript: "html" as NSString)
             wrapper.setObject(htmlBlock, forKeyedSubscript: "outerHtml" as NSString)
             wrapper.setObject(htmlBlock, forKeyedSubscript: "toString" as NSString)
+            // jsoup Element.select(子选择器)：在当前元素内再选
+            let selectBlock: @convention(block) (String) -> [JSValue] = {
+                rule in
+                guard let ctx = ctxBox.value, !Task.isCancelled
+                else { return [] }
+                return Self.jsElementWrappers(
+                    rule: rule, elementContext: item, baseUrl: baseUrl,
+                    context: ctx, registry: registry)
+            }
+            wrapper.setObject(selectBlock, forKeyedSubscript: "select" as NSString)
+            let ownTextBlock: @convention(block) () -> String = {
+                (item.element as? Element).map { (try? $0.ownText()) ?? "" } ?? ""
+            }
+            wrapper.setObject(ownTextBlock, forKeyedSubscript: "ownText" as NSString)
+            let hasAttrBlock: @convention(block) (String) -> Bool = { name in
+                (item.element as? Element)?.hasAttr(name) ?? false
+            }
+            wrapper.setObject(hasAttrBlock, forKeyedSubscript: "hasAttr" as NSString)
             return wrapper
         }
     }
 
     /// JS 返回值 → 字符串：元素包装对象/数组转 outerHtml 拼串，
     /// 其余走 jsValueString
-    private static func jsResultString(_ value: JSValue) -> String {
+    private static func jsResultString(_ value: JSValue,
+                                       registry: JSElementRegistry) -> String {
         func elementHtml(_ item: JSValue) -> String? {
             guard item.isObject,
                   let id = item.objectForKeyedSubscript("__elementId")?.toString(),
                   !id.isEmpty, id != "undefined" else { return nil }
-            variableStoreLock.lock()
-            let context = elementRegistry[id]
-            variableStoreLock.unlock()
-            guard let context else { return nil }
+            guard let context = registry.lookup(id) else { return nil }
             return elementText(context)
         }
         if let html = elementHtml(value) { return html }
@@ -1481,11 +1729,44 @@ class RuleEngine {
     /// 降为 var（Rhino 里本就允许重声明）。
     static func sanitizeJSDeclarations(_ js: String) -> String {
         guard let regex = try? NSRegularExpression(
-            pattern: #"\b(?:let|const)\s+(result|baseUrl|source|java|cookie|cache)\b"#)
+            pattern: #"\b(?:let|const)\s+(result|src|baseUrl|source|java|cookie|cache)\b"#)
         else { return js }
         return regex.stringByReplacingMatches(
             in: js, range: NSRange(js.startIndex..., in: js),
             withTemplate: "var $1")
+    }
+
+    /// 容错 base64：去空白、URL-safe 字符还原、补 padding。
+    /// 站点给的 base64 常缺 padding 或带换行，Data(base64Encoded:)
+    /// 直接返回 nil 时正文脚本整段拿不到图片串。
+    static func base64Data(_ text: String) -> Data? {
+        var cleaned = text
+            .components(separatedBy: .whitespacesAndNewlines).joined()
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = cleaned.count % 4
+        if remainder > 0 {
+            cleaned += String(repeating: "=", count: 4 - remainder)
+        }
+        return Data(base64Encoded: cleaned)
+    }
+
+    static func hexDecodeToString(_ text: String) -> String {
+        let cleaned = text
+            .components(separatedBy: .whitespacesAndNewlines).joined()
+        var data = Data()
+        var index = cleaned.startIndex
+        while index < cleaned.endIndex {
+            let next = cleaned.index(index, offsetBy: 2,
+                                     limitedBy: cleaned.endIndex)
+                ?? cleaned.endIndex
+            if let byte = UInt8(cleaned[index..<next], radix: 16) {
+                data.append(byte)
+            }
+            index = next
+        }
+        return String(data: data, encoding: .utf8)
+            ?? String(decoding: data, as: UTF8.self)
     }
 
     static func jsStringLiteral(_ text: String) -> String {
@@ -1911,5 +2192,186 @@ enum RuleError: LocalizedError {
         case .unsupportedRule(let rule): return "不支持的规则：\(rule)"
         case .executionFailed(let error): return "执行失败：\(error)"
         }
+    }
+}
+
+// MARK: - JS 求值辅助（单次求值生命周期，防常驻累积）
+
+/// JSContext 弱引用盒：注入 JS 的 block 只能经它访问 ctx，
+/// 强捕获会成环泄漏整个上下文（见 evalJS 注释）。
+final class WeakJSContextBox {
+    weak var value: JSContext?
+    init(_ value: JSContext) { self.value = value }
+}
+
+/// java.getElements 元素注册表：每次 evalJS 新建、结束清空。
+/// 旧版进程级静态表保留最多 2000 个 ElementContext（各自引用
+/// SwiftSoup DOM），换源扫几千源时常驻内存只涨不降。
+final class JSElementRegistry {
+    private var map: [String: ElementContext] = [:]
+    private let lock = NSLock()
+
+    func register(_ context: ElementContext) -> String {
+        let id = UUID().uuidString
+        lock.lock()
+        map[id] = context
+        lock.unlock()
+        return id
+    }
+
+    func lookup(_ id: String) -> ElementContext? {
+        lock.lock()
+        defer { lock.unlock() }
+        return map[id]
+    }
+
+    func clear() {
+        lock.lock()
+        map.removeAll()
+        lock.unlock()
+    }
+}
+
+/// 单次 JS 求值的 java.ajax 预算：次数与累计耗时封顶，
+/// 脚本死循环 ajax 时返回空串让脚本收尾，不占满线程/内存。
+final class JSAjaxBudget {
+    private var remaining = 60
+    private let deadline = Date().addingTimeInterval(45)
+    private let lock = NSLock()
+
+    func consume() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard remaining > 0, Date() < deadline, !Task.isCancelled
+        else { return false }
+        remaining -= 1
+        return true
+    }
+}
+
+/// java.createSymmetricCrypto("AES/CBC/PKCS5Padding", key, iv)
+/// 垫片：decrypt/decryptStr/encrypt/encryptStr。字节进出用有
+/// 符号字节数组模拟 Rhino ByteArray；字符串入参按 base64 解
+/// （decryptStr 语义），key/iv 可为字符串或字节数组。
+@objc protocol JiyueSymmetricCryptoExport: JSExport {
+    func decrypt(_ data: JSValue) -> [Int]
+    func encrypt(_ data: JSValue) -> [Int]
+    func decryptStr(_ data: JSValue) -> String
+    func encryptStr(_ data: JSValue) -> String
+}
+
+final class JiyueSymmetricCryptoShim: NSObject,
+    JiyueSymmetricCryptoExport {
+    private let mode: String
+    private let pkcsPadding: Bool
+    private let key: Data
+    private let iv: Data
+
+    init(transformation: String, key: Data, iv: Data) {
+        let parts = transformation.uppercased()
+            .split(separator: "/").map(String.init)
+        self.mode = parts.count > 1 ? parts[1].lowercased() : "ecb"
+        self.pkcsPadding = parts.count > 2 && parts[2].contains("PKCS")
+        self.key = key
+        self.iv = iv
+    }
+
+    static func bytes(from value: JSValue) -> Data {
+        if value.isString {
+            return Data((value.toString() ?? "").utf8)
+        }
+        if let array = value.toArray() {
+            return Data(array.map {
+                UInt8(truncatingIfNeeded:
+                        ($0 as? NSNumber)?.intValue ?? 0)
+            })
+        }
+        return Data()
+    }
+
+    private func crypt(_ data: Data, encrypt: Bool) -> Data {
+        guard [16, 24, 32].contains(key.count), !data.isEmpty
+        else { return Data() }
+        let ccMode: CCMode
+        switch mode {
+        case "ecb": ccMode = CCMode(kCCModeECB)
+        case "cfb": ccMode = CCMode(kCCModeCFB)
+        case "ofb": ccMode = CCMode(kCCModeOFB)
+        default: ccMode = CCMode(kCCModeCBC)
+        }
+        var input = data
+        if encrypt, pkcsPadding {
+            let pad = 16 - (input.count % 16)
+            input.append(Data(repeating: UInt8(pad), count: pad))
+        }
+        var cryptor: CCCryptorRef?
+        let createStatus = key.withUnsafeBytes { keyBytes in
+            iv.withUnsafeBytes { ivBytes in
+                CCCryptorCreateWithMode(
+                    CCOperation(encrypt ? kCCEncrypt : kCCDecrypt),
+                    ccMode, CCAlgorithm(kCCAlgorithmAES),
+                    CCPadding(ccNoPadding),
+                    ccMode == CCMode(kCCModeECB)
+                        ? nil : ivBytes.baseAddress,
+                    keyBytes.baseAddress, key.count,
+                    nil, 0, 0, 0, &cryptor)
+            }
+        }
+        guard createStatus == kCCSuccess, let cryptor else {
+            return Data()
+        }
+        defer { CCCryptorRelease(cryptor) }
+        var out = Data(count: input.count + kCCBlockSizeAES128)
+        let outCapacity = out.count
+        var moved = 0
+        var finalMoved = 0
+        let updateStatus = input.withUnsafeBytes { inBytes in
+            out.withUnsafeMutableBytes { outBytes in
+                CCCryptorUpdate(cryptor, inBytes.baseAddress,
+                                input.count, outBytes.baseAddress,
+                                outCapacity, &moved)
+            }
+        }
+        guard updateStatus == kCCSuccess else { return Data() }
+        let finalStatus = out.withUnsafeMutableBytes { outBytes in
+            CCCryptorFinal(
+                cryptor,
+                outBytes.baseAddress?.advanced(by: moved),
+                outCapacity - moved, &finalMoved)
+        }
+        guard finalStatus == kCCSuccess else { return Data() }
+        out.count = moved + finalMoved
+        if !encrypt, pkcsPadding, let last = out.last,
+           last > 0, Int(last) <= 16, Int(last) <= out.count {
+            out = out.dropLast(Int(last))
+        }
+        return out
+    }
+
+    func decrypt(_ data: JSValue) -> [Int] {
+        crypt(Self.bytes(from: data), encrypt: false)
+            .map { Int(Int8(bitPattern: $0)) }
+    }
+
+    func encrypt(_ data: JSValue) -> [Int] {
+        crypt(Self.bytes(from: data), encrypt: true)
+            .map { Int(Int8(bitPattern: $0)) }
+    }
+
+    func decryptStr(_ data: JSValue) -> String {
+        let bytes: Data
+        if data.isString,
+           let decoded = RuleEngine.base64Data(data.toString() ?? "") {
+            bytes = decoded
+        } else {
+            bytes = Self.bytes(from: data)
+        }
+        return String(decoding: crypt(bytes, encrypt: false),
+                      as: UTF8.self)
+    }
+
+    func encryptStr(_ data: JSValue) -> String {
+        crypt(Self.bytes(from: data), encrypt: true)
+            .base64EncodedString()
     }
 }

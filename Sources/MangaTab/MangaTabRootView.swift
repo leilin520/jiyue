@@ -6,44 +6,73 @@
 //  RootView.swift
 //  MangaReader
 //
-//  漫画 tab 根视图：书架/发现分段 + 书架 + 发现。
-//  IPA 版顶栏（左图标/右搜索+功能）在 JiyueRootView：搜索经
-//  JiyueTopBarState.mangaSearchPresented 打开本页搜书，功能菜单
-//  注册为顶栏右上角按钮（页下标 3），本页只留书架/发现分段。
+//  漫画 tab 根视图：只留发现界面（lei 要求删书架/发现切换行，
+//  选择源行上移贴顶栏）。IPA 版顶栏在 JiyueRootView：左「漫画」
+//  二字，右胶囊气泡里搜索 + 添加 ven 源 + 功能菜单（页下标 3
+//  注册）；搜索经 JiyueTopBarState.mangaSearchPresented 打开搜书。
 //  UI 按用户截图：继续阅读卡、筛选芯片、3 列封面网格；
 //  发现页左书源切换与右 阅读书源/venera书源 联动。
 //
 
 import SwiftUI
-import PhotosUI
 import UniformTypeIdentifiers
 
 struct MangaTabRootView: View {
     @StateObject private var state = MangaTabAppState.shared
     @Environment(\.jiyuePageActive) private var pageActive
     @ObservedObject private var topBarState = JiyueTopBarState.shared
-    @State private var tab: Int = 1   // 0 书架 1 发现（IPA 漫画 tab 默认进发现）
     @State private var showSourceManager = false
     @State private var showHistory = false
-    @State private var manageMode = false
-    @State private var refreshing = false
     @State private var notice: String?
-    @State private var showBackgroundPicker = false
-    @State private var backgroundPickerItem: PhotosPickerItem?
     @State private var shareFileURL: URL?
     @State private var showRestoreImporter = false
+    // 添加 ven 源（顶栏搜索旁 + 按钮）：本地导入 / 网络链接导入，
+    // 识别导入走 MangaTabSourceImporter（与书源管理页共用）
+    @State private var showVenNetworkImport = false
+    @State private var venNetworkURL = ""
+    @State private var showVenFileImporter = false
+    @State private var venIndexEntries: [MangaTabVeneraIndexEntry]?
+    @State private var venBusy = false
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                topBar
-                if tab == 0 {
-                    MangaTabShelfView(state: state, manageMode: $manageMode)
-                } else {
-                    MangaTabDiscoverView(state: state)
+            // 只留发现：选择源行就是发现页第一行，直接上移贴顶栏
+            MangaTabDiscoverView(state: state)
+                .navigationBarHidden(true)
+                // 添加 ven 源的弹窗挂在内层，与外层恢复备份的
+                // fileImporter 分开，避免两个 fileImporter 同层冲突
+                .alert("网络链接导入 ven 源", isPresented: $showVenNetworkImport) {
+                    TextField("Venera 索引或 .js 链接", text: $venNetworkURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("取消", role: .cancel) {}
+                    Button("导入") { importVenFromNetwork(venNetworkURL) }
+                } message: {
+                    Text("例如 Venera 官方索引：https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/index.json")
                 }
-            }
-            .navigationBarHidden(true)
+                .fileImporter(isPresented: $showVenFileImporter,
+                              allowedContentTypes: [.json, .text, UTType(filenameExtension: "js") ?? .text],
+                              allowsMultipleSelection: false) { result in
+                    switch result {
+                    case .success(let urls):
+                        if let url = urls.first { importVenFromFile(url) }
+                    case .failure(let error):
+                        notice = error.localizedDescription
+                    }
+                }
+                .sheet(isPresented: Binding(
+                    get: { venIndexEntries != nil },
+                    set: { if !$0 { venIndexEntries = nil } }
+                )) {
+                    MangaTabVeneraIndexView(state: state, entries: venIndexEntries ?? [])
+                }
+                .overlay {
+                    if venBusy {
+                        ProgressView("处理中…")
+                            .padding(20)
+                            .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
+                    }
+                }
         }
         // 不透出小说书架背景图：漫画页用系统底色（书架自定义背景在
         // MangaTabShelfView 内部叠加，不受影响）
@@ -55,11 +84,6 @@ struct MangaTabRootView: View {
             // 墓碑解冻：重新注册顶栏功能菜单；冻结时不做任何事
             if active { registerTopBarMenu() }
         }
-        // 菜单是注册时快照：排版/背景/管理模式变化后重注册，
-        // 否则菜单文案（列表·三列、清除背景等）过期
-        .onChange(of: state.shelfListLayout) { _ in registerTopBarMenu() }
-        .onChange(of: state.shelfBackgroundVersion) { _ in registerTopBarMenu() }
-        .onChange(of: manageMode) { _ in registerTopBarMenu() }
         .sheet(isPresented: $topBarState.mangaSearchPresented) {
             MangaTabBookSearchView(state: state)
         }
@@ -73,20 +97,6 @@ struct MangaTabRootView: View {
             Button("好", role: .cancel) { notice = nil }
         } message: {
             Text(notice ?? "")
-        }
-        .photosPicker(isPresented: $showBackgroundPicker, selection: $backgroundPickerItem, matching: .images)
-        .onChange(of: backgroundPickerItem) { item in
-            guard let item = item else { return }
-            Task {
-                if let data = try? await item.loadTransferable(type: Data.self),
-                   let image = UIImage(data: data) {
-                    state.setShelfBackground(image: image)
-                    tab = 0
-                } else {
-                    notice = "读取图片失败"
-                }
-                backgroundPickerItem = nil
-            }
         }
         .sheet(isPresented: Binding(
             get: { shareFileURL != nil },
@@ -139,57 +149,96 @@ struct MangaTabRootView: View {
         }
     }
 
-    /// 本页只留书架/发现分段居中；搜索与功能菜单在己阅顶栏右上角
-    /// （功能菜单经 registerTopBarMenu 注册，页下标 3）。
-    private var topBar: some View {
-        HStack(spacing: 0) {
-            segmentButton(title: "书架", index: 0)
-            segmentButton(title: "发现", index: 1)
-        }
-        .padding(3)
-        .background(Capsule().fill(Color.secondary.opacity(0.12)))
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-    }
-
+    /// 顶栏右上角注册（页下标 3）：添加 ven 源按钮紧挨搜索
+    /// （搜索在 JiyueRootView 顶栏气泡最左，本组跟在其后），
+    /// 再加功能菜单。
     private func registerTopBarMenu() {
         guard pageActive else { return }
-        JiyueTopBarState.shared.register(page: 3, trailing: AnyView(functionMenu))
+        JiyueTopBarState.shared.register(page: 3, trailing: AnyView(
+            HStack(spacing: 4) {
+                addVenMenu
+                functionMenu
+            }
+        ))
     }
 
-    /// 顶栏右上角功能菜单（原漫画插件顶栏功能键，内容不变）。
+    /// 添加 ven 源：本地导入（.js/索引/导出文件）+ 网络链接导入
+    /// （索引或 .js 链接），导入后发现页切到 venera 书源即可选。
+    private var addVenMenu: some View {
+        Menu {
+            Button {
+                showVenFileImporter = true
+            } label: { Label("本地导入", systemImage: "folder") }
+            Button {
+                showVenNetworkImport = true
+            } label: { Label("网络链接导入", systemImage: "globe") }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 20, weight: .semibold))
+                .frame(width: 32, height: 42)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("添加 ven 源")
+    }
+
+    private func importVenFromNetwork(_ urlString: String) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        venBusy = true
+        Task {
+            do {
+                let resp = try await MangaTabHTTPClient.request(url: trimmed)
+                if resp.status >= 400 { throw MangaTabError.message("HTTP 错误 (\(resp.status))") }
+                handleVenImportedText(resp.body, originURL: trimmed)
+            } catch {
+                notice = "导入失败：\(error.localizedDescription)"
+                venBusy = false
+            }
+        }
+    }
+
+    private func importVenFromFile(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            notice = "读取文件失败"
+            return
+        }
+        handleVenImportedText(String(decoding: data, as: UTF8.self), originURL: "")
+    }
+
+    private func handleVenImportedText(_ text: String, originURL: String) {
+        venBusy = true
+        MangaTabSourceImporter.handle(text: text, originURL: originURL, state: state) { result in
+            venBusy = false
+            switch result {
+            case .notice(let message, let importedKind):
+                // ven 源导入成功后发现页切到 venera 并选中新源，
+                // 不用再手动切 阅读/venera 页签找源
+                if importedKind == .venera {
+                    state.discoverKind = .venera
+                    if let first = state.enabledSources(of: .venera).first {
+                        state.discoverSourceID = first.id
+                    }
+                }
+                notice = message
+            case .index(let entries):
+                state.discoverKind = .venera
+                venIndexEntries = entries
+            }
+        }
+    }
+
+    /// 顶栏右上角功能菜单。只留发现界面后，书架相关项
+    /// （管理图书/刷新图书/排版/书架背景）一并去掉。
     private var functionMenu: some View {
         Menu {
             Button {
                 showSourceManager = true
             } label: { Label("书源管理", systemImage: "books.vertical") }
             Button {
-                tab = 0
-                manageMode.toggle()
-            } label: { Label("管理图书", systemImage: "checklist") }
-            Button {
-                refreshShelf()
-            } label: { Label("刷新图书", systemImage: "arrow.clockwise") }
-            Button {
                 showHistory = true
             } label: { Label("阅读记录", systemImage: "clock.arrow.circlepath") }
-            Divider()
-            Button {
-                tab = 0
-                state.setShelfListLayout(!state.shelfListLayout)
-            } label: {
-                Label(state.shelfListLayout ? "切换为三列排版" : "切换为列表排版",
-                      systemImage: state.shelfListLayout ? "square.grid.3x3" : "list.bullet")
-            }
-            Button {
-                showBackgroundPicker = true
-            } label: { Label("设置书架背景", systemImage: "photo") }
-            if state.hasShelfBackground {
-                Button {
-                    state.clearShelfBackground()
-                } label: { Label("清除书架背景", systemImage: "photo.badge.xmark") }
-            }
             Divider()
             Button {
                 backupAll()
@@ -204,49 +253,6 @@ struct MangaTabRootView: View {
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("漫画功能菜单")
-    }
-
-    private func segmentButton(title: String, index: Int) -> some View {
-        Button {
-            tab = index
-        } label: {
-            Text(title)
-                .font(.body.weight(tab == index ? .semibold : .regular))
-                .foregroundColor(tab == index ? .primary : .secondary)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 6)
-                .background(Capsule().fill(tab == index ? Color(.systemBackground) : Color.clear))
-        }
-    }
-
-    /// 刷新图书：逐本拉详情比对章节数，有更新打徽标。
-    private func refreshShelf() {
-        guard !refreshing else { return }
-        refreshing = true
-        Task {
-            var updated = 0
-            for book in state.shelf {
-                guard let record = state.source(id: book.sourceID) else { continue }
-                let detail: MangaTabBookDetail?
-                switch book.kind {
-                case .legado:
-                    detail = try? await MangaTabLegadoEngine.detail(record: record, bookID: book.bookID)
-                case .venera:
-                    detail = try? await MangaTabVeneraEngine.detail(record: record, bookID: book.bookID, directory: state.directory)
-                }
-                guard let detail = detail else { continue }
-                var copy = book
-                if detail.chapters.count > book.totalChapters {
-                    copy.hasUpdate = true
-                    updated += 1
-                }
-                copy.totalChapters = max(copy.totalChapters, detail.chapters.count)
-                copy.latestChapterTitle = detail.chapters.last?.title ?? copy.latestChapterTitle
-                state.updateShelf(copy)
-            }
-            refreshing = false
-            notice = updated > 0 ? "刷新完成，\(updated) 本有更新" : "刷新完成，暂无更新"
-        }
     }
 }
 
@@ -635,6 +641,10 @@ struct MangaTabDiscoverView: View {
             content
         }
         .onAppear { reloadCategories() }
+        // 顶栏「添加 ven 源」导入后 discoverKind 切到 venera、书源数
+        // 变化（索引安装同理），自动重拉分类，不用手动切页签刷新
+        .onChange(of: state.discoverKind) { _ in reloadCategories() }
+        .onChange(of: state.sources.count) { _ in reloadCategories() }
         .fullScreenCover(item: $openItem) { item in
             MangaTabDetailLoaderView(state: state, item: item)
         }
@@ -683,7 +693,7 @@ struct MangaTabDiscoverView: View {
                     guard state.discoverKind != kind else { return }
                     state.discoverKind = kind
                     state.discoverSourceID = state.enabledSources(of: kind).first?.id
-                    reloadCategories()
+                    // 分类重拉走 onChange(discoverKind)，这里不重复调
                 } label: {
                     Text(kind.title)
                         .font(.subheadline.weight(state.discoverKind == kind ? .semibold : .regular))
@@ -706,7 +716,7 @@ struct MangaTabDiscoverView: View {
                     .font(.largeTitle)
                     .foregroundColor(.secondary)
                 Text("还没有\(state.discoverKind.title)")
-                Text("在右上角功能键 → 书源管理里导入")
+                Text("点右上角 + 添加 ven 源，或功能键 → 书源管理里导入")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
