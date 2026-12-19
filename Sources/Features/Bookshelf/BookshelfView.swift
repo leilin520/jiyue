@@ -49,17 +49,21 @@ struct BookshelfView: View {
     @State private var showingDeleteConfirm = false
     @State private var bookGroups: [BookGroup] = []
 
+    private var shelfIsEmpty: Bool {
+        #if JIYUE_APP
+        viewModel.books.isEmpty && !viewModel.isLoading && mangaShelfBooks.isEmpty
+        #else
+        viewModel.books.isEmpty && !viewModel.isLoading
+        #endif
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // 分组行常驻（空书架/某类为空时也在，能点回全部）；
             // 计数 init 同步算好，冷启动首帧即最终数字不闪。
             shelfFilterRow
             Group {
-                if viewModel.books.isEmpty && !viewModel.isLoading
-                    #if JIYUE_APP
-                    && mangaShelfBooks.isEmpty
-                    #endif
-                {
+                if shelfIsEmpty {
                     if (viewModel.filterCounts[.all] ?? 0) == 0 {
                         EmptyStateView(
                             title: "书架空空如也",
