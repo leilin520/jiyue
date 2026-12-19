@@ -10,7 +10,20 @@ import CoreData
 
 @objc(CacheEntry)
 public class CacheEntry: NSManagedObject {
-    @NSManaged public var key: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var key: String {
+        get {
+            willAccessValue(forKey: "key")
+            defer { didAccessValue(forKey: "key") }
+            return primitiveValue(forKey: "key") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "key")
+            setPrimitiveValue(newValue, forKey: "key")
+            didChangeValue(forKey: "key")
+        }
+    }
     @NSManaged public var value: String?
     @NSManaged public var deadLine: Int64  // 0 表示永不过期
 }

@@ -11,7 +11,20 @@ import CoreData
 @objc(BookGroup)
 public class BookGroup: NSManagedObject {
     @NSManaged public var groupId: Int64
-    @NSManaged public var groupName: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var groupName: String {
+        get {
+            willAccessValue(forKey: "groupName")
+            defer { didAccessValue(forKey: "groupName") }
+            return primitiveValue(forKey: "groupName") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "groupName")
+            setPrimitiveValue(newValue, forKey: "groupName")
+            didChangeValue(forKey: "groupName")
+        }
+    }
     @NSManaged public var cover: String?
     @NSManaged public var order: Int32
     @NSManaged public var enableRefresh: Bool

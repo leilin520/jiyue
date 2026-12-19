@@ -218,6 +218,10 @@ final class ChapterCacheManager: ObservableObject {
         
         guard !chapter.isDeleted, !book.isDeleted else { return }
         let content = try await WebBook.getContent(source: source, book: book, chapter: chapter)
+        // await 期间换源/删书会删掉旧章节，回来再写属性/save
+        // 会踩已删对象（cacheChapterContent signal 5 闪退）
+        guard !chapter.isDeleted, !book.isDeleted,
+              chapter.managedObjectContext != nil else { return }
         
         // 保存到文件
         let documents = JiyueStorage.documentsDirectory
@@ -227,7 +231,10 @@ final class ChapterCacheManager: ObservableObject {
             try FileManager.default.createDirectory(at: chapterDir, withIntermediateDirectories: true)
         }
         
-        let fileName = "\(chapter.bookId.uuidString)_\(chapter.index).txt"
+        // bookId 底层 nil 时安全访问给零 UUID，退到 chapterId 防撞名
+        let ownerId = chapter.bookId.uuidString.hasPrefix("00000000-0000")
+            ? chapter.safeChapterId : chapter.bookId
+        let fileName = "\(ownerId.uuidString)_\(chapter.index).txt"
         let fileURL = chapterDir.appendingPathComponent(fileName)
         try content.write(to: fileURL, atomically: true, encoding: .utf8)
         

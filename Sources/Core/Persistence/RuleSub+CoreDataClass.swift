@@ -11,8 +11,34 @@ import CoreData
 @objc(RuleSub)
 public class RuleSub: NSManagedObject {
     @NSManaged public var id: Int64
-    @NSManaged public var name: String
-    @NSManaged public var url: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var name: String {
+        get {
+            willAccessValue(forKey: "name")
+            defer { didAccessValue(forKey: "name") }
+            return primitiveValue(forKey: "name") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "name")
+            setPrimitiveValue(newValue, forKey: "name")
+            didChangeValue(forKey: "name")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var url: String {
+        get {
+            willAccessValue(forKey: "url")
+            defer { didAccessValue(forKey: "url") }
+            return primitiveValue(forKey: "url") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "url")
+            setPrimitiveValue(newValue, forKey: "url")
+            didChangeValue(forKey: "url")
+        }
+    }
     @NSManaged public var type: Int32          // 0=BookSource, 1=RssSource, 2=ReplaceRule, 3=HttpTTS, 4=DictRule, 5=TxtTocRule
     @NSManaged public var customOrder: Int32
     @NSManaged public var autoUpdate: Bool

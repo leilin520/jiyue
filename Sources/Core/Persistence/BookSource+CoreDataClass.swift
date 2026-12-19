@@ -11,9 +11,48 @@ import CoreData
 @objc(BookSource)
 public class BookSource: NSManagedObject {
     // MARK: - 基础信息
-    @NSManaged public var sourceId: UUID
-    @NSManaged public var bookSourceUrl: String
-    @NSManaged public var bookSourceName: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var sourceId: UUID {
+        get {
+            willAccessValue(forKey: "sourceId")
+            defer { didAccessValue(forKey: "sourceId") }
+            return primitiveValue(forKey: "sourceId") as? UUID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+        }
+        set {
+            willChangeValue(forKey: "sourceId")
+            setPrimitiveValue(newValue, forKey: "sourceId")
+            didChangeValue(forKey: "sourceId")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var bookSourceUrl: String {
+        get {
+            willAccessValue(forKey: "bookSourceUrl")
+            defer { didAccessValue(forKey: "bookSourceUrl") }
+            return primitiveValue(forKey: "bookSourceUrl") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "bookSourceUrl")
+            setPrimitiveValue(newValue, forKey: "bookSourceUrl")
+            didChangeValue(forKey: "bookSourceUrl")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var bookSourceName: String {
+        get {
+            willAccessValue(forKey: "bookSourceName")
+            defer { didAccessValue(forKey: "bookSourceName") }
+            return primitiveValue(forKey: "bookSourceName") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "bookSourceName")
+            setPrimitiveValue(newValue, forKey: "bookSourceName")
+            didChangeValue(forKey: "bookSourceName")
+        }
+    }
     @NSManaged public var bookSourceGroup: String?
     @NSManaged public var bookSourceType: Int32
     @NSManaged public var bookUrlPattern: String?

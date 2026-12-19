@@ -10,7 +10,20 @@ import CoreData
 
 @objc(SearchKeyword)
 public class SearchKeyword: NSManagedObject {
-    @NSManaged public var word: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var word: String {
+        get {
+            willAccessValue(forKey: "word")
+            defer { didAccessValue(forKey: "word") }
+            return primitiveValue(forKey: "word") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "word")
+            setPrimitiveValue(newValue, forKey: "word")
+            didChangeValue(forKey: "word")
+        }
+    }
     @NSManaged public var usage: Int32
     @NSManaged public var lastUseTime: Int64
 }

@@ -11,18 +11,109 @@ import CoreData
 @objc(Book)
 public class Book: NSManagedObject {
     // MARK: - 基本信息
-    @NSManaged public var bookId: UUID
-    @NSManaged public var name: String
-    @NSManaged public var author: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var bookId: UUID {
+        get {
+            willAccessValue(forKey: "bookId")
+            defer { didAccessValue(forKey: "bookId") }
+            return primitiveValue(forKey: "bookId") as? UUID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+        }
+        set {
+            willChangeValue(forKey: "bookId")
+            setPrimitiveValue(newValue, forKey: "bookId")
+            didChangeValue(forKey: "bookId")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var name: String {
+        get {
+            willAccessValue(forKey: "name")
+            defer { didAccessValue(forKey: "name") }
+            return primitiveValue(forKey: "name") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "name")
+            setPrimitiveValue(newValue, forKey: "name")
+            didChangeValue(forKey: "name")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var author: String {
+        get {
+            willAccessValue(forKey: "author")
+            defer { didAccessValue(forKey: "author") }
+            return primitiveValue(forKey: "author") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "author")
+            setPrimitiveValue(newValue, forKey: "author")
+            didChangeValue(forKey: "author")
+        }
+    }
     @NSManaged public var kind: String?
     @NSManaged public var coverUrl: String?
     @NSManaged public var intro: String?
     
     // MARK: - 书源相关
-    @NSManaged public var bookUrl: String
-    @NSManaged public var tocUrl: String
-    @NSManaged public var origin: String
-    @NSManaged public var originName: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var bookUrl: String {
+        get {
+            willAccessValue(forKey: "bookUrl")
+            defer { didAccessValue(forKey: "bookUrl") }
+            return primitiveValue(forKey: "bookUrl") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "bookUrl")
+            setPrimitiveValue(newValue, forKey: "bookUrl")
+            didChangeValue(forKey: "bookUrl")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var tocUrl: String {
+        get {
+            willAccessValue(forKey: "tocUrl")
+            defer { didAccessValue(forKey: "tocUrl") }
+            return primitiveValue(forKey: "tocUrl") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "tocUrl")
+            setPrimitiveValue(newValue, forKey: "tocUrl")
+            didChangeValue(forKey: "tocUrl")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var origin: String {
+        get {
+            willAccessValue(forKey: "origin")
+            defer { didAccessValue(forKey: "origin") }
+            return primitiveValue(forKey: "origin") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "origin")
+            setPrimitiveValue(newValue, forKey: "origin")
+            didChangeValue(forKey: "origin")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var originName: String {
+        get {
+            willAccessValue(forKey: "originName")
+            defer { didAccessValue(forKey: "originName") }
+            return primitiveValue(forKey: "originName") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "originName")
+            setPrimitiveValue(newValue, forKey: "originName")
+            didChangeValue(forKey: "originName")
+        }
+    }
     
     // MARK: - 最新章节
     @NSManaged public var latestChapterTitle: String?
@@ -69,8 +160,34 @@ public class Book: NSManagedObject {
     @NSManaged public var folderName: String?
     
     // MARK: - 系统字段
-    @NSManaged public var createdAt: Date
-    @NSManaged public var updatedAt: Date
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var createdAt: Date {
+        get {
+            willAccessValue(forKey: "createdAt")
+            defer { didAccessValue(forKey: "createdAt") }
+            return primitiveValue(forKey: "createdAt") as? Date ?? Date(timeIntervalSince1970: 0)
+        }
+        set {
+            willChangeValue(forKey: "createdAt")
+            setPrimitiveValue(newValue, forKey: "createdAt")
+            didChangeValue(forKey: "createdAt")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var updatedAt: Date {
+        get {
+            willAccessValue(forKey: "updatedAt")
+            defer { didAccessValue(forKey: "updatedAt") }
+            return primitiveValue(forKey: "updatedAt") as? Date ?? Date(timeIntervalSince1970: 0)
+        }
+        set {
+            willChangeValue(forKey: "updatedAt")
+            setPrimitiveValue(newValue, forKey: "updatedAt")
+            didChangeValue(forKey: "updatedAt")
+        }
+    }
     @NSManaged public var syncTime: Int64
     
     // MARK: - 关系

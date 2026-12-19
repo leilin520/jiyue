@@ -12,8 +12,34 @@ import UIKit
 
 @objc(ReadRecord)
 public class ReadRecord: NSManagedObject {
-    @NSManaged public var deviceId: String
-    @NSManaged public var bookName: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var deviceId: String {
+        get {
+            willAccessValue(forKey: "deviceId")
+            defer { didAccessValue(forKey: "deviceId") }
+            return primitiveValue(forKey: "deviceId") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "deviceId")
+            setPrimitiveValue(newValue, forKey: "deviceId")
+            didChangeValue(forKey: "deviceId")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var bookName: String {
+        get {
+            willAccessValue(forKey: "bookName")
+            defer { didAccessValue(forKey: "bookName") }
+            return primitiveValue(forKey: "bookName") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "bookName")
+            setPrimitiveValue(newValue, forKey: "bookName")
+            didChangeValue(forKey: "bookName")
+        }
+    }
     @NSManaged public var readTime: Int64      // 累计阅读时长（毫秒）
     @NSManaged public var lastRead: Int64      // 最后阅读时间戳
 }

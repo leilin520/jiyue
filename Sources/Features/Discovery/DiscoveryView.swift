@@ -218,7 +218,8 @@ enum ExploreUrlParser {
            !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             ctx.evaluateScript(RuleEngine.sanitizeJSDeclarations(jsLib))
         }
-        let value = ctx.evaluateScript(RuleEngine.sanitizeJSDeclarations(js))
+        let value = RuleEngine.evaluateRuleScript(
+            RuleEngine.sanitizeJSDeclarations(js), in: ctx)
         if let value, !value.isUndefined, !value.isNull {
             // 脚本可直接 return 数组/对象（样本 211 个 JS 型里 17 个
             // 没做 JSON.stringify），统一转 JSON 文本再解析

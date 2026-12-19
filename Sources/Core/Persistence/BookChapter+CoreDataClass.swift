@@ -11,13 +11,65 @@ import CoreData
 @objc(BookChapter)
 public class BookChapter: NSManagedObject {
     // MARK: - 基本信息
-    @NSManaged public var chapterId: UUID
-    @NSManaged public var bookId: UUID
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var chapterId: UUID {
+        get {
+            willAccessValue(forKey: "chapterId")
+            defer { didAccessValue(forKey: "chapterId") }
+            return primitiveValue(forKey: "chapterId") as? UUID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+        }
+        set {
+            willChangeValue(forKey: "chapterId")
+            setPrimitiveValue(newValue, forKey: "chapterId")
+            didChangeValue(forKey: "chapterId")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var bookId: UUID {
+        get {
+            willAccessValue(forKey: "bookId")
+            defer { didAccessValue(forKey: "bookId") }
+            return primitiveValue(forKey: "bookId") as? UUID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+        }
+        set {
+            willChangeValue(forKey: "bookId")
+            setPrimitiveValue(newValue, forKey: "bookId")
+            didChangeValue(forKey: "bookId")
+        }
+    }
     
     // MARK: - 章节内容
-    @NSManaged public var chapterUrl: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var chapterUrl: String {
+        get {
+            willAccessValue(forKey: "chapterUrl")
+            defer { didAccessValue(forKey: "chapterUrl") }
+            return primitiveValue(forKey: "chapterUrl") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "chapterUrl")
+            setPrimitiveValue(newValue, forKey: "chapterUrl")
+            didChangeValue(forKey: "chapterUrl")
+        }
+    }
     @NSManaged public var index: Int32
-    @NSManaged public var title: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var title: String {
+        get {
+            willAccessValue(forKey: "title")
+            defer { didAccessValue(forKey: "title") }
+            return primitiveValue(forKey: "title") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "title")
+            setPrimitiveValue(newValue, forKey: "title")
+            didChangeValue(forKey: "title")
+        }
+    }
     
     // MARK: - 付费信息
     @NSManaged public var isVIP: Bool

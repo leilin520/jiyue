@@ -10,7 +10,20 @@ import CoreData
 
 @objc(RssReadRecord)
 public class RssReadRecord: NSManagedObject {
-    @NSManaged public var record: String  // "origin##link" 复合主键
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱  // "origin##link" 复合主键
+    public var record: String {
+        get {
+            willAccessValue(forKey: "record")
+            defer { didAccessValue(forKey: "record") }
+            return primitiveValue(forKey: "record") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "record")
+            setPrimitiveValue(newValue, forKey: "record")
+            didChangeValue(forKey: "record")
+        }
+    }
     @NSManaged public var read: Bool
 }
 

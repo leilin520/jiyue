@@ -11,8 +11,34 @@ import CoreData
 @objc(RssSource)
 public class RssSource: NSManagedObject {
     // MARK: - 基本信息
-    @NSManaged public var sourceUrl: String
-    @NSManaged public var sourceName: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var sourceUrl: String {
+        get {
+            willAccessValue(forKey: "sourceUrl")
+            defer { didAccessValue(forKey: "sourceUrl") }
+            return primitiveValue(forKey: "sourceUrl") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "sourceUrl")
+            setPrimitiveValue(newValue, forKey: "sourceUrl")
+            didChangeValue(forKey: "sourceUrl")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var sourceName: String {
+        get {
+            willAccessValue(forKey: "sourceName")
+            defer { didAccessValue(forKey: "sourceName") }
+            return primitiveValue(forKey: "sourceName") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "sourceName")
+            setPrimitiveValue(newValue, forKey: "sourceName")
+            didChangeValue(forKey: "sourceName")
+        }
+    }
     @NSManaged public var sourceIcon: String?
     @NSManaged public var sourceGroup: String?
     @NSManaged public var sourceComment: String?

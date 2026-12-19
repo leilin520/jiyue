@@ -14,11 +14,76 @@ public class ReplaceRule: NSManagedObject {
         return NSFetchRequest<ReplaceRule>(entityName: "ReplaceRule")
     }
     
-    @NSManaged public var ruleId: UUID
-    @NSManaged public var name: String
-    @NSManaged public var pattern: String
-    @NSManaged public var replacement: String
-    @NSManaged public var scope: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var ruleId: UUID {
+        get {
+            willAccessValue(forKey: "ruleId")
+            defer { didAccessValue(forKey: "ruleId") }
+            return primitiveValue(forKey: "ruleId") as? UUID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+        }
+        set {
+            willChangeValue(forKey: "ruleId")
+            setPrimitiveValue(newValue, forKey: "ruleId")
+            didChangeValue(forKey: "ruleId")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var name: String {
+        get {
+            willAccessValue(forKey: "name")
+            defer { didAccessValue(forKey: "name") }
+            return primitiveValue(forKey: "name") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "name")
+            setPrimitiveValue(newValue, forKey: "name")
+            didChangeValue(forKey: "name")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var pattern: String {
+        get {
+            willAccessValue(forKey: "pattern")
+            defer { didAccessValue(forKey: "pattern") }
+            return primitiveValue(forKey: "pattern") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "pattern")
+            setPrimitiveValue(newValue, forKey: "pattern")
+            didChangeValue(forKey: "pattern")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var replacement: String {
+        get {
+            willAccessValue(forKey: "replacement")
+            defer { didAccessValue(forKey: "replacement") }
+            return primitiveValue(forKey: "replacement") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "replacement")
+            setPrimitiveValue(newValue, forKey: "replacement")
+            didChangeValue(forKey: "replacement")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var scope: String {
+        get {
+            willAccessValue(forKey: "scope")
+            defer { didAccessValue(forKey: "scope") }
+            return primitiveValue(forKey: "scope") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "scope")
+            setPrimitiveValue(newValue, forKey: "scope")
+            didChangeValue(forKey: "scope")
+        }
+    }
     @NSManaged public var scopeId: String?
     @NSManaged public var isRegex: Bool
     @NSManaged public var enabled: Bool

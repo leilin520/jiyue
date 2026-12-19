@@ -10,12 +10,77 @@ import CoreData
 
 @objc(SearchBook)
 public class SearchBook: NSManagedObject {
-    @NSManaged public var bookUrl: String
-    @NSManaged public var origin: String
-    @NSManaged public var originName: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var bookUrl: String {
+        get {
+            willAccessValue(forKey: "bookUrl")
+            defer { didAccessValue(forKey: "bookUrl") }
+            return primitiveValue(forKey: "bookUrl") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "bookUrl")
+            setPrimitiveValue(newValue, forKey: "bookUrl")
+            didChangeValue(forKey: "bookUrl")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var origin: String {
+        get {
+            willAccessValue(forKey: "origin")
+            defer { didAccessValue(forKey: "origin") }
+            return primitiveValue(forKey: "origin") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "origin")
+            setPrimitiveValue(newValue, forKey: "origin")
+            didChangeValue(forKey: "origin")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var originName: String {
+        get {
+            willAccessValue(forKey: "originName")
+            defer { didAccessValue(forKey: "originName") }
+            return primitiveValue(forKey: "originName") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "originName")
+            setPrimitiveValue(newValue, forKey: "originName")
+            didChangeValue(forKey: "originName")
+        }
+    }
     @NSManaged public var type: Int32
-    @NSManaged public var name: String
-    @NSManaged public var author: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var name: String {
+        get {
+            willAccessValue(forKey: "name")
+            defer { didAccessValue(forKey: "name") }
+            return primitiveValue(forKey: "name") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "name")
+            setPrimitiveValue(newValue, forKey: "name")
+            didChangeValue(forKey: "name")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var author: String {
+        get {
+            willAccessValue(forKey: "author")
+            defer { didAccessValue(forKey: "author") }
+            return primitiveValue(forKey: "author") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "author")
+            setPrimitiveValue(newValue, forKey: "author")
+            didChangeValue(forKey: "author")
+        }
+    }
     @NSManaged public var kind: String?
     @NSManaged public var coverUrl: String?
     @NSManaged public var intro: String?

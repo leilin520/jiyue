@@ -10,11 +10,63 @@ import CoreData
 
 @objc(RssStar)
 public class RssStar: NSManagedObject {
-    @NSManaged public var origin: String
-    @NSManaged public var sort: String
-    @NSManaged public var title: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var origin: String {
+        get {
+            willAccessValue(forKey: "origin")
+            defer { didAccessValue(forKey: "origin") }
+            return primitiveValue(forKey: "origin") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "origin")
+            setPrimitiveValue(newValue, forKey: "origin")
+            didChangeValue(forKey: "origin")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var sort: String {
+        get {
+            willAccessValue(forKey: "sort")
+            defer { didAccessValue(forKey: "sort") }
+            return primitiveValue(forKey: "sort") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "sort")
+            setPrimitiveValue(newValue, forKey: "sort")
+            didChangeValue(forKey: "sort")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var title: String {
+        get {
+            willAccessValue(forKey: "title")
+            defer { didAccessValue(forKey: "title") }
+            return primitiveValue(forKey: "title") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "title")
+            setPrimitiveValue(newValue, forKey: "title")
+            didChangeValue(forKey: "title")
+        }
+    }
     @NSManaged public var starDate: Int64
-    @NSManaged public var link: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var link: String {
+        get {
+            willAccessValue(forKey: "link")
+            defer { didAccessValue(forKey: "link") }
+            return primitiveValue(forKey: "link") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "link")
+            setPrimitiveValue(newValue, forKey: "link")
+            didChangeValue(forKey: "link")
+        }
+    }
     @NSManaged public var pubDate: String?
     @NSManaged public var articleDescription: String?  // 避免与 NSObject.description 冲突
     @NSManaged public var content: String?

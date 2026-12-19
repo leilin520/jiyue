@@ -10,8 +10,34 @@ import CoreData
 
 @objc(Cookie)
 public class Cookie: NSManagedObject {
-    @NSManaged public var url: String
-    @NSManaged public var cookie: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var url: String {
+        get {
+            willAccessValue(forKey: "url")
+            defer { didAccessValue(forKey: "url") }
+            return primitiveValue(forKey: "url") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "url")
+            setPrimitiveValue(newValue, forKey: "url")
+            didChangeValue(forKey: "url")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var cookie: String {
+        get {
+            willAccessValue(forKey: "cookie")
+            defer { didAccessValue(forKey: "cookie") }
+            return primitiveValue(forKey: "cookie") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "cookie")
+            setPrimitiveValue(newValue, forKey: "cookie")
+            didChangeValue(forKey: "cookie")
+        }
+    }
 }
 
 // MARK: - Fetch Request

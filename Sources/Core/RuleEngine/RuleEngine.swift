@@ -10,6 +10,22 @@ import JavaScriptCore
 import CryptoKit
 import CommonCrypto
 
+/// JS 异常日志去重：换源/搜索扫几千源时同一脚本错误每本书每字段
+/// 都报一遍，Gnoix 日志被刷屏（实测同错 401 条）。同消息进程内
+/// 只报一次。
+enum JSExceptionLog {
+    private static let lock = NSLock()
+    private static var seen: Set<String> = []
+    static func report(_ message: String) {
+        lock.lock()
+        let first = seen.insert(message).inserted
+        lock.unlock()
+        if first {
+            print("[JS] 规则脚本异常: \(message)")
+        }
+    }
+}
+
 // MARK: - 元素上下文（用于列表项提取）
 class ElementContext {
     var element: Any      // Element, JSON dict/array/标量, 或 String
@@ -66,7 +82,7 @@ class ExecutionContext {
         // 必须设 exceptionHandler：规则脚本抛 JS 异常时只记录不往上抛，
         // 否则异常可能以 NSException 形式 abort 整个插件
         context.exceptionHandler = { _, exception in
-            print("[JS] 规则脚本异常: \(exception?.toString() ?? "unknown")")
+            JSExceptionLog.report(exception?.toString() ?? "unknown")
         }
 
         let bridge = JSBridge()
@@ -312,9 +328,32 @@ class RuleEngine {
     static func makeJSContext() -> JSContext? {
         guard let ctx = JSContext() else { return nil }
         ctx.exceptionHandler = { _, exception in
-            print("[JS] 规则脚本异常: \(exception?.toString() ?? "unknown")")
+            JSExceptionLog.report(exception?.toString() ?? "unknown")
         }
         return ctx
+    }
+
+    /// 执行规则脚本：安卓 Rhino 允许顶层 return，JSC 直接
+    /// SyntaxError 整段不执行（日志 "Return statements are only
+    /// valid inside functions" 刷屏，样本 418 个字段带 return）。
+    /// 先按原样执行（保留末表达式完成值语义）；仅当因顶层
+    /// return 语法错误失败时（此时脚本一句未执行、无副作用）
+    /// 包一层函数重试。
+    static func evaluateRuleScript(_ script: String,
+                                   in ctx: JSContext) -> JSValue? {
+        var lastException: String?
+        ctx.exceptionHandler = { _, exception in
+            let message = exception?.toString() ?? "unknown"
+            lastException = message
+            JSExceptionLog.report(message)
+        }
+        let value = ctx.evaluateScript(script)
+        if let lastException,
+           lastException.contains("Return statements are only valid") {
+            return ctx.evaluateScript(
+                "(function(){\n" + script + "\n})()")
+        }
+        return value
     }
 
     /// JSValue → 字符串：数组/普通对象走 JSON.stringify（发现分类、
@@ -1279,6 +1318,15 @@ class RuleEngine {
         let elementRawText = elementContext.rawText
             ?? elementText(elementContext)
         let resultText = resultOverride ?? elementRawText
+        // Legado 流水线段 `选择器@js:##正则##替换###` 与
+        // `<js>##正则##替换</js>`：@js:/<js> 后跟 ## 不是 JS，
+        // 是对前段结果做正则替换（样本 26 个字段、封面 URL 靠它
+        // 拼图）。旧版整段当 JS 执行，SyntaxError: Invalid
+        // character: '#' 每本书刷一遍（实测 401 条），字段还恒空。
+        let trimmedJS = js.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedJS.hasPrefix("##") {
+            return applyReplaceSuffix(resultText, tail: trimmedJS)
+        }
         ctx.setObject(resultText, forKeyedSubscript: "result" as NSString)
         // src：安卓 Legado 注入的原始内容字符串（整页 HTML/JSON
         // 或当前元素文本）。旧版没注入，src.match(...) 型正文
@@ -1603,7 +1651,7 @@ class RuleEngine {
            !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             ctx.evaluateScript(Self.sanitizeJSDeclarations(jsLib))
         }
-        let value = ctx.evaluateScript(Self.sanitizeJSDeclarations(js))
+        let value = Self.evaluateRuleScript(Self.sanitizeJSDeclarations(js), in: ctx)
         if let value, !value.isUndefined, !value.isNull {
             return Self.jsResultString(value, registry: registry)
         }
@@ -2149,7 +2197,15 @@ class JavaScriptParser: RuleExecutor {
         context.jsContext.setObject(context.baseURL?.absoluteString ?? "", forKeyedSubscript: "baseUrl" as NSString)
 
         // jsContext 已设 exceptionHandler，脚本异常返回 undefined 按空处理
-        guard let jsValue = context.jsContext.evaluateScript(jsCode),
+        // <js>##正则##替换</js> 是正则替换段不是 JS（见 evalJS）
+        let trimmedCode = jsCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedCode.hasPrefix("##") {
+            let replaced = RuleEngine.applyReplaceSuffix(
+                context.lastResult.string ?? "", tail: trimmedCode)
+            return replaced.isEmpty ? .none : .string(replaced)
+        }
+        guard let jsValue = RuleEngine.evaluateRuleScript(
+                jsCode, in: context.jsContext),
               !jsValue.isUndefined, !jsValue.isNull else {
             return .none
         }

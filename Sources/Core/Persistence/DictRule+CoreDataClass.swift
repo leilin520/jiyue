@@ -10,9 +10,48 @@ import CoreData
 
 @objc(DictRule)
 public class DictRule: NSManagedObject {
-    @NSManaged public var name: String
-    @NSManaged public var urlRule: String
-    @NSManaged public var showRule: String
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var name: String {
+        get {
+            willAccessValue(forKey: "name")
+            defer { didAccessValue(forKey: "name") }
+            return primitiveValue(forKey: "name") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "name")
+            setPrimitiveValue(newValue, forKey: "name")
+            didChangeValue(forKey: "name")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var urlRule: String {
+        get {
+            willAccessValue(forKey: "urlRule")
+            defer { didAccessValue(forKey: "urlRule") }
+            return primitiveValue(forKey: "urlRule") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "urlRule")
+            setPrimitiveValue(newValue, forKey: "urlRule")
+            didChangeValue(forKey: "urlRule")
+        }
+    }
+    /// 安全访问：底层 nil（旧数据/已删对象）时给默认值，
+    /// 非可选 @NSManaged 裸读会 signal 5 陷阱
+    public var showRule: String {
+        get {
+            willAccessValue(forKey: "showRule")
+            defer { didAccessValue(forKey: "showRule") }
+            return primitiveValue(forKey: "showRule") as? String ?? ""
+        }
+        set {
+            willChangeValue(forKey: "showRule")
+            setPrimitiveValue(newValue, forKey: "showRule")
+            didChangeValue(forKey: "showRule")
+        }
+    }
     @NSManaged public var enabled: Bool
     @NSManaged public var sortNumber: Int32
 }
