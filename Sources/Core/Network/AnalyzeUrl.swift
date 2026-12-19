@@ -160,7 +160,7 @@ class AnalyzeUrl {
         let identity: @convention(block) (String) -> String = { v in v }
         javaObject?.setObject(identity, forKeyedSubscript: "t2s" as NSString)
         javaObject?.setObject(identity, forKeyedSubscript: "s2t" as NSString)
-        ctx.setValue(javaObject, forKey: "java")
+        ctx.setObject(javaObject, forKeyedSubscript: "java" as NSString)
         guard let value = ctx.evaluateScript("(function(){\n" + script + "\n})()"),
               !value.isUndefined, !value.isNull else { return header }
         if value.isString { return value.toString() ?? header }

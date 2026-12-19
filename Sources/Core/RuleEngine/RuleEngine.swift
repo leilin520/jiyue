@@ -63,19 +63,23 @@ class ExecutionContext {
         bridge.context = self
         bridge.inject(into: context)
         
-        // 注入getVar/setVar
-        context.setValue({ [weak self] (key: String) -> String in
+        // 注入getVar/setVar（JSContext 禁用 KVC setValue:forKey:，会抛
+        // NSUnknownKeyException abort；统一 setObject:forKeyedSubscript:）
+        let getVarBlock: @convention(block) (String) -> String = { [weak self] key in
             self?.variables[key] ?? ""
-        }, forKey: "getVar")
-        
-        context.setValue({ [weak self] (key: String, value: String) in
+        }
+        context.setObject(getVarBlock, forKeyedSubscript: "getVar" as NSString)
+
+        let setVarBlock: @convention(block) (String, String) -> Void = { [weak self] key, value in
             self?.variables[key] = value
-        }, forKey: "setVar")
-        
+        }
+        context.setObject(setVarBlock, forKeyedSubscript: "setVar" as NSString)
+
         // 注入 result
-        context.setValue({ [weak self] () -> String? in
+        let resultBlock: @convention(block) () -> String? = { [weak self] in
             self?.lastResult.string
-        }, forKey: "result")
+        }
+        context.setObject(resultBlock, forKeyedSubscript: "result" as NSString)
         
         return context
     }()
@@ -1470,8 +1474,8 @@ class JavaScriptParser: RuleExecutor {
     func execute(_ rule: String, context: ExecutionContext) throws -> RuleResult {
         let jsCode = extractJS(rule)
 
-        context.jsContext.setValue(context.lastResult.string ?? "", forKey: "result")
-        context.jsContext.setValue(context.baseURL?.absoluteString ?? "", forKey: "baseUrl")
+        context.jsContext.setObject(context.lastResult.string ?? "", forKeyedSubscript: "result" as NSString)
+        context.jsContext.setObject(context.baseURL?.absoluteString ?? "", forKeyedSubscript: "baseUrl" as NSString)
 
         // jsContext 已设 exceptionHandler，脚本异常返回 undefined 按空处理
         guard let jsValue = context.jsContext.evaluateScript(jsCode),
