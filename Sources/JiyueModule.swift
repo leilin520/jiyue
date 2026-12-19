@@ -146,8 +146,8 @@ struct JiyueRootView: View {
                         }
                     } label: {
                         Image(systemName: "magnifyingglass")
-                            .font(.system(size: 20, weight: .semibold))
-                            .frame(width: 32, height: 48)
+                            .font(.system(size: 17, weight: .semibold))
+                            .frame(width: 28, height: 42)
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel(selection == 2 ? "搜索订阅源" : "搜索书籍")
@@ -157,7 +157,7 @@ struct JiyueRootView: View {
                     if topBarState.trailingPage == selection,
                        let trailing = topBarState.trailing {
                         trailing
-                            .font(.system(size: 20, weight: .medium))
+                            .font(.system(size: 17, weight: .medium))
                     }
                 }
                 .frame(width: sideWidth, alignment: .trailing)
@@ -165,7 +165,7 @@ struct JiyueRootView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
-        .frame(height: 64)
+        .frame(height: 56)
         .background(.ultraThinMaterial, in: Capsule())
         .padding(.horizontal, 10)
         .padding(.top, 6)
@@ -181,12 +181,12 @@ struct JiyueRootView: View {
                     }
                 } label: {
                     Text(title)
-                        .font(.system(size: 17,
+                        .font(.system(size: 15,
                                       weight: selection == index ? .semibold : .medium))
                         // 选中项白气泡，深色模式下字也要黑，不然白字压白泡
                         .foregroundColor(selection == index ? .black : .primary)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 36)
+                        .frame(height: 32)
                         .background {
                             if selection == index {
                                 Capsule()
@@ -202,7 +202,7 @@ struct JiyueRootView: View {
                 .accessibilityAddTraits(selection == index ? .isSelected : [])
             }
         }
-        .padding(4)
+        .padding(3)
         .background(Color.secondary.opacity(0.18), in: Capsule())
         .overlay {
             Capsule()
