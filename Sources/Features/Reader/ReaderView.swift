@@ -456,9 +456,14 @@ struct ReaderView: View {
         .padding(.bottom, 12)
         // 内容在安全区内，毛玻璃底色向上延伸到屏幕顶边
         .background {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .ignoresSafeArea(edges: .top)
+            // 菜单隐藏时整块毛玻璃不渲染：ignoresSafeArea 扩出去的
+            // 安全区部分不受 .opacity 影响，旧版菜单收起后上下仍
+            // 留灰带、把页眉页脚与背景图切割开
+            if showUI {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .ignoresSafeArea(edges: .top)
+            }
         }
         .opacity(showUI ? 1.0 : 0.0)
         .allowsHitTesting(showUI)
@@ -578,9 +583,14 @@ struct ReaderView: View {
         }
         // 内容在安全区内（Home 指示条上方完整可见），毛玻璃底色向下延伸到屏幕底边
         .background {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .ignoresSafeArea(edges: .bottom)
+            // 菜单隐藏时整块毛玻璃不渲染：ignoresSafeArea 扩出去的
+            // 安全区部分不受 .opacity 影响，旧版菜单收起后上下仍
+            // 留灰带、把页眉页脚与背景图切割开
+            if showUI {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .ignoresSafeArea(edges: .bottom)
+            }
         }
         .opacity(showUI ? 1.0 : 0.0)
         .allowsHitTesting(showUI)

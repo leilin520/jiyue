@@ -719,6 +719,7 @@ final class ReaderUITextView: UITextView {
 /// 新页能完整遮住旧页。布局尺寸严格等于页尺寸（图放 background 里偏移），
 /// 不会把页面容器撑大。
 struct ReaderPageSurface: View {
+    @ObservedObject private var readerBackground = ReaderBackgroundStore.shared
     let backgroundImage: UIImage?
     let pageBackground: UIColor
     let size: CGSize
@@ -740,7 +741,7 @@ struct ReaderPageSurface: View {
                             .frame(width: screen.width, height: screen.height)
                             .clipped()
                         (colorScheme == .dark ? Color.black : Color.white)
-                            .opacity(0.55)
+                            .opacity(readerBackground.veilOpacity)
                             .frame(width: screen.width, height: screen.height)
                     }
                     .frame(width: screen.width, height: screen.height)

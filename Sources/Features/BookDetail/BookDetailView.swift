@@ -111,10 +111,6 @@ struct BookDetailView: View {
                         )
                     }
                     
-                    Button(action: { showingSourceSelection = true }) {
-                        Label("换源", systemImage: "arrow.2.circlepath")
-                    }
-                    
                     Button(action: { viewModel.cacheAllChapters() }) {
                         Label("缓存全本", systemImage: "arrow.down.circle")
                     }

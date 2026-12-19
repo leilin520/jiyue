@@ -294,6 +294,14 @@ enum LegadoRssRule {
         guard var rule = rawRule?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rule.isEmpty else { return "" }
 
+        // @js:##正则##替换 / <js>##正则##替换</js> 不是 JS，是对
+        // 前段结果做正则替换（主引擎 1.5.1 已修，订阅引擎漏了）
+        rule = rule.replacingOccurrences(of: "@js:##", with: "##")
+        if rule.contains("<js>##") {
+            rule = rule.replacingOccurrences(of: "<js>##", with: "##")
+                .replacingOccurrences(of: "</js>", with: "")
+        }
+
         // ##正则##替换
         var replacePattern: String?
         var replaceWith = ""
@@ -306,7 +314,10 @@ enum LegadoRssRule {
         }
 
         var result = ""
-        if rule.hasPrefix("@js:") || rule.hasPrefix("<js>") {
+        if rule.isEmpty {
+            // 规则以 ## 开头：对元素原文做替换
+            result = elementHTML(element)
+        } else if rule.hasPrefix("@js:") || rule.hasPrefix("<js>") {
             let js = rule.hasPrefix("@js:")
                 ? String(rule.dropFirst(4))
                 : rule.replacingOccurrences(of: "<js>", with: "")
@@ -337,7 +348,7 @@ enum LegadoRssRule {
     static func elementHTML(_ element: Any?) -> String {
         if let el = element as? Element { return (try? el.outerHtml()) ?? "" }
         if let s = element as? String { return s }
-        if let obj = element,
+        if let obj = element, JSONSerialization.isValidJSONObject(obj),
            let data = try? JSONSerialization.data(withJSONObject: obj),
            let s = String(data: data, encoding: .utf8) { return s }
         return ""

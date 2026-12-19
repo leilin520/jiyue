@@ -49,6 +49,16 @@ private enum BackgroundImageFile {
 final class ShelfBackgroundStore: ObservableObject {
     static let shared = ShelfBackgroundStore()
     @Published private(set) var image: UIImage?
+    /// 书架背景罩不透明度（0=背景图直显，1=全遮），设置滑竿调、持久化
+    @Published private(set) var veilOpacity: Double
+    private static let veilKey = "jiyue_shelf_background_veil"
+
+    func setVeilOpacity(_ value: Double) {
+        let clamped = min(max(value, 0), 1)
+        guard clamped != veilOpacity else { return }
+        veilOpacity = clamped
+        UserDefaults.standard.set(clamped, forKey: Self.veilKey)
+    }
 
     private var fileURL: URL {
         JiyueStorage.documentsDirectory
@@ -56,6 +66,7 @@ final class ShelfBackgroundStore: ObservableObject {
     }
 
     init() {
+        veilOpacity = UserDefaults.standard.object(forKey: Self.veilKey) as? Double ?? 0.55
         reload()
         UserDefaults.standard.set(image != nil, forKey: "jiyue_shelf_background")
     }
@@ -83,6 +94,16 @@ final class ShelfBackgroundStore: ObservableObject {
 final class ReaderBackgroundStore: ObservableObject {
     static let shared = ReaderBackgroundStore()
     @Published private(set) var image: UIImage?
+    /// 阅读背景罩不透明度（0=背景图直显，1=全遮），设置滑竿调、持久化
+    @Published private(set) var veilOpacity: Double
+    private static let veilKey = "jiyue_reader_background_veil"
+
+    func setVeilOpacity(_ value: Double) {
+        let clamped = min(max(value, 0), 1)
+        guard clamped != veilOpacity else { return }
+        veilOpacity = clamped
+        UserDefaults.standard.set(clamped, forKey: Self.veilKey)
+    }
 
     private var fileURL: URL {
         JiyueStorage.documentsDirectory
@@ -96,6 +117,7 @@ final class ReaderBackgroundStore: ObservableObject {
     }
 
     init() {
+        veilOpacity = UserDefaults.standard.object(forKey: Self.veilKey) as? Double ?? 0.55
         migrateLegacySharedImageIfNeeded()
         reload()
         UserDefaults.standard.set(image != nil, forKey: "jiyue_reader_background")
@@ -203,10 +225,12 @@ struct BackgroundImageLayer: View {
 /// 书架背景层：书架/发现/订阅等页面用，图来自书架自己的存储。
 struct ShelfBackgroundLayer: View {
     @ObservedObject private var store = ShelfBackgroundStore.shared
-    var veilOpacity: Double = 0.55
+    /// nil = 用设置滑竿的书架不透明度；漫画/我的页传 0 直显
+    var veilOpacity: Double? = nil
 
     var body: some View {
-        BackgroundImageLayer(image: store.image, veilOpacity: veilOpacity)
+        BackgroundImageLayer(image: store.image,
+                             veilOpacity: veilOpacity ?? store.veilOpacity)
     }
 }
 
@@ -235,7 +259,7 @@ struct ReaderBackgroundLayer: View {
                             .frame(width: screen.width, height: screen.height)
                             .clipped()
                         (colorScheme == .dark ? Color.black : Color.white)
-                            .opacity(0.55)
+                            .opacity(store.veilOpacity)
                             .frame(width: screen.width, height: screen.height)
                     }
                     .frame(width: screen.width, height: screen.height)

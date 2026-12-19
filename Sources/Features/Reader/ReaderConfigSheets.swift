@@ -194,6 +194,18 @@ struct ReaderQuickSettingsView: View {
                         readerBackground.clear()
                     }
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("阅读背景不透明度")
+                        Spacer()
+                        Text("\(Int(readerBackground.veilOpacity * 100))%")
+                            .foregroundColor(.secondary)
+                    }
+                    Slider(value: Binding(
+                        get: { readerBackground.veilOpacity },
+                        set: { readerBackground.setVeilOpacity($0) }),
+                        in: 0...1)
+                }
                 Text("阅读背景与书架背景相互独立：这里选的图只用于阅读页（正文下透出，带半透明罩），书架背景在书架菜单里单独设置，选图、清除、开关互不影响。")
                     .font(.caption)
                     .foregroundColor(.secondary)

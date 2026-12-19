@@ -166,7 +166,9 @@ private struct JiyueMyPageBackgroundModifier: ViewModifier {
 private struct JiyueClearRowBackgroundModifier: ViewModifier {
     func body(content: Content) -> some View {
         #if JIYUE_APP
-        content.listRowBackground(Color.clear)
+        // 卡片半透明，卡片之间空隙透出背景图（无整块白前背景）
+        content.listRowBackground(
+            Color(.secondarySystemBackground).opacity(0.55))
         #else
         content
         #endif
@@ -189,6 +191,8 @@ private struct JiyueMyPageNavModifier: ViewModifier {
 
 // MARK: - 设置视图（完善版）
 struct SettingsView: View {
+    @ObservedObject private var shelfBackground = ShelfBackgroundStore.shared
+    @ObservedObject private var readerBackground = ReaderBackgroundStore.shared
     @AppStorage("app_theme") private var appTheme: String = "system"
     @State private var showingAbout = false
     
@@ -211,6 +215,35 @@ struct SettingsView: View {
 
                     NavigationLink("朗读设置") {
                         TTSSettingsView()
+                    }
+                }
+                .modifier(JiyueClearRowBackgroundModifier())
+
+                // 背景不透明度：书架/阅读分别调，记住值
+                Section(header: Label("背景", systemImage: "photo")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("书架背景不透明度")
+                            Spacer()
+                            Text("\(Int(shelfBackground.veilOpacity * 100))%")
+                                .foregroundColor(.secondary)
+                        }
+                        Slider(value: Binding(
+                            get: { shelfBackground.veilOpacity },
+                            set: { shelfBackground.setVeilOpacity($0) }),
+                            in: 0...1)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("阅读背景不透明度")
+                            Spacer()
+                            Text("\(Int(readerBackground.veilOpacity * 100))%")
+                                .foregroundColor(.secondary)
+                        }
+                        Slider(value: Binding(
+                            get: { readerBackground.veilOpacity },
+                            set: { readerBackground.setVeilOpacity($0) }),
+                            in: 0...1)
                     }
                 }
                 .modifier(JiyueClearRowBackgroundModifier())
@@ -256,7 +289,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.5.1")
+                        Text("1.6.0")
                             .foregroundColor(.secondary)
                     }
                     
@@ -272,6 +305,11 @@ struct SettingsView: View {
             }
             .listStyle(.insetGrouped)
             .modifier(JiyueMyPageBackgroundModifier())
+            #if JIYUE_APP
+            // NavigationView 容器是整块不透明底，根视图背景透不进来；
+            // 在 List 内层再铺一层无罩背景图，空隙处透图
+            .background { ShelfBackgroundLayer(veilOpacity: 0) }
+            #endif
             .modifier(JiyueMyPageNavModifier())
             .preferredColorScheme(appTheme == "dark" ? .dark : (appTheme == "light" ? .light : nil))
             .sheet(isPresented: $showingAbout) {
@@ -298,7 +336,7 @@ struct AboutView: View {
                         .font(.title)
                         .fontWeight(.bold)
                     
-                    Text("版本 1.5.1")
+                    Text("版本 1.6.0")
                         .font(.headline)
                         .foregroundColor(.secondary)
                     

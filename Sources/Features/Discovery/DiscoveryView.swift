@@ -787,7 +787,9 @@ struct DiscoveryView: View {
                         Text(kind.title)
                             .font(.subheadline.weight(
                                 isSelected ? .semibold : .regular))
-                        Spacer(minLength: 12)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
                         if isSelected {
                             Image(systemName: "checkmark")
                                 .font(.caption.weight(.bold))
@@ -795,7 +797,7 @@ struct DiscoveryView: View {
                     }
                     .foregroundColor(isSelected ? .white : .primary)
                     .padding(.horizontal, 16)
-                    .frame(width: 132, height: 38)
+                    .frame(width: 152, height: 38)
                     .background(Capsule().fill(
                         isSelected ? Color.accentColor
                                    : Color.secondary.opacity(0.15)))

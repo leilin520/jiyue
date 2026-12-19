@@ -14,7 +14,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "1.5.1"
+        version: "1.6.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -128,7 +128,7 @@ struct JiyueRootView: View {
                 // IPA 漫画/我的页不要前景遮罩：背景图直接显示（lei 要求）；
                 // 书架/发现/订阅保持 0.55 罩保文字可读
                 ShelfBackgroundLayer(
-                    veilOpacity: (selection == 3 || selection == 4) ? 0 : 0.55)
+                    veilOpacity: (selection == 3 || selection == 4) ? 0 : nil)
                 #else
                 ShelfBackgroundLayer()
                 #endif

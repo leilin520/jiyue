@@ -691,6 +691,12 @@ enum MangaTabLegadoEngine {
         // JS 列表规则：脚本可能返回 Jsoup 元素数组（漫画库/松子 chapterList）、
         // JSON 数组字符串或 HTML 片段，逐项识别。
         if trimmed.contains("<js>") || trimmed.hasPrefix("@js:") || trimmed.contains("@js:") {
+            // @js:## / <js>## 是正则替换不是 JS，走字符串路径
+            if trimmed.contains("@js:##") || trimmed.contains("<js>##") {
+                return evalRule(trimmed, content: content, ctx: ctx)
+                    .filter { !$0.isEmpty }
+                    .map { MangaTabRuleContent.html($0) }
+            }
             // <js> 后带后缀规则的走字符串路径（后缀逐项求值）
             if let jsClose = trimmed.range(of: "</js>"),
                !trimmed[jsClose.upperBound...].trimmingCharacters(in: .whitespaces).isEmpty {
@@ -824,6 +830,19 @@ enum MangaTabLegadoEngine {
             storePutVariables(inner, content: content, ctx: ctx)
             return values
         }
+        // @js:##正则##替换 / <js>##正则##替换</js> 不是 JS，是对
+        // 前段结果做正则替换（主引擎 1.5.1 已修，漫画页引擎漏了：
+        // 旧版拆 ## 后 rulePart 剩 "...@js:"，空 JS 求值恒空，
+        // 带这类规则的源封面/链接在漫画页出不来）。剥掉 JS 标记
+        // 后走下面的 ## 替换；末尾 ### 是只替换第一个，归一成 ##。
+        var segment = segment.replacingOccurrences(of: "@js:##", with: "##")
+        if segment.contains("<js>##") {
+            segment = segment.replacingOccurrences(of: "<js>##", with: "##")
+                .replacingOccurrences(of: "</js>", with: "")
+        }
+        if segment.hasSuffix("###"), !segment.hasSuffix("####") {
+            segment = String(segment.dropLast())
+        }
         // 正则替换 ##pattern##replacement[##]
         var rulePart = segment
         var replacements: [(pattern: String, replacement: String, firstOnly: Bool)] = []
@@ -842,7 +861,10 @@ enum MangaTabLegadoEngine {
                 }
             }
         }
-        var values = evalSingle(rulePart.trimmingCharacters(in: .whitespaces), content: content, ctx: ctx)
+        // 规则以 ## 开头（无选择器段）：对元素原文做替换
+        var values = rulePart.trimmingCharacters(in: .whitespaces).isEmpty
+            ? [content.rawText]
+            : evalSingle(rulePart.trimmingCharacters(in: .whitespaces), content: content, ctx: ctx)
         for rep in replacements {
             values = values.map { applyRegexReplace($0, pattern: rep.pattern, replacement: rep.replacement, firstOnly: rep.firstOnly) }
         }
