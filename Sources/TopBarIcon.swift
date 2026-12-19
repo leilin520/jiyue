@@ -142,6 +142,26 @@ struct TopBarIconView: View {
         .accessibilityLabel("自定义图标，点按更换，长按调整位置")
     }
 
+    private var offsetBinding: Binding<Double> {
+        Binding(
+            get: { Double(store.horizontalOffset) },
+            set: { store.setHorizontalOffset(CGFloat($0)) }
+        )
+    }
+
+    private var offsetRange: ClosedRange<Double> {
+        let lower = Double(TopBarIconStore.offsetRange.lowerBound)
+        let upper = Double(TopBarIconStore.offsetRange.upperBound)
+        return lower...upper
+    }
+
+    private var offsetText: String {
+        let value = store.horizontalOffset
+        if value == 0 { return "默认位置" }
+        let direction = value > 0 ? "向右" : "向左"
+        return "偏移 \(Int(value)) pt（\(direction)）"
+    }
+
     /// 左右位置编辑：滑杆实时写回 store 并持久化，顶栏图标同步
     /// 移动（sheet 只占下半屏，顶栏仍可见可对照）；预览行按同
     /// 一偏移量在等宽轨道上演示。iOS 16 无 presentationDetents
@@ -160,21 +180,11 @@ struct TopBarIconView: View {
                 HStack(spacing: 12) {
                     Image(systemName: "arrow.left")
                         .foregroundColor(.secondary)
-                    Slider(
-                        value: Binding(
-                            get: { Double(store.horizontalOffset) },
-                            set: { store.setHorizontalOffset(CGFloat($0)) }
-                        ),
-                        in: Double(TopBarIconStore.offsetRange.lowerBound)
-                            ...Double(TopBarIconStore.offsetRange.upperBound),
-                        step: 1
-                    )
+                    Slider(value: offsetBinding, in: offsetRange, step: 1)
                     Image(systemName: "arrow.right")
                         .foregroundColor(.secondary)
                 }
-                Text(store.horizontalOffset == 0
-                     ? "默认位置"
-                     : "偏移 \(Int(store.horizontalOffset)) pt（\(store.horizontalOffset > 0 ? "向右" : "向左")）")
+                Text(offsetText)
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                 Button("复位到默认位置") {
