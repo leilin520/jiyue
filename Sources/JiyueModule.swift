@@ -11,7 +11,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "3.1.3"
+        version: "3.1.4"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -32,12 +32,14 @@ public final class JiyueModule: GnoixModule {
         // 冷启动首帧一次到位：视图构建前同步把书架背景图读入并解码，
         // 不等首帧渲染时才懒解码（白罩先到、背景图后贴）。
         _ = ShelfBackgroundStore.shared
+        _ = TopBarIconStore.shared
         return AnyView(JiyueRootView())
     }
 
     public func makeSettingsView(context: GnoixModuleContext) -> AnyView? {
         JiyueStorage.injectedDirectory = context.storage.dataDirectory
         _ = ShelfBackgroundStore.shared
+        _ = TopBarIconStore.shared
         return AnyView(JiyueRootView())
     }
 
@@ -129,9 +131,7 @@ struct JiyueRootView: View {
             let segmentWidth = min(216, max(168, innerWidth - 184))
             let sideWidth = max(0, (innerWidth - segmentWidth) / 2)
             HStack(spacing: 0) {
-                Image(systemName: "books.vertical.fill")
-                    .font(.system(size: 26, weight: .semibold))
-                    .frame(width: 44, height: 48)
+                TopBarIconView()
                     .frame(width: sideWidth, alignment: .leading)
                 segmentControl
                     .frame(width: segmentWidth)
@@ -171,7 +171,7 @@ struct JiyueRootView: View {
         .padding(.top, 6)
     }
 
-    /// 书架/发现/订阅分段（自绘：系统 segmented 改不了字号和高度）
+    /// 书架/发现/订阅胶囊气泡：整组一个胶囊底，选中项白色胶囊气泡
     private var segmentControl: some View {
         HStack(spacing: 2) {
             ForEach([(0, "书架"), (1, "发现"), (2, "订阅")], id: \.0) { index, title in
@@ -183,15 +183,16 @@ struct JiyueRootView: View {
                     Text(title)
                         .font(.system(size: 17,
                                       weight: selection == index ? .semibold : .medium))
-                        .foregroundColor(.primary)
+                        // 选中项白气泡，深色模式下字也要黑，不然白字压白泡
+                        .foregroundColor(selection == index ? .black : .primary)
                         .frame(maxWidth: .infinity)
                         .frame(height: 36)
                         .background {
                             if selection == index {
-                                RoundedRectangle(cornerRadius: 10)
-                                    .fill(Color(.systemBackground))
-                                    .shadow(color: .black.opacity(0.12),
-                                            radius: 2, x: 0, y: 1)
+                                Capsule()
+                                    .fill(Color.white)
+                                    .shadow(color: .black.opacity(0.15),
+                                            radius: 3, x: 0, y: 1)
                             }
                         }
                         .contentShape(Rectangle())
@@ -201,8 +202,11 @@ struct JiyueRootView: View {
                 .accessibilityAddTraits(selection == index ? .isSelected : [])
             }
         }
-        .padding(3)
-        .background(Color.secondary.opacity(0.18),
-                    in: RoundedRectangle(cornerRadius: 13))
+        .padding(4)
+        .background(Color.secondary.opacity(0.18), in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        }
     }
 }

@@ -16,6 +16,7 @@ struct SearchBookResult {
     var bookUrl: String = ""
     var coverUrl: String?
     var intro: String?
+    var kind: String?
     var lastChapter: String?
     var wordCount: String?
     var sourceUrl: String = ""       // 来源书源 URL
@@ -115,6 +116,7 @@ class WebBook {
             bookUrlRule: searchRule.bookUrl,
             coverUrlRule: searchRule.coverUrl,
             introRule: searchRule.intro,
+            kindRule: searchRule.kind,
             lastChapterRule: searchRule.lastChapter,
             wordCountRule: searchRule.wordCount,
             jsLib: snapshot.jsLib
@@ -160,6 +162,7 @@ class WebBook {
             bookUrlRule: exploreRule.bookUrl,
             coverUrlRule: exploreRule.coverUrl,
             introRule: exploreRule.intro,
+            kindRule: exploreRule.kind,
             lastChapterRule: exploreRule.lastChapter,
             wordCountRule: exploreRule.wordCount,
             jsLib: snapshot.jsLib
@@ -498,6 +501,7 @@ class WebBook {
         bookUrlRule: String?,
         coverUrlRule: String?,
         introRule: String?,
+        kindRule: String? = nil,
         lastChapterRule: String?,
         wordCountRule: String?,
         jsLib: String? = nil
@@ -534,6 +538,9 @@ class WebBook {
                 baseUrl: baseUrl)
             book.coverUrl = cover.isEmpty ? nil : cover
             book.intro = ruleEngine.getString(ruleStr: introRule, elementContext: elementCtx, baseUrl: baseUrl)
+            let kind = ruleEngine.getString(ruleStr: kindRule, elementContext: elementCtx, baseUrl: baseUrl)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            book.kind = kind.isEmpty ? nil : kind
             book.lastChapter = ruleEngine.getString(ruleStr: lastChapterRule, elementContext: elementCtx, baseUrl: baseUrl)
             book.wordCount = ruleEngine.getString(ruleStr: wordCountRule, elementContext: elementCtx, baseUrl: baseUrl)
 

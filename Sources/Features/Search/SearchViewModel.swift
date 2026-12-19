@@ -28,6 +28,14 @@ final class SearchViewModel: ObservableObject {
     /// 搜索结束后的状态说明（完成/超时停止/无结果），搜索中为 nil
     @Published var statusMessage: String?
     @Published var hasSearched = false
+    /// 精准搜索：只保留书名或作者与关键词精确匹配的书，排最前。
+    /// 开关持久化，下次打开搜索保持。
+    @Published var preciseSearch: Bool =
+        UserDefaults.standard.bool(forKey: "jiyue_precise_search") {
+        didSet { UserDefaults.standard.set(preciseSearch, forKey: "jiyue_precise_search") }
+    }
+    /// 最近一次搜索的关键词（聚合排序/精准匹配用）
+    private(set) var lastKeyword = ""
 
     private var searchTask: Task<Void, Never>?
     private var generation = 0
@@ -57,6 +65,7 @@ final class SearchViewModel: ObservableObject {
         var author: String
         var coverUrl: String?
         var intro: String?
+        var kind: String?
         var sourceName: String
         var sourceId: UUID
         var sourceUrl: String
@@ -65,6 +74,85 @@ final class SearchViewModel: ObservableObject {
         var id: String { sourceId.uuidString + "|" + bookUrl }
         var displayName: String { name.trimmingCharacters(in: .whitespaces) }
         var displayAuthor: String { author.trimmingCharacters(in: .whitespaces) }
+    }
+
+    /// 按书聚合：同书名+同作者（规范化后）的多源结果合并一条，
+    /// representative 是展示/点开用的代表源，results 是全部源
+    /// （详情页换源列表就是它）。
+    struct AggregatedBook: Identifiable {
+        var key: String
+        var results: [SearchResult]
+        var firstIndex: Int
+        var id: String { key }
+        /// 代表源：优先有封面、其次有简介的
+        var representative: SearchResult {
+            results.first { !($0.coverUrl ?? "").isEmpty }
+                ?? results.first { !($0.intro ?? "").isEmpty }
+                ?? results[0]
+        }
+        /// 有这本书的源数量（按源去重，同一源多条只算一个）
+        var sourceCount: Int { Set(results.map(\.sourceId)).count }
+        var displayKind: String? {
+            results.compactMap(\.kind).first { !$0.isEmpty }
+        }
+    }
+
+    /// 规范化书名/作者用于聚合与精准匹配：去空白标点、去《》、
+    /// 作者去「作者：」前缀与「著」后缀、统一小写。
+    static func normalized(_ raw: String, isAuthor: Bool = false) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isAuthor {
+            for prefix in ["作者：", "作者:", "作者"] where s.hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count))
+                break
+            }
+            if s.hasSuffix("著") { s = String(s.dropLast()) }
+        }
+        let drop = CharacterSet.whitespacesAndNewlines
+            .union(.punctuationCharacters).union(.symbols)
+        return String(s.unicodeScalars.filter { !drop.contains($0) }).lowercased()
+    }
+
+    /// 聚合后的展示列表：精准匹配排最前，其次源多的在前，
+    /// 再按首次出现顺序。精准模式只留书名/作者精确等于关键词的。
+    var aggregatedResults: [AggregatedBook] {
+        var order: [String] = []
+        var groups: [String: AggregatedBook] = [:]
+        for (index, result) in searchResults.enumerated() {
+            let name = Self.normalized(result.name)
+            guard !name.isEmpty else { continue }
+            let author = Self.normalized(result.author, isAuthor: true)
+            let key = name + "|" + author
+            if var group = groups[key] {
+                if !group.results.contains(where: { $0.id == result.id }) {
+                    group.results.append(result)
+                    groups[key] = group
+                }
+            } else {
+                order.append(key)
+                groups[key] = AggregatedBook(key: key, results: [result],
+                                             firstIndex: index)
+            }
+        }
+        let keyword = Self.normalized(lastKeyword)
+        func isExact(_ book: AggregatedBook) -> Bool {
+            guard !keyword.isEmpty else { return false }
+            let rep = book.representative
+            return Self.normalized(rep.name) == keyword
+                || Self.normalized(rep.author, isAuthor: true) == keyword
+        }
+        var books = order.compactMap { groups[$0] }
+        if preciseSearch {
+            books = books.filter(isExact)
+        }
+        return books.sorted {
+            let exact0 = isExact($0), exact1 = isExact($1)
+            if exact0 != exact1 { return exact0 }
+            if $0.sourceCount != $1.sourceCount {
+                return $0.sourceCount > $1.sourceCount
+            }
+            return $0.firstIndex < $1.firstIndex
+        }
     }
 
     private enum SourceOutcome {
@@ -98,6 +186,7 @@ final class SearchViewModel: ObservableObject {
 
         generation += 1
         let gen = generation
+        lastKeyword = key
         searchResults = []
         errorMessage = nil
         statusMessage = nil
@@ -169,14 +258,14 @@ final class SearchViewModel: ObservableObject {
             if deadlineHit {
                 self.statusMessage =
                     "已到搜索时限停止：查了 \(checked)/\(self.totalCount) 个源，"
-                    + "找到 \(self.searchResults.count) 条（超时 \(timedOut)，失败 \(failed)）"
+                    + "找到 \(self.aggregatedResults.count) 本（超时 \(timedOut)，失败 \(failed)）"
             } else if self.searchResults.isEmpty {
                 self.statusMessage =
                     "没有搜到结果：查了 \(checked) 个源（超时 \(timedOut)，失败 \(failed)），"
                     + "换个关键词或检查书源"
             } else {
                 self.statusMessage =
-                    "搜索完成：\(self.totalCount) 个源找到 \(self.searchResults.count) 条"
+                    "搜索完成：\(self.totalCount) 个源找到 \(self.aggregatedResults.count) 本"
                     + (timedOut + failed > 0 ? "（超时 \(timedOut)，失败 \(failed)）" : "")
             }
         }
@@ -200,6 +289,7 @@ final class SearchViewModel: ObservableObject {
                         box.resume(with: .results(results.map {
                             SearchResult(name: $0.name, author: $0.author,
                                          coverUrl: $0.coverUrl, intro: $0.intro,
+                                         kind: $0.kind,
                                          sourceName: snapshot.name,
                                          sourceId: snapshot.sourceId,
                                          sourceUrl: snapshot.url,

@@ -23,9 +23,15 @@ struct BookDetailView: View {
     @State private var coverLuminance: Double?
     
     let book: Book
-    
-    init(book: Book) {
+    /// 搜索聚合出的同书多源（从搜索点进来时有）：换源列表就是这些源，
+    /// 选中真切换到该源的 bookUrl 并重拉目录。书架直接进详情时为空，
+    /// 换源退回全部书源列表。
+    let alternateSources: [SearchViewModel.SearchResult]
+
+    init(book: Book,
+         alternateSources: [SearchViewModel.SearchResult] = []) {
         self.book = book
+        self.alternateSources = alternateSources
         _viewModel = StateObject(wrappedValue: BookDetailViewModel(book: book))
     }
     
@@ -133,7 +139,16 @@ struct BookDetailView: View {
             ChapterListView(viewModel: ReaderViewModel(), book: book)
         }
         .sheet(isPresented: $showingSourceSelection) {
-            SourceSelectionSheet(book: book, selectedSource: $viewModel.currentSource)
+            SourceSelectionSheet(
+                book: book,
+                selectedSource: $viewModel.currentSource,
+                alternateSources: alternateSources,
+                onSelectAlternate: { result in
+                    Task { await viewModel.switchToAlternate(result) }
+                },
+                onSelectSource: { source in
+                    viewModel.adoptSource(source)
+                })
         }
         .fullScreenCover(isPresented: $navigatingToReader) {
             ReaderView(book: book)
@@ -497,6 +512,65 @@ class BookDetailViewModel: ObservableObject {
         }
     }
     
+    /// 换到搜索聚合的另一个源：bookUrl/origin/封面一起换，旧源章节
+    /// 清掉（URL 对不上），再按新源拉详情与目录。进度保留。
+    func switchToAlternate(_ result: SearchViewModel.SearchResult) async {
+        guard result.bookUrl != book.bookUrl || result.sourceUrl != book.origin
+        else { return }
+        isLoading = true
+        defer { isLoading = false }
+        book.bookUrl = result.bookUrl
+        book.tocUrl = ""
+        book.origin = result.sourceUrl
+        book.originName = result.sourceName
+        if let cover = result.coverUrl, !cover.isEmpty { book.coverUrl = cover }
+        if let intro = result.intro, !intro.isEmpty { book.intro = intro }
+        if let kind = result.kind, !kind.isEmpty { book.kind = kind }
+        // 关联到新书源实体
+        let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+        request.fetchLimit = 1
+        request.predicate = NSPredicate(format: "sourceId == %@",
+                                        result.sourceId as CVarArg)
+        if let source = try? context.fetch(request).first {
+            book.source = source
+            currentSource = source
+        } else {
+            book.source = nil
+            currentSource = nil
+        }
+        // 旧源章节全部删掉，避免目录混着两个源
+        let chapterRequest = BookChapter.fetchRequest(byBookId: book.bookId)
+        if let old = try? context.fetch(chapterRequest) {
+            for chapter in old { context.delete(chapter) }
+        }
+        book.totalChapterNum = 0
+        try? CoreDataStack.shared.save()
+        previewChapters = []
+        do {
+            let source = try resolveSource()
+            try? await WebBook.getBookInfo(source: source, book: book)
+            let count = try await refreshChapterList(source: source)
+            book.totalChapterNum = Int32(count)
+            try CoreDataStack.shared.save()
+            await loadChapters()
+            showingAlert = true
+            alertMessage = "已换到「\(result.sourceName)」（共 \(count) 章）"
+        } catch {
+            showingAlert = true
+            alertMessage = "已换到「\(result.sourceName)」，但目录拉取失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 全部书源列表里选源（无聚合列表时）：至少把书的源关联/origin
+    /// 真改过去，不再只是界面上打个勾。
+    func adoptSource(_ source: BookSource) {
+        book.source = source
+        book.origin = source.bookSourceUrl
+        book.originName = source.bookSourceName
+        currentSource = source
+        try? CoreDataStack.shared.save()
+    }
+
     func toggleFavorite() {
         var tags = Self.tags(from: book.customTag)
         if tags.contains(Self.favoriteTag) {
@@ -729,37 +803,71 @@ struct ChapterPreview: Identifiable {
 struct SourceSelectionSheet: View {
     let book: Book
     @Binding var selectedSource: BookSource?
+    /// 搜索聚合的同书源列表：非空时换源只列这些（真有这本书的源）
+    var alternateSources: [SearchViewModel.SearchResult] = []
+    var onSelectAlternate: ((SearchViewModel.SearchResult) -> Void)? = nil
+    var onSelectSource: ((BookSource) -> Void)? = nil
     @Environment(\.dismiss) var dismiss
     @State private var sources: [BookSource] = []
-    
+
     var body: some View {
         NavigationView {
             List {
-                ForEach(sources, id: \.sourceId) { source in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(source.bookSourceName)
-                                .font(.body)
-                            Text(source.bookSourceGroup ?? "默认分组")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                        
-                        Spacer()
-                        
-                        if source.sourceId == selectedSource?.sourceId {
-                            Image(systemName: "checkmark")
-                                .foregroundColor(.blue)
+                if !alternateSources.isEmpty {
+                    Section("有这本书的源（\(Set(alternateSources.map(\.sourceId)).count) 个）") {
+                        ForEach(alternateSources) { result in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(result.sourceName)
+                                        .font(.body)
+                                        .lineLimit(1)
+                                    Text(result.displayAuthor.isEmpty
+                                         ? result.displayName
+                                         : "\(result.displayName) · \(result.displayAuthor)")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if result.bookUrl == book.bookUrl
+                                    && result.sourceUrl == book.origin {
+                                    Image(systemName: "checkmark")
+                                        .foregroundColor(.blue)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                onSelectAlternate?(result)
+                                dismiss()
+                            }
                         }
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        selectedSource = source
-                        dismiss()
+                } else {
+                    ForEach(sources, id: \.sourceId) { source in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(source.bookSourceName)
+                                    .font(.body)
+                                Text(source.bookSourceGroup ?? "默认分组")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            if source.sourceId == selectedSource?.sourceId {
+                                Image(systemName: "checkmark")
+                                    .foregroundColor(.blue)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            selectedSource = source
+                            onSelectSource?(source)
+                            dismiss()
+                        }
                     }
                 }
             }
-            .navigationTitle("选择书源")
+            .navigationTitle("换源")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -767,15 +875,16 @@ struct SourceSelectionSheet: View {
                 }
             }
             .task {
-                await loadSources()
+                if alternateSources.isEmpty {
+                    await loadSources()
+                }
             }
         }
     }
-    
+
     private func loadSources() async {
         let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
         request.predicate = NSPredicate(format: "enabled == YES")
-        
         do {
             sources = try CoreDataStack.shared.viewContext.fetch(request)
         } catch {
