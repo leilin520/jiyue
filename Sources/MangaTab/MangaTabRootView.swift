@@ -584,7 +584,7 @@ struct MangaTabDiscoverView: View {
         }
         // NavigationStack 容器整块不透明底会盖住根背景图（整页白
         // 前背景）；内层铺无罩背景图，卡片/芯片之间空隙透图
-        .background { ShelfBackgroundLayer(veilOpacity: 0) }
+        .background { ShelfBackgroundLayer() }
         .onAppear { reloadCategories() }
         // 顶栏「添加 ven 源」导入后 discoverKind 切到 venera、书源数
         // 变化（索引安装同理），自动重拉分类，不用手动切页签刷新

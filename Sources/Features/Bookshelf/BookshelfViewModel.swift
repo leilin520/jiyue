@@ -9,6 +9,12 @@ import Foundation
 import CoreData
 import Combine
 
+extension Notification.Name {
+    /// 入架/移出/阅读进度变化后广播：书架收到立即重查排序，
+    /// 不用下拉刷新（lei 要求两版都修）
+    static let jiyueBookshelfChanged = Notification.Name("jiyueBookshelfChanged")
+}
+
 @MainActor
 final class BookshelfViewModel: ObservableObject {
     @Published var books: [Book] = []

@@ -14,7 +14,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "1.6.0"
+        version: "1.7.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -124,14 +124,9 @@ struct JiyueRootView: View {
         .background {
             ZStack {
                 Color(.systemBackground)
-                #if JIYUE_APP
-                // IPA 漫画/我的页不要前景遮罩：背景图直接显示（lei 要求）；
-                // 书架/发现/订阅保持 0.55 罩保文字可读
-                ShelfBackgroundLayer(
-                    veilOpacity: (selection == 3 || selection == 4) ? 0 : nil)
-                #else
+                // 五页统一跟随「书架背景不透明度」滑杆（lei 要求
+                // 滑杆控制书架/发现/订阅/漫画/我的全部界面）
                 ShelfBackgroundLayer()
-                #endif
             }
             .ignoresSafeArea()
         }
@@ -197,9 +192,10 @@ struct JiyueRootView: View {
     }
 
     /// IPA 版底部导航：书架 / 发现 / 订阅 / 漫画 / 我的。
-    /// 切页只改 selection，墓碑保活与冻结逻辑与插件版一致。
+    /// 悬浮胶囊气泡样式（lei 要求）：整条毛玻璃胶囊悬浮，
+    /// 选中项有气泡底。切页只改 selection，墓碑逻辑不变。
     private var bottomBar: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 2) {
             ForEach([(0, "书架", "books.vertical.fill"),
                      (1, "发现", "safari"),
                      (2, "订阅", "dot.radiowaves.left.and.right"),
@@ -219,24 +215,25 @@ struct JiyueRootView: View {
                     }
                     .foregroundColor(selection == index ? .accentColor : .secondary)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 50)
-                    .contentShape(Rectangle())
+                    .frame(height: 48)
+                    .background {
+                        if selection == index {
+                            Capsule().fill(Color.accentColor.opacity(0.16))
+                        }
+                    }
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(title)
                 .accessibilityAddTraits(selection == index ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.top, 4)
-        .background {
-            ZStack(alignment: .top) {
-                Rectangle()
-                    .fill(.ultraThinMaterial)
-                    .ignoresSafeArea(edges: .bottom)
-                Divider()
-            }
-        }
+        .padding(5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 4)
     }
     #else
     private var topBar: some View {

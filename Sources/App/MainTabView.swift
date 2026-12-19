@@ -289,7 +289,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.6.0")
+                        Text("1.7.0")
                             .foregroundColor(.secondary)
                     }
                     
@@ -308,7 +308,7 @@ struct SettingsView: View {
             #if JIYUE_APP
             // NavigationView 容器是整块不透明底，根视图背景透不进来；
             // 在 List 内层再铺一层无罩背景图，空隙处透图
-            .background { ShelfBackgroundLayer(veilOpacity: 0) }
+            .background { ShelfBackgroundLayer() }
             #endif
             .modifier(JiyueMyPageNavModifier())
             .preferredColorScheme(appTheme == "dark" ? .dark : (appTheme == "light" ? .light : nil))
@@ -336,7 +336,7 @@ struct AboutView: View {
                         .font(.title)
                         .fontWeight(.bold)
                     
-                    Text("版本 1.6.0")
+                    Text("版本 1.7.0")
                         .font(.headline)
                         .foregroundColor(.secondary)
                     

@@ -923,6 +923,7 @@ class ReaderViewModel: ObservableObject {
         }
         
         try? CoreDataStack.shared.save()
+        NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
     }
 
     func saveReadingProgress() async {

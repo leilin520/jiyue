@@ -222,7 +222,7 @@ class TableOfContentsService {
         }
         
         // 下载页面
-        let (data, _) = try await URLSession.shared.data(from: tocURL)
+        let (data, _) = try await URLSession.shared.dataWithHTTPSFallback(for: URLRequest(url: tocURL))
         guard let html = String(data: data, encoding: .utf8) else {
             throw ReaderError.parseFailed("无法解码页面")
         }

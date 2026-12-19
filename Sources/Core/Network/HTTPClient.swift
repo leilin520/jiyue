@@ -47,7 +47,7 @@ class HTTPClient {
             request.setValue(value, forHTTPHeaderField: key)
         }
         
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.dataWithHTTPSFallback(for: request)
         
         guard let httpResponse = response as? HTTPURLResponse else {
             throw NetworkError.invalidResponse
@@ -98,7 +98,7 @@ class HTTPClient {
             request.setValue(value, forHTTPHeaderField: key)
         }
         
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.dataWithHTTPSFallback(for: request)
         
         guard let httpResponse = response as? HTTPURLResponse else {
             throw NetworkError.invalidResponse
@@ -162,5 +162,58 @@ enum NetworkError: LocalizedError {
         case .networkFailure(let error):
             return "网络错误：\(error.localizedDescription)"
         }
+    }
+}
+
+// MARK: - ATS https 兜底
+
+extension URLRequest {
+    /// http 请求的 https 升级版（端口 80 去掉，其余原样保留
+    /// 方法/头/body）。非 http 返回 nil。
+    var httpsUpgraded: URLRequest? {
+        guard let url, url.scheme?.lowercased() == "http",
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        else { return nil }
+        comps.scheme = "https"
+        if comps.port == 80 { comps.port = nil }
+        guard let upgraded = comps.url else { return nil }
+        var copy = self
+        copy.url = upgraded
+        return copy
+    }
+}
+
+extension URLSession {
+    /// ATS 拦截（-1022）时 http 自动升级 https 重试一次。
+    /// IPA 在 LiveContainer/Gnoix 容器里运行时，ATS 按宿主
+    /// App 的 Info.plist 判定，客体 plist 里的
+    /// NSAllowsArbitraryLoads 不生效——这是唯一能救的办法；
+    /// 独立安装时 plist 已放行、不会走到重试。
+    func dataWithHTTPSFallback(for request: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            return try await data(for: request)
+        } catch let error as URLError
+            where error.code == .appTransportSecurityRequiresSecureConnection {
+            guard let upgraded = request.httpsUpgraded else { throw error }
+            return try await data(for: upgraded)
+        }
+    }
+
+    /// 回调版（JS 同步 ajax / 图片缓存用），语义同上。
+    @discardableResult
+    func dataTaskWithHTTPSFallback(
+        with request: URLRequest,
+        completion: @escaping (Data?, URLResponse?, Error?) -> Void
+    ) -> URLSessionDataTask {
+        let task = dataTask(with: request) { [weak self] data, response, error in
+            if let urlError = error as? URLError,
+               urlError.code == .appTransportSecurityRequiresSecureConnection,
+               let upgraded = request.httpsUpgraded, let self {
+                self.dataTask(with: upgraded, completionHandler: completion).resume()
+                return
+            }
+            completion(data, response, error)
+        }
+        return task
     }
 }

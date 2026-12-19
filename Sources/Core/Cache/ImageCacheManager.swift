@@ -86,7 +86,7 @@ class ImageCacheManager: ObservableObject {
             return
         }
         
-        URLSession.shared.dataTask(with: imageURL) { data, response, error in
+        URLSession.shared.dataTaskWithHTTPSFallback(with: URLRequest(url: imageURL)) { data, response, error in
             guard let data = data, let image = UIImage(data: data) else {
                 completion(nil)
                 return

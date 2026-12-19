@@ -201,6 +201,11 @@ enum MangaTabCryptoUtil {
     func encodeURI(_ s: String) -> String
     func log(_ s: String)
     func toast(_ s: String)
+    func longToast(_ s: String)
+    func t2s(_ s: String) -> String
+    func s2t(_ s: String) -> String
+    func put(_ key: String, _ value: String) -> String
+    func get(_ key: String) -> String
     func randomUUID() -> String
     func getCookie(_ url: String) -> String
     func setCookie(_ url: String, _ cookie: String)
@@ -260,6 +265,16 @@ final class MangaTabJavaShim: NSObject, MangaTabJavaShimExport {
     }
     func log(_ s: String) {}
     func toast(_ s: String) {}
+    func longToast(_ s: String) {}
+    // 繁简转换暂恒等（与主引擎发现页垫片一致），不让脚本抛错
+    func t2s(_ s: String) -> String { s }
+    func s2t(_ s: String) -> String { s }
+    private var variables: [String: String] = [:]
+    func put(_ key: String, _ value: String) -> String {
+        variables[key] = value
+        return value
+    }
+    func get(_ key: String) -> String { variables[key] ?? "" }
     func randomUUID() -> String { UUID().uuidString }
     func getCookie(_ url: String) -> String {
         MangaTabHTTPClient.cookieHeader(url: MangaTabHTTPClient.absoluteURL(url, base: baseURL))

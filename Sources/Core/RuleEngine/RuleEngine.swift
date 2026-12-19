@@ -1262,7 +1262,7 @@ class RuleEngine {
         }
         let semaphore = DispatchSemaphore(value: 0)
         var output = ""
-        let task = URLSession.shared.dataTask(with: request) { data, _, _ in
+        let task = URLSession.shared.dataTaskWithHTTPSFallback(with: request) { data, _, _ in
             if let data {
                 // 响应封顶 8MB：个别源 ajax 返回整站/二进制时
                 // 不把几十 MB 字符串塞进 JS 堆

@@ -208,7 +208,7 @@ struct BookDetailView: View {
                 for (key, value) in optionHeaders {
                     request.setValue(value, forHTTPHeaderField: key)
                 }
-                if let (data, _) = try? await URLSession.shared.data(for: request) {
+                if let (data, _) = try? await URLSession.shared.dataWithHTTPSFallback(for: request) {
                     image = UIImage(data: data)
                 }
             }
@@ -778,8 +778,13 @@ class BookDetailViewModel: ObservableObject {
     func toggleBookshelf() {
         let wasHistoryOnly = book.isHistoryOnly
         book.isHistoryOnly = !wasHistoryOnly
+        if !book.isHistoryOnly {
+            // 刚加入的书按阅读时间排最前，立即出现在书架顶部
+            book.durChapterTime = Int64(Date().timeIntervalSince1970)
+        }
         do {
             try CoreDataStack.shared.save()
+            NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
             isInBookshelf = !book.isHistoryOnly
             showingAlert = true
             alertMessage = isInBookshelf ? "已加入书架" : "已移出书架"

@@ -166,10 +166,10 @@ class SourceViewModel: ObservableObject {
             if requestWithoutUA {
                 var request = URLRequest(url: url)
                 request.setValue("null", forHTTPHeaderField: "User-Agent")
-                let (d, _) = try await URLSession.shared.data(for: request)
+                let (d, _) = try await URLSession.shared.dataWithHTTPSFallback(for: request)
                 data = d
             } else {
-                let (d, _) = try await URLSession.shared.data(from: url)
+                let (d, _) = try await URLSession.shared.dataWithHTTPSFallback(for: URLRequest(url: url))
                 data = d
             }
             if let json = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] {

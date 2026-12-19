@@ -210,7 +210,7 @@ class JSBridgeHTTPClient {
         var output: String?
         var task: URLSessionDataTask?
 
-        task = session.dataTask(with: request) { data, response, error in
+        task = session.dataTaskWithHTTPSFallback(with: request) { data, response, error in
             defer { semaphore.signal() }
 
             if let error {
@@ -253,7 +253,7 @@ class JSBridgeHTTPClient {
             return
         }
 
-        session.dataTask(with: request) { data, response, error in
+        session.dataTaskWithHTTPSFallback(with: request) { data, response, error in
             if let error {
                 print("[JSBridgeHTTPClient] asyncGet error: \(error.localizedDescription)")
                 completion(nil)

@@ -4,7 +4,7 @@
 //
 //  阅读器主界面
 //  顶栏右上角功能菜单：书籍详情/刷新本章正文/刷新目录/清除本书缓存/下载缓存…/
-//  替换净化规则/书签/听书设置（+自动翻页，原底部入口并入菜单）
+//  替换净化规则/书签（+自动翻页，原底部入口并入菜单）
 //  底栏：上一章/进度滑杆/下一章，下排 目录/搜索/听书/换源/界面
 //
 
@@ -429,12 +429,6 @@ struct ReaderView: View {
                     showingBookmarks = true
                 } label: {
                     Label("书签", systemImage: "bookmark")
-                }
-
-                Button {
-                    showingTTSControls = true
-                } label: {
-                    Label("听书设置", systemImage: "headphones")
                 }
 
                 Divider()

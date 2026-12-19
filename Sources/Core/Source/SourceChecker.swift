@@ -94,7 +94,7 @@ class SourceChecker: ObservableObject {
                 return SourceCheckResult(source: source, status: .error("无效URL"), responseTime: 0)
             }
             
-            let (_, response) = try await URLSession.shared.data(from: url)
+            let (_, response) = try await URLSession.shared.dataWithHTTPSFallback(for: URLRequest(url: url))
             let responseTime = Date().timeIntervalSince(startTime)
             
             if let httpResponse = response as? HTTPURLResponse,

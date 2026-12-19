@@ -330,7 +330,7 @@ class AnalyzeUrl {
         
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await URLSession.shared.dataWithHTTPSFallback(for: request)
         } catch let error as URLError where error.code == .timedOut {
             throw WebBookError.parseFailed(
                 "请求超时（\(Int(timeout))秒）：\(analyzedUrl.url)")

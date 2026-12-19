@@ -534,7 +534,7 @@ enum LegadoRssNet {
            let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
             for (k, v) in dict { request.setValue(v, forHTTPHeaderField: k) }
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.dataWithHTTPSFallback(for: request)
         let finalUrl = response.url?.absoluteString ?? url
         if let s = String(data: data, encoding: .utf8) { return (s, finalUrl) }
         // GBK 兜底
@@ -1026,7 +1026,7 @@ struct RssImportView: View {
         busy = true
         defer { busy = false }
         guard let url = URL(string: linkText.trimmingCharacters(in: .whitespaces)),
-              let (data, _) = try? await URLSession.shared.data(from: url) else {
+              let (data, _) = try? await URLSession.shared.dataWithHTTPSFallback(for: URLRequest(url: url)) else {
             onDone(0)
             dismiss()
             return

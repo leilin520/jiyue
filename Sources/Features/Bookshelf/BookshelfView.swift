@@ -127,13 +127,19 @@ struct BookshelfView: View {
         .onChange(of: shelfSort) { _ in reregisterMenuIfActive() }
         .onChange(of: shelfBackground.image == nil) { _ in reregisterMenuIfActive() }
         .onChange(of: readingBook?.bookId) { bookId in
-            // 从阅读返回：进度可能跨类（未读→在读等），计数刷新；
-            // 停在非「全部」类时重查该类，读完/开读的书即时进出。
+            // 从阅读返回：刚看的书按阅读时间立即重排到前面，
+            // 不用下拉刷新（全部类也要重查，旧版只刷新计数）
             guard bookId == nil else { return }
             viewModel.refreshFilterCounts()
-            if viewModel.shelfFilter != .all {
-                Task { await viewModel.loadBooks() }
-            }
+            Task { await viewModel.forceReload() }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .jiyueBookshelfChanged)) { _ in
+            // 入架/移出广播：当前页立即重查；冻结页等解冻时
+            // onChange(pageActive) 的 forceReload 兜底
+            guard pageActive else { return }
+            viewModel.refreshFilterCounts()
+            Task { await viewModel.forceReload() }
         }
         .sheet(isPresented: $showingSettings) {
             SettingsView()
@@ -247,11 +253,13 @@ struct BookshelfView: View {
                 Label("整理书架", systemImage: "checklist")
             }
 
+            #if !JIYUE_APP
             Button {
                 showingSettings = true
             } label: {
                 Label("设置", systemImage: "gearshape")
             }
+            #endif
 
             Button {
                 importLocalFile()
@@ -946,7 +954,7 @@ struct BookCoverView: View {
             request.setValue(v, forHTTPHeaderField: k)
         }
 
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await URLSession.shared.dataWithHTTPSFallback(for: request),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               let image = UIImage(data: data)?.preparingForDisplay()

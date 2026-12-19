@@ -438,6 +438,7 @@ class MangaReaderViewModel: ObservableObject {
             book.durChapterPos = 0
             book.durChapterTime = Int64(Date().timeIntervalSince1970)
             try? CoreDataStack.shared.save()
+            NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
         } catch {
             guard generation == loadGeneration else { return }
             errorMessage = "加载本章失败（\(chapter.title)）：\(error.localizedDescription)"
@@ -632,7 +633,7 @@ struct ZoomableImageView: View {
            let baseUrl, !baseUrl.isEmpty {
             request.setValue(baseUrl, forHTTPHeaderField: "Referer")
         }
-        var (data, response) = (try? await URLSession.shared.data(
+        var (data, response) = (try? await URLSession.shared.dataWithHTTPSFallback(
             for: request)) ?? (Data(), URLResponse())
         var status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 403 || status == 401 {
@@ -642,7 +643,7 @@ struct ZoomableImageView: View {
                 retry.setValue("\(scheme)://\(host)/",
                                forHTTPHeaderField: "Referer")
             }
-            if let second = try? await URLSession.shared.data(for: retry) {
+            if let second = try? await URLSession.shared.dataWithHTTPSFallback(for: retry) {
                 data = second.0; response = second.1
                 status = (response as? HTTPURLResponse)?.statusCode ?? 0
             }

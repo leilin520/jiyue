@@ -620,13 +620,19 @@ final class DiscoveryViewModel: ObservableObject {
         request.predicate = NSPredicate(format: "bookUrl == %@", book.bookUrl)
         if let existing = try? context.fetch(request), !existing.isEmpty {
             // 已有（含仅阅读记录的）点 + 就正式入架
-            existing.forEach { $0.isHistoryOnly = false }
+            existing.forEach {
+                $0.isHistoryOnly = false
+                $0.durChapterTime = Int64(Date().timeIntervalSince1970)
+            }
             try? CoreDataStack.shared.save()
+            NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
             addedBookIds.insert(book.id)
             return
         }
         let newBook = makeBook(book, in: context)
+        newBook.durChapterTime = Int64(Date().timeIntervalSince1970)
         try? CoreDataStack.shared.save()
+        NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
         addedBookIds.insert(book.id)
     }
 

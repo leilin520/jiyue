@@ -493,36 +493,126 @@ enum MangaTabLegadoEngine {
 
     // MARK: exploreUrl 解析
 
+    /// 与主引擎 ExploreUrlParser 对齐：JSON 数组宽容解析
+    /// （尾逗号/单引号/name 键/method-body-headers 配置）、
+    /// 空 url 标题行过滤（X漫首行 url 为空，旧版保留后自动
+    /// 选中报「地址无效」）、&& 分隔、@js 结果递归解析。
     static func parseExploreUrl(_ exploreUrl: String, ctx: MangaTabLegadoContext) -> [MangaTabExploreCategory] {
         var text = exploreUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return [] }
-        if text.hasPrefix("@js:") {
-            text = ctx.evalJS(String(text.dropFirst(4)), result: "").first ?? ""
-        } else if text.hasPrefix("<js>") {
-            text = evalRule(text, content: .text(""), ctx: ctx).first ?? ""
-        }
-        // JSON 数组形式 [{title,url}]
-        if text.hasPrefix("["),
-           let data = text.data(using: .utf8),
-           let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-            return array.compactMap { item -> MangaTabExploreCategory? in
-                guard let title = item["title"] as? String, let url = item["url"] as? String else { return nil }
-                return MangaTabExploreCategory(title: title, url: url)
+        if text.hasPrefix("@js:") || text.hasPrefix("<js>") {
+            let code = text.hasPrefix("@js:")
+                ? String(text.dropFirst(4))
+                : text.replacingOccurrences(of: "<js>", with: "")
+                      .replacingOccurrences(of: "</js>", with: "")
+            // 脚本可直接 return 数组/对象：整体 JSON.stringify，
+            // 不能走 evalJS 的逐项拆分（只剩第一个分类）
+            if let value = ctx.evalJSValue(code, result: ""),
+               !value.isUndefined, !value.isNull {
+                if value.isArray || value.isObject {
+                    let json = value.context?
+                        .objectForKeyedSubscript("JSON")?
+                        .objectForKeyedSubscript("stringify")?
+                        .call(withArguments: [value])
+                    text = json?.toString() ?? ""
+                } else {
+                    text = value.toString() ?? ""
+                }
+            } else {
+                text = ""
             }
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { return [] }
         }
-        // 行形式 title::url（也兼容 title||url）
+        if text.hasPrefix("[") {
+            if let array = parseExploreJSONArray(text) {
+                let cats = array.compactMap { item -> MangaTabExploreCategory? in
+                    var url = (item["url"] as? String ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !url.isEmpty else { return nil }
+                    var config: [String: Any] = [:]
+                    if let method = item["method"] as? String, !method.isEmpty {
+                        config["method"] = method
+                    }
+                    if let body = item["body"] as? String, !body.isEmpty {
+                        config["body"] = body
+                    }
+                    if let headers = item["headers"] as? [String: Any], !headers.isEmpty {
+                        config["headers"] = headers
+                    }
+                    if !config.isEmpty,
+                       JSONSerialization.isValidJSONObject(config),
+                       let data = try? JSONSerialization.data(withJSONObject: config),
+                       let configText = String(data: data, encoding: .utf8) {
+                        url += "," + configText
+                    }
+                    let title = (item["title"] as? String)
+                        ?? (item["name"] as? String) ?? "发现"
+                    return MangaTabExploreCategory(
+                        title: title.isEmpty ? "发现" : title, url: url)
+                }
+                if !cats.isEmpty { return cats }
+            }
+            let cats = extractExploreTitleUrlPairs(text)
+            if !cats.isEmpty { return cats }
+        }
+        var lines = text.components(separatedBy: "\n")
+        if lines.count == 1, text.contains("&&"), text.contains("::") {
+            lines = text.components(separatedBy: "&&")
+        }
         var categories: [MangaTabExploreCategory] = []
-        for line in text.split(separator: "\n") {
-            let l = line.trimmingCharacters(in: .whitespaces)
+        for line in lines {
+            let l = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if l.isEmpty { continue }
             if let range = l.range(of: "::") {
-                categories.append(MangaTabExploreCategory(
-                    title: String(l[..<range.lowerBound]).trimmingCharacters(in: .whitespaces),
-                    url: String(l[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-                ))
+                let title = String(l[..<range.lowerBound])
+                    .trimmingCharacters(in: .whitespaces)
+                let url = String(l[range.upperBound...])
+                    .trimmingCharacters(in: .whitespaces)
+                if !url.isEmpty {
+                    categories.append(MangaTabExploreCategory(
+                        title: title.isEmpty ? "发现" : title, url: url))
+                }
             } else {
-                categories.append(MangaTabExploreCategory(title: "发现", url: l))
+                categories.append(MangaTabExploreCategory(
+                    title: categories.isEmpty ? "推荐" : "分类\(categories.count + 1)",
+                    url: l))
             }
+        }
+        return categories
+    }
+
+    private static func parseExploreJSONArray(_ text: String) -> [[String: Any]]? {
+        func decode(_ candidate: String) -> [[String: Any]]? {
+            guard let data = candidate.data(using: .utf8) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+        }
+        if let array = decode(text) { return array }
+        if let regex = try? NSRegularExpression(pattern: #",\s*([\]}])"#) {
+            let repaired = regex.stringByReplacingMatches(
+                in: text, range: NSRange(text.startIndex..., in: text),
+                withTemplate: "$1")
+            if let array = decode(repaired) { return array }
+        }
+        return nil
+    }
+
+    private static func extractExploreTitleUrlPairs(_ text: String) -> [MangaTabExploreCategory] {
+        let pattern = #"(?:title|name)["']?\s*:\s*(?:"([^"]*)"|'([^']*)')\s*,\s*["']?url["']?\s*:\s*(?:"([^"]*)"|'([^']*)')"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        var categories: [MangaTabExploreCategory] = []
+        for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            func group(_ index: Int) -> String? {
+                guard match.numberOfRanges > index,
+                      let range = Range(match.range(at: index), in: text) else { return nil }
+                return String(text[range])
+            }
+            let title = group(1) ?? group(2) ?? "发现"
+            guard let url = (group(3) ?? group(4))?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !url.isEmpty else { continue }
+            categories.append(MangaTabExploreCategory(
+                title: title.isEmpty ? "发现" : title, url: url))
         }
         return categories
     }

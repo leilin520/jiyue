@@ -75,7 +75,9 @@ struct ReadingRecordView: View {
             Spacer()
             Button {
                 book.isHistoryOnly = false
+                book.durChapterTime = Int64(Date().timeIntervalSince1970)
                 try? CoreDataStack.shared.save()
+                NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
                 reload()
             } label: {
                 Image(systemName: "plus.circle.fill")

@@ -99,7 +99,7 @@ struct URLSchemeHandler {
     private static func importFromURL(_ url: URL, type: ImportType, completion: @escaping (Result<String, Error>) -> Void) {
         Task {
             do {
-                let (data, _) = try await URLSession.shared.data(from: url)
+                let (data, _) = try await URLSession.shared.dataWithHTTPSFallback(for: URLRequest(url: url))
                 guard let jsonString = String(data: data, encoding: .utf8) else {
                     await MainActor.run { completion(.failure(URLError(.cannotDecodeContentData))) }
                     return
