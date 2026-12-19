@@ -135,6 +135,8 @@ struct JiyueRootView: View {
                     .frame(width: sideWidth, alignment: .leading)
                 segmentControl
                     .frame(width: segmentWidth)
+                    // 中间三栏上移一点（仍严格居中，左右等宽不变）
+                    .offset(y: -2)
                 HStack(spacing: 4) {
                     Button {
                         // 搜索与当前页关联：订阅页搜订阅源（名称/分组），
@@ -146,7 +148,7 @@ struct JiyueRootView: View {
                         }
                     } label: {
                         Image(systemName: "magnifyingglass")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 20, weight: .semibold))
                             .frame(width: 28, height: 42)
                             .contentShape(Rectangle())
                     }
@@ -157,7 +159,7 @@ struct JiyueRootView: View {
                     if topBarState.trailingPage == selection,
                        let trailing = topBarState.trailing {
                         trailing
-                            .font(.system(size: 17, weight: .medium))
+                            .font(.system(size: 20, weight: .medium))
                     }
                 }
                 .frame(width: sideWidth, alignment: .trailing)
@@ -168,7 +170,7 @@ struct JiyueRootView: View {
         .frame(height: 56)
         .background(.ultraThinMaterial, in: Capsule())
         .padding(.horizontal, 10)
-        .padding(.top, 6)
+        .padding(.top, 2)
     }
 
     /// 书架/发现/订阅胶囊气泡：整组一个胶囊底，选中项白色胶囊气泡
