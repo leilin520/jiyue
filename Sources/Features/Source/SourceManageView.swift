@@ -9,13 +9,25 @@ import SwiftUI
 import CoreData
 import Foundation
 import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// 添加/编辑单个源用 sheet(item:) 呈现：旧版 sheet(isPresented:) +
+/// 同一事务里 set editViewModel，首次打开内容求值时 editViewModel
+/// 还是 nil，sheet 首帧空白（白屏），退出再进才正常。
+extension SourceEditViewModel: Identifiable {}
 
 struct SourceManageView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var viewModel = SourceViewModel()
-    @State private var showingEdit = false
     @State private var showingImport = false
     @State private var editViewModel: SourceEditViewModel?
+    @State private var confirmDisableFailed = false
+    @State private var confirmDisableByStats = false
+    @State private var confirmDeleteDuplicates = false
+    @State private var confirmClearAll = false
+    @State private var failureStatsText: String?
     
     // 批量操作状态
     @State private var isEditMode = false
@@ -39,7 +51,8 @@ struct SourceManageView: View {
                         SourceItemView(
                             source: source,
                             isSelected: selectedSources.contains(source.sourceId),
-                            isEditMode: isEditMode
+                            isEditMode: isEditMode,
+                            mark: viewModel.checkMarks[source.sourceId]
                         )
                         .contentShape(Rectangle())
                         .onTapGesture {
@@ -57,7 +70,6 @@ struct SourceManageView: View {
                                 
                                 Button {
                                     editViewModel = SourceEditViewModel(source: source)
-                                    showingEdit = true
                                 } label: {
                                     Label("编辑", systemImage: "pencil")
                                 }
@@ -94,32 +106,72 @@ struct SourceManageView: View {
                             Button(action: { showingImport = true }) {
                                 Label("导入书源", systemImage: "square.and.arrow.down")
                             }
-                            
+
                             Button(action: exportAllSources) {
                                 Label("导出全部", systemImage: "square.and.arrow.up")
                             }
+
+                            Divider()
+
+                            Button(action: { confirmDisableFailed = true }) {
+                                Label("连通体检并禁用失效项", systemImage: "heart.text.square")
+                            }
+                            .disabled(viewModel.checkProgress != nil || viewModel.sources.isEmpty)
+
+                            Button(action: { viewModel.startCheck(disableFailed: false) }) {
+                                Label("仅检测连通性（不禁用）", systemImage: "waveform.path.ecg")
+                            }
+                            .disabled(viewModel.checkProgress != nil || viewModel.sources.isEmpty)
+
+                            Button(action: { failureStatsText = viewModel.failureStatsText() }) {
+                                Label("查看失败统计", systemImage: "chart.bar")
+                            }
+
+                            Button(action: { confirmDisableByStats = true }) {
+                                Label("按失败统计禁用异常源", systemImage: "shield.lefthalf.filled")
+                            }
+
+                            Button(action: { viewModel.clearFailureRecords() }) {
+                                Label("清空失败记录", systemImage: "arrow.counterclockwise")
+                            }
+
+                            Divider()
+
+                            Button(action: { confirmDeleteDuplicates = true }) {
+                                Label("删除重复书源（\(viewModel.duplicateGroupCount)组）", systemImage: "doc.on.doc")
+                            }
+                            .disabled(viewModel.duplicateGroupCount == 0)
+
+                            Button(action: { viewModel.enableAllSources() }) {
+                                Label("一键启用全部书源", systemImage: "checkmark.circle")
+                            }
+
+                            Button(action: { viewModel.resetCheckMarks() }) {
+                                Label("重置检测标记", systemImage: "tag.slash")
+                            }
+
+                            Button(role: .destructive, action: { confirmClearAll = true }) {
+                                Label("清空全部本地书源", systemImage: "trash")
+                            }
+                            .disabled(viewModel.sources.isEmpty)
                         } label: {
                             Image(systemName: "ellipsis")
                         }
 
                         Button(action: {
                             editViewModel = SourceEditViewModel()
-                            showingEdit = true
                         }) {
                             Image(systemName: "plus")
                         }
                     }
                 }
             }
-            .sheet(isPresented: $showingEdit, onDismiss: {
-                editViewModel = nil
+            .sheet(item: $editViewModel, onDismiss: {
                 Task {
                     await viewModel.loadSources()
                 }
-            }) {
-                if let editViewModel {
-                    SourceEditView(viewModel: editViewModel)
-                }
+            }) { editViewModel in
+                SourceEditView(viewModel: editViewModel)
             }
             .sheet(isPresented: $showingImport) {
                 SourceImportView(viewModel: viewModel)
@@ -147,7 +199,74 @@ struct SourceManageView: View {
             } message: {
                 Text(viewModel.errorMessage ?? "未知错误")
             }
+            .alert("连通体检并禁用失效项？", isPresented: $confirmDisableFailed) {
+                Button("开始检测", role: .destructive) {
+                    viewModel.startCheck(disableFailed: true)
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将逐个检测全部 \(viewModel.sources.count) 个书源的站点连通性，失效的自动禁用（不删除，可再启用）。")
+            }
+            .alert("按失败统计禁用异常源？", isPresented: $confirmDisableByStats) {
+                Button("禁用", role: .destructive) { viewModel.disableByFailureStats() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("失败记录达到 3 次且仍启用的书源将被禁用。")
+            }
+            .alert("删除重复书源？", isPresented: $confirmDeleteDuplicates) {
+                Button("删除", role: .destructive) { viewModel.deleteDuplicateSources() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("同地址重复 \(viewModel.duplicateGroupCount) 组，每组保留一个（启用优先、最近更新优先），其余删除。")
+            }
+            .alert("清空全部本地书源？", isPresented: $confirmClearAll) {
+                Button("清空", role: .destructive) { viewModel.clearAllSources() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将删除全部 \(viewModel.sources.count) 个本地书源，此操作不可恢复。建议先导出全部备份。")
+            }
+            .alert("失败统计", isPresented: Binding(
+                get: { failureStatsText != nil },
+                set: { if !$0 { failureStatsText = nil } }
+            )) {
+                Button("确定", role: .cancel) { failureStatsText = nil }
+            } message: {
+                Text(failureStatsText ?? "")
+            }
             
+            // MARK: - 检测进度/状态条
+            if viewModel.checkProgress != nil || viewModel.checkStatus != nil {
+                VStack {
+                    Spacer()
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(viewModel.checkStatus ?? "正在检测…")
+                                .font(.caption)
+                                .lineLimit(2)
+                            Spacer()
+                            if viewModel.checkProgress != nil {
+                                Button("取消检测") { viewModel.cancelCheck() }
+                                    .font(.caption)
+                            } else {
+                                Button {
+                                    viewModel.checkStatus = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        if let progress = viewModel.checkProgress {
+                            ProgressView(value: progress)
+                        }
+                    }
+                    .padding(12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, isEditMode ? 76 : 12)
+                }
+            }
+
             // MARK: - 底部批量操作栏
             if isEditMode && !viewModel.sources.isEmpty {
                 VStack {
@@ -298,6 +417,7 @@ struct SourceItemView: View {
     let source: BookSource
     var isSelected: Bool = false
     var isEditMode: Bool = false
+    var mark: SourceCheckMark? = nil
     
     var body: some View {
         HStack(spacing: 12) {
@@ -314,8 +434,18 @@ struct SourceItemView: View {
                         .font(.body)
                         .fontWeight(.medium)
                     
+                    if let mark {
+                        Text(mark.ok ? "正常" : "失效")
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((mark.ok ? Color.green : Color.red).opacity(0.15),
+                                        in: Capsule())
+                            .foregroundColor(mark.ok ? .green : .red)
+                    }
+
                     Spacer()
-                    
+
                     // 状态指示
                     Circle()
                         .fill(source.enabled ? Color.green : Color.gray)
@@ -340,7 +470,7 @@ struct SourceItemView: View {
                 }
                 
                 HStack {
-                    Text("响应：\(source.respondTime / 1000)s")
+                    Text(respondText)
                         .font(.caption2)
                         .foregroundColor(.secondary)
                     
@@ -355,6 +485,16 @@ struct SourceItemView: View {
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
+    }
+
+    private var respondText: String {
+        if let mark {
+            if mark.ok {
+                return mark.ms < 1000 ? "响应：\(mark.ms)ms" : "响应：\(String(format: "%.1f", Double(mark.ms) / 1000))s"
+            }
+            return "检测失效\(mark.failCount > 0 ? " · 失败\(mark.failCount)次" : "")\(mark.lastError.map { " · \($0)" } ?? "")"
+        }
+        return "响应：\(source.respondTime / 1000)s"
     }
 }
 
@@ -425,9 +565,8 @@ struct SourceImportView: View {
                         .foregroundColor(.secondary)
                 }
             }
-            .fileImporter(isPresented: $showingFilePicker,
-                          allowedContentTypes: [.json, .plainText, .text, .data, .item]) { result in
-                guard case .success(let url) = result else { return }
+            .sheet(isPresented: $showingFilePicker) {
+                AnyFileDocumentPicker { url in
                 Task {
                     // 文件读取+解析+入库全后台：shareBookSource.json
                     // 这类十几 MB 千源文件旧版主线程同步导入卡死闪退
@@ -441,6 +580,7 @@ struct SourceImportView: View {
                         return
                     }
                     if await viewModel.importDataAsync(data) > 0 { dismiss() }
+                }
                 }
             }
             .alert("导入失败", isPresented: Binding(
@@ -469,4 +609,33 @@ struct SourceImportView: View {
 
 #Preview {
     SourceManageView()
+}
+
+// MARK: - 全类型文件选择器
+/// SwiftUI fileImporter 带 [.json, .data, .item] 时，shareBookSource.json
+/// 这类文件在文件 App 里仍是灰色选不了（真机反馈，插件/IPA 都有）。
+/// 改用系统 UIDocumentPicker + UTType.item 全放开 + asCopy，
+/// 任何文件可选，选中后是沙盒内副本，读取不再受安全作用域限制。
+struct AnyFileDocumentPicker: UIViewControllerRepresentable {
+    var onPick: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
+        func documentPicker(_ controller: UIDocumentPickerViewController,
+                            didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first { onPick(url) }
+        }
+    }
 }

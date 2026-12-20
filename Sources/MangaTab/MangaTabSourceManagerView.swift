@@ -97,14 +97,9 @@ struct MangaTabSourceManagerView: View {
         .sheet(isPresented: $showPasteImport) {
             pasteSheet
         }
-        .fileImporter(isPresented: $showFileImporter,
-                      allowedContentTypes: [.json, .text, UTType(filenameExtension: "js") ?? .text],
-                      allowsMultipleSelection: false) { result in
-            switch result {
-            case .success(let urls):
-                if let url = urls.first { importFromFile(url) }
-            case .failure(let error):
-                notice = error.localizedDescription
+        .sheet(isPresented: $showFileImporter) {
+            AnyFileDocumentPicker { url in
+                importFromFile(url)
             }
         }
         .sheet(isPresented: Binding(

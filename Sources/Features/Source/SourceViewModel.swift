@@ -16,8 +16,14 @@ class SourceViewModel: ObservableObject {
     /// 全在后台分批，主线程只更新进度，不再卡死闪退
     @Published var importProgress: Double?
     @Published var importStatus: String?
+    /// 书源连通检测（SourceCheck.swift）：进度/状态/标记
+    @Published var checkProgress: Double?
+    @Published var checkStatus: String?
+    @Published var checkMarks: [UUID: SourceCheckMark] = [:]
+    var checkTask: Task<Void, Never>?
     
     func loadSources() async {
+        loadCheckMarks()
         do {
             let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
             request.sortDescriptors = [NSSortDescriptor(key: "customOrder", ascending: true)]

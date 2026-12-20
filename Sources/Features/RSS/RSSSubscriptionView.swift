@@ -1056,9 +1056,8 @@ struct RssImportView: View {
                     Button("取消") { dismiss() }
                 }
             }
-            .fileImporter(isPresented: $showingFilePicker,
-                          allowedContentTypes: [.json, .plainText, .text, .data, .item]) { result in
-                guard case .success(let url) = result else { return }
+            .sheet(isPresented: $showingFilePicker) {
+                AnyFileDocumentPicker { url in
                 busy = true
                 Task {
                     let data: Data? = await Task.detached(priority: .userInitiated) {
@@ -1077,6 +1076,7 @@ struct RssImportView: View {
                     } else {
                         importFailed = true
                     }
+                }
                 }
             }
         }
