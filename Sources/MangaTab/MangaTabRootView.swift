@@ -43,8 +43,6 @@ struct MangaTabRootView: View {
                         .autocorrectionDisabled()
                     Button("取消", role: .cancel) {}
                     Button("导入") { importVenFromNetwork(venNetworkURL) }
-                } message: {
-                    Text("例如 Venera 官方索引：https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/index.json")
                 }
                 // fileImporter 带类型表时 .js/json 在文件 App 里
                 // 仍可能灰色选不了（书源侧真机结论），统一走
@@ -192,7 +190,7 @@ struct MangaTabRootView: View {
 
     private func handleVenImportedText(_ text: String, originURL: String) {
         venBusy = true
-        MangaTabSourceImporter.handle(text: text, originURL: originURL, state: state) { result in
+        MangaTabSourceImporter.handle(text: text, originURL: originURL, state: state, venOnly: true) { result in
             venBusy = false
             switch result {
             case .notice(let message, let importedKind):
@@ -551,6 +549,7 @@ struct MangaTabDiscoverView: View {
     @State private var loading = false
     @State private var errorMessage: String?
     @State private var openItem: MangaTabBookItem?
+    @State private var showingSourcePicker = false
     /// 加载代次：切换书源类型/书源时 +1，过期结果直接丢弃，
     /// 避免旧加载未完成时新加载被 loading 守卫挡掉、列表停在旧书源。
     @State private var generation = 0
@@ -614,23 +613,11 @@ struct MangaTabDiscoverView: View {
         }
     }
 
+    /// 切换源：底部列表 sheet（lei 1.11.0：旧版 Menu 源多时
+    /// 列表超出框外一闪而过；sheet 自带裁剪+滚动，不溢出）
     private var sourceSwitcher: some View {
-        Menu {
-            ForEach(state.enabledSources(of: state.discoverKind)) { record in
-                Button {
-                    state.discoverSourceID = record.id
-                    reloadCategories()
-                } label: {
-                    if record.id == currentSource?.id {
-                        Label(record.name, systemImage: "checkmark")
-                    } else {
-                        Text(record.name)
-                    }
-                }
-            }
-            if state.enabledSources(of: state.discoverKind).isEmpty {
-                Text("暂无\(state.discoverKind.title)")
-            }
+        Button {
+            showingSourcePicker = true
         } label: {
             HStack(spacing: 6) {
                 Circle()
@@ -648,6 +635,42 @@ struct MangaTabDiscoverView: View {
             .background(Capsule().stroke(Color.secondary.opacity(0.3)))
         }
         .foregroundColor(.primary)
+        .sheet(isPresented: $showingSourcePicker) {
+            NavigationStack {
+                List {
+                    ForEach(state.enabledSources(of: state.discoverKind)) { record in
+                        Button {
+                            showingSourcePicker = false
+                            state.discoverSourceID = record.id
+                            reloadCategories()
+                        } label: {
+                            HStack {
+                                Text(record.name)
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                if record.id == currentSource?.id {
+                                    Image(systemName: "checkmark")
+                                        .foregroundColor(.accentColor)
+                                }
+                            }
+                        }
+                    }
+                    if state.enabledSources(of: state.discoverKind).isEmpty {
+                        Text("暂无\(state.discoverKind.title)源")
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .navigationTitle("切换\(state.discoverKind.title)源")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("关闭") { showingSourcePicker = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
     }
 
     private var kindSegmented: some View {
@@ -679,8 +702,8 @@ struct MangaTabDiscoverView: View {
                 Image(systemName: "tray")
                     .font(.largeTitle)
                     .foregroundColor(.secondary)
-                Text("还没有\(state.discoverKind.title)")
-                Text("点右上角 + 添加 ven 源，或功能键 → 书源管理里导入")
+                Text("还没有\(state.discoverKind.title)源")
+                Text("点右上角 + 添加 ven 源；阅读源在我的 → 书源管理里导入")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }

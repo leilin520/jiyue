@@ -69,8 +69,11 @@ struct SourceManageView: View {
 
     /// 搜索框（lei 1.10.1：分类行上方，搜名称/分组/地址，
     /// 与分类叠加过滤；批量管理同一界面同步生效）
-    private func matchesSearch(_ source: BookSource) -> Bool {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    private var trimmedSearchText: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func matchesSearch(_ source: BookSource, query: String) -> Bool {
         if query.isEmpty { return true }
         return source.bookSourceName.localizedCaseInsensitiveContains(query)
             || (source.bookSourceGroup?.localizedCaseInsensitiveContains(query) ?? false)
@@ -78,7 +81,9 @@ struct SourceManageView: View {
     }
 
     private var filteredSources: [BookSource] {
-        viewModel.sources.filter { matches($0, categoryFilter) && matchesSearch($0) }
+        // query 只 trim 一次：2967 源时别每源各 trim 一遍
+        let query = trimmedSearchText
+        return viewModel.sources.filter { matches($0, categoryFilter) && matchesSearch($0, query: query) }
     }
 
     private var searchBar: some View {
@@ -89,6 +94,7 @@ struct SourceManageView: View {
                 .textFieldStyle(.plain)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
+                .submitLabel(.search)
             if !searchText.isEmpty {
                 Button {
                     searchText = ""
@@ -171,8 +177,8 @@ struct SourceManageView: View {
                     )
                 } else if visibleSources.isEmpty {
                     EmptyStateView(
-                        title: searchText.isEmpty ? "该分类暂无书源" : "没有匹配的书源",
-                        subtitle: searchText.isEmpty ? "切换上方分类查看其他书源" : "换个关键词或切换分类试试",
+                        title: trimmedSearchText.isEmpty ? "该分类暂无书源" : "没有匹配的书源",
+                        subtitle: trimmedSearchText.isEmpty ? "切换上方分类查看其他书源" : "换个关键词或切换分类试试",
                         imageName: "square.grid.2x2"
                     )
                 } else {
@@ -213,6 +219,7 @@ struct SourceManageView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("书源管理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -404,6 +411,7 @@ struct SourceManageView: View {
                         onSelectAll: selectAll,
                         onEnable: { batchEnable(true) },
                         onDisable: { batchEnable(false) },
+                        onExport: exportSelectedSources,
                         onDelete: batchDelete
                     )
                 }
@@ -451,6 +459,14 @@ struct SourceManageView: View {
         showingExporter = true
     }
 
+    private func exportSelectedSources() {
+        guard !selectedSources.isEmpty,
+              let data = viewModel.exportSelectedSources(ids: selectedSources) else { return }
+        exportDocument = JSONDataDocument(data: data)
+        exportFileName = makeExportFileName()
+        showingExporter = true
+    }
+
     private func makeExportFileName() -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
@@ -466,6 +482,7 @@ struct BatchActionBar: View {
     let onSelectAll: () -> Void
     let onEnable: () -> Void
     let onDisable: () -> Void
+    let onExport: () -> Void
     let onDelete: () -> Void
     
     var body: some View {
@@ -473,9 +490,9 @@ struct BatchActionBar: View {
             // 选择状态
             Button(action: onSelectAll) {
                 VStack(spacing: 2) {
-                    Image(systemName: selectedCount == totalCount ? "checkmark.circle.fill" : "circle")
+                    Image(systemName: totalCount > 0 && selectedCount == totalCount ? "checkmark.circle.fill" : "circle")
                         .font(.title3)
-                    Text(selectedCount == totalCount ? "取消全选" : "全选")
+                    Text(totalCount > 0 && selectedCount == totalCount ? "取消全选" : "全选")
                         .font(.caption2)
                 }
                 .frame(maxWidth: .infinity)
@@ -515,7 +532,23 @@ struct BatchActionBar: View {
             
             Divider()
                 .frame(height: 40)
-            
+
+            // 导出所选（lei 1.11.0）
+            Button(action: onExport) {
+                VStack(spacing: 2) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.title3)
+                    Text("导出")
+                        .font(.caption2)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .disabled(selectedCount == 0)
+            .opacity(selectedCount == 0 ? 0.5 : 1)
+
+            Divider()
+                .frame(height: 40)
+
             // 删除
             Button(action: onDelete) {
                 VStack(spacing: 2) {

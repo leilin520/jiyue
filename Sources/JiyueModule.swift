@@ -14,7 +14,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "1.10.1"
+        version: "1.11.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -340,7 +340,7 @@ struct JiyueRootView: View {
             Menu {
                 Button {
                     topBarState.mangaSourceManagerPresented = true
-                } label: { Label("书源管理", systemImage: "books.vertical") }
+                } label: { Label("ven源管理", systemImage: "books.vertical") }
                 Button {
                     topBarState.mangaHistoryPresented = true
                 } label: { Label("阅读记录", systemImage: "clock.arrow.circlepath") }

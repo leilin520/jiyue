@@ -177,7 +177,7 @@ struct MangaTabBookSearchView: View {
         finishedCount = 0
         totalCount = records.count
         if records.isEmpty {
-            searchErrors = ["没有已启用的\(searchKind.title)，先到书源管理导入/启用"]
+            searchErrors = ["没有已启用的\(searchKind.title)源，先导入/启用"]
             searching = false
             return
         }
@@ -302,13 +302,13 @@ struct MangaTabSettingsView: View {
         List {
             Section("书源") {
                 HStack {
-                    Text("阅读书源")
+                    Text("阅读")
                     Spacer()
                     Text("\(state.sources(of: .legado).count) 个")
                         .foregroundColor(.secondary)
                 }
                 HStack {
-                    Text("venera书源")
+                    Text("venera")
                     Spacer()
                     Text("\(state.sources(of: .venera).count) 个")
                         .foregroundColor(.secondary)

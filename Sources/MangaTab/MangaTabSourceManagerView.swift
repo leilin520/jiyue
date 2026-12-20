@@ -26,7 +26,9 @@ struct MangaTabVeneraIndexEntry: Identifiable {
 struct MangaTabSourceManagerView: View {
     @ObservedObject var state: MangaTabAppState
     @Environment(\.dismiss) private var dismiss
-    @State private var kind: MangaTabSourceKind = .legado
+    // lei 1.11.0：漫画页只添加和管理 ven 源；阅读源在
+    // 我的 → 书源管理里跟小说源一起管理
+    @State private var kind: MangaTabSourceKind = .venera
     @State private var showSearchField = false
     @State private var searchText = ""
     @State private var filter: Int = 0   // 0 全部 1 已启用 2 已禁用
@@ -86,13 +88,11 @@ struct MangaTabSourceManagerView: View {
             .navigationBarHidden(true)
         }
         .alert("从网络导入", isPresented: $showNetworkImport) {
-            TextField("书源地址（Legado JSON / Venera 索引或 .js）", text: $networkURL)
+            TextField("Venera 索引或 .js 链接", text: $networkURL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button("取消", role: .cancel) {}
             Button("导入") { importFromNetwork(networkURL) }
-        } message: {
-            Text("例如 Venera 官方索引：https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/index.json")
         }
         .sheet(isPresented: $showPasteImport) {
             pasteSheet
@@ -131,12 +131,9 @@ struct MangaTabSourceManagerView: View {
                 selectMode = false
             }
         } message: {
-            Text("将删除所选 \(selectedIDs.count) 个\(kind.title)，书架上的书保留但无法打开。")
+            Text("将删除所选 \(selectedIDs.count) 个\(kind.title)源，书架上的书保留但无法打开。")
         }
-        .onAppear {
-            // 阅读源以主 App 书源存储为准（type=2），打开先对齐
-            state.syncLegadoSourcesFromMainStore()
-        }
+
         .overlay {
             if busy || checking {
                 ProgressView(checking ? "正在检测书源…" : "处理中…")
@@ -148,26 +145,8 @@ struct MangaTabSourceManagerView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 0) {
-                ForEach(MangaTabSourceKind.allCases, id: \.self) { k in
-                    Button {
-                        kind = k
-                        selectMode = false
-                        selectedIDs = []
-                    } label: {
-                        Text(k.title)
-                            .font(.subheadline.weight(kind == k ? .semibold : .regular))
-                            .foregroundColor(kind == k ? .primary : .secondary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Capsule().fill(kind == k ? Color(.systemBackground) : Color.clear))
-                            .shadow(color: kind == k ? Color.black.opacity(0.08) : .clear, radius: 3)
-                    }
-                }
-            }
-            .padding(3)
-            .background(Capsule().fill(Color.secondary.opacity(0.12)))
-
+            Text("ven源管理")
+                .font(.headline)
             Spacer()
 
             Button {
@@ -324,7 +303,7 @@ struct MangaTabSourceManagerView: View {
                 }
             }
             if filtered.isEmpty {
-                Text("暂无\(kind.title)，点右上角功能按钮导入")
+                Text("暂无\(kind.title)源，点右上角功能按钮导入")
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity)
                     .listRowSeparator(.hidden)
@@ -337,7 +316,7 @@ struct MangaTabSourceManagerView: View {
     private var selectActionBar: some View {
         VStack(spacing: 10) {
             HStack {
-                Text("已选 \(selectedIDs.count) 个\(kind.title)")
+                Text("已选 \(selectedIDs.count) 个\(kind.title)源")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                 Spacer()
@@ -385,7 +364,7 @@ struct MangaTabSourceManagerView: View {
     /// 导出书源文件（可被本插件重新导入）并弹出分享面板。
     private func exportSources(_ records: [MangaTabSourceRecord]) {
         guard !records.isEmpty else {
-            notice = "没有可导出的\(kind.title)"
+            notice = "没有可导出的\(kind.title)源"
             return
         }
         guard let data = state.exportSourcesData(records: records, kind: kind) else {
@@ -395,8 +374,8 @@ struct MangaTabSourceManagerView: View {
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyyMMdd-HHmm"
         let name = kind == .legado
-            ? "阅读书源-\(fmt.string(from: Date())).json"
-            : "venera书源-\(fmt.string(from: Date())).json"
+            ? "阅读源-\(fmt.string(from: Date())).json"
+            : "venera源-\(fmt.string(from: Date())).json"
         if let url = mangaTabWriteTempFile(data: data, name: name) {
             shareFileURL = url
         } else {
@@ -417,7 +396,7 @@ struct MangaTabSourceManagerView: View {
     private var pasteSheet: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 12) {
-                Text("粘贴 Legado 书源 JSON、Venera 源代码，或书源地址")
+                Text("粘贴 Venera 源代码，或 ven 源地址")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                 TextEditor(text: $pasteText)
@@ -497,7 +476,7 @@ struct MangaTabSourceManagerView: View {
     /// 按钮与本页共用同一份，不复制两份逻辑）。
     private func handleImportedText(_ text: String, originURL: String) {
         busy = true
-        MangaTabSourceImporter.handle(text: text, originURL: originURL, state: state) { result in
+        MangaTabSourceImporter.handle(text: text, originURL: originURL, state: state, venOnly: true) { result in
             busy = false
             switch result {
             case .notice(let message, let importedKind):
@@ -540,7 +519,7 @@ struct MangaTabSourceManagerView: View {
                 if result.0 { okCount += 1 }
             }
             checking = false
-            notice = "检测完成：\(targets.count) 个\(kind.title)，可用 \(okCount) 个"
+            notice = "检测完成：\(targets.count) 个\(kind.title)源，可用 \(okCount) 个"
         }
     }
 }
@@ -561,6 +540,7 @@ enum MangaTabSourceImporter {
     @MainActor
     static func handle(text: String, originURL: String,
                        state: MangaTabAppState,
+                       venOnly: Bool = false,
                        completion: @escaping (MangaTabImportResult) -> Void) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         // 漫画插件备份文件：直接走恢复（合并去重）
@@ -581,7 +561,7 @@ enum MangaTabSourceImporter {
                     checkOK: nil, checkMessage: nil, checkDate: nil
                 ))
             }
-            completion(.notice("已导入 \(export.sources.count) 个 Venera 书源", .venera))
+            completion(.notice("已导入 \(export.sources.count) 个 Venera 源", .venera))
             return
         }
         // Venera 索引：[{name, fileName, key, version}]
@@ -602,13 +582,18 @@ enum MangaTabSourceImporter {
             completion(.index(entries))
             return
         }
-        // Legado JSON
+        // Legado JSON（venOnly 时不收：阅读源去我的书源管理导入）
         let legadoSources = MangaTabLegadoSource.parseMany(text: trimmed)
+        if venOnly, !legadoSources.isEmpty,
+           legadoSources.allSatisfy({ !$0.url.isEmpty }) {
+            completion(.notice("这是阅读书源，请在我的 → 书源管理里导入", nil))
+            return
+        }
         if !legadoSources.isEmpty, legadoSources.allSatisfy({ !$0.url.isEmpty }) {
             for source in legadoSources {
                 state.upsertSource(source.toRecord())
             }
-            completion(.notice("已导入 \(legadoSources.count) 个阅读书源", .legado))
+            completion(.notice("已导入 \(legadoSources.count) 个阅读源", .legado))
             return
         }
         // Venera JS
@@ -676,7 +661,7 @@ struct MangaTabVeneraIndexView: View {
                 }
                 .padding(.vertical, 4)
             }
-            .navigationTitle("Venera 书源")
+            .navigationTitle("Venera 源")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

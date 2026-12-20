@@ -21,8 +21,8 @@ enum MangaTabSourceKind: String, Codable, CaseIterable {
 
     var title: String {
         switch self {
-        case .legado: return "阅读书源"
-        case .venera: return "venera书源"
+        case .legado: return "阅读"
+        case .venera: return "venera"
         }
     }
 }

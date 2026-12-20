@@ -25,8 +25,22 @@ struct JiyueReaderView: View {
         if isManga {
             MangaReaderView(book: book)
         } else {
+            nonMangaReader
+        }
+    }
+
+    @ViewBuilder
+    private var nonMangaReader: some View {
+        #if JIYUE_APP
+        if JiyueVideoBook.isVideoBook(book) {
+            // IPA 视频书源：开始阅读直接进播放器（lei 1.11.0）
+            VideoReaderView(book: book)
+        } else {
             ReaderView(book: book)
         }
+        #else
+        ReaderView(book: book)
+        #endif
     }
 
     static func isMangaBook(_ book: Book) -> Bool {

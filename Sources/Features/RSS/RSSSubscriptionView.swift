@@ -9,6 +9,8 @@ import SwiftUI
 import JavaScriptCore
 import UniformTypeIdentifiers
 import WebKit
+import AVKit
+import AVFoundation
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -327,7 +329,10 @@ enum LegadoRssRule {
         // ##正则##替换
         var replacePattern: String?
         var replaceWith = ""
-        if let range = rule.range(of: "##") {
+        // {{...##正则##替换}} 里的 ## 是模板内部的，不能当顶层
+        // 替换分隔切（视频源 ruleDescription 正是这种写法，
+        // 旧版一刀切断，模板残留/视频地址全丢）
+        if let range = Self.topLevelReplaceRange(in: rule) {
             let tail = String(rule[range.upperBound...])
             rule = String(rule[..<range.lowerBound])
             let parts = tail.components(separatedBy: "##")
@@ -367,6 +372,27 @@ enum LegadoRssRule {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// 找不在 {{ }} 模板内部的第一个 ##（顶层正则替换分隔）
+    static func topLevelReplaceRange(in rule: String) -> Range<String.Index>? {
+        var depth = 0
+        var i = rule.startIndex
+        while i < rule.endIndex {
+            let rest = rule[i...]
+            if rest.hasPrefix("{{") {
+                depth += 1
+                i = rule.index(i, offsetBy: 2)
+            } else if rest.hasPrefix("}}") {
+                depth = max(0, depth - 1)
+                i = rule.index(i, offsetBy: 2)
+            } else if depth == 0 && rest.hasPrefix("##") {
+                return i..<rule.index(i, offsetBy: 2)
+            } else {
+                i = rule.index(after: i)
+            }
+        }
+        return nil
+    }
+
     static func elementHTML(_ element: Any?) -> String {
         if let el = element as? Element { return (try? el.outerHtml()) ?? "" }
         if let s = element as? String { return s }
@@ -391,8 +417,10 @@ enum LegadoRssRule {
         // @js: 链式：selector@attr@js:... 已由上层整条处理不到，这里处理尾部
         var target: Element? = element
         if !selector.isEmpty {
-            let css = toCSS(selector)
-            target = (try? element.select(css))?.first()
+            // 链式选择器 .post-meta-bottom@time.0@text：逐段下钻，
+            // 段尾 .数字 是该段结果下标（写真源时间模板旧版整段
+            // 当 CSS 选不到，{{@@...}} 原样残留正文）
+            target = selectChained(selector, from: element)
             // 选择器没命中且本身就是属性名时，从当前元素取
             if target == nil, selector == attr || target == nil && !selector.contains(".") && !selector.contains(" ") {
                 // 形如 a@href 已处理；形如 href 直接取属性
@@ -417,6 +445,38 @@ enum LegadoRssRule {
             }
             return (try? el.attr(attr)) ?? ""
         }
+    }
+
+    /// 链式选择：段间以 @ 分隔逐级 select；段尾 .N 取第 N 个
+    /// （a.0 / time.0），普通段走 toCSS。任一段选不到返回 nil。
+    private static func selectChained(_ selector: String, from element: Element) -> Element? {
+        var current: Element? = element
+        for rawSegment in selector.split(separator: "@", omittingEmptySubsequences: false) {
+            let segment = String(rawSegment).trimmingCharacters(in: .whitespaces)
+            if segment.isEmpty { continue }
+            guard let base = current else { return nil }
+            var css = segment
+            var index = 0
+            if let dot = segment.range(of: ".", options: .backwards),
+               dot.lowerBound != segment.startIndex {
+                let tail = String(segment[dot.upperBound...])
+                if let n = Int(tail) {
+                    index = n
+                    css = String(segment[..<dot.lowerBound])
+                }
+            }
+            let selected = (try? base.select(toCSS(css)))?.array() ?? []
+            if selected.isEmpty {
+                if base === element, (try? base.`is`(toCSS(css))) == true {
+                    current = base
+                    continue
+                }
+                return nil
+            }
+            current = selected.indices.contains(index) ? selected[index] : nil
+            if current == nil { return nil }
+        }
+        return current
     }
 
     private static func jsonValue(_ rule: String, element: Any?) -> String {
@@ -451,18 +511,38 @@ enum LegadoRssRule {
                 rest = rest[rest.endIndex...]
                 break
             }
-            let expr = String(rest[open.upperBound..<close.lowerBound])
+            var expr = String(rest[open.upperBound..<close.lowerBound])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if expr.hasPrefix("@@") {
-                output += string(rule: String(expr.dropFirst(2)), element: element, baseUrl: baseUrl)
-            } else if expr.hasPrefix("$.") {
-                output += jsonValue(expr, element: element)
-            } else if expr == "title" {
-                output += pageTitle
-            } else {
-                output += evalJS(expr, result: elementHTML(element), baseUrl: baseUrl,
-                                 element: element)
+            // {{$.field ##正则##替换}}：模板内正则替换（视频源
+            // 从 vod_play_url 里截 m3u8 就是这种写法）
+            var replacePattern: String?
+            var replaceWith = ""
+            if let range = expr.range(of: "##") {
+                let tail = String(expr[range.upperBound...])
+                expr = String(expr[..<range.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let parts = tail.components(separatedBy: "##")
+                replacePattern = parts.first
+                replaceWith = parts.count > 1 ? parts[1] : ""
             }
+            var value: String
+            if expr.hasPrefix("@@") {
+                value = string(rule: String(expr.dropFirst(2)), element: element, baseUrl: baseUrl)
+            } else if expr.hasPrefix("$.") {
+                value = jsonValue(expr, element: element)
+            } else if expr == "title" {
+                value = pageTitle
+            } else {
+                value = evalJS(expr, result: elementHTML(element), baseUrl: baseUrl,
+                               element: element)
+            }
+            if let pattern = replacePattern, !pattern.isEmpty,
+               let regex = try? NSRegularExpression(pattern: pattern) {
+                value = regex.stringByReplacingMatches(
+                    in: value, range: NSRange(value.startIndex..., in: value),
+                    withTemplate: replaceWith)
+            }
+            output += value
             rest = rest[close.upperBound...]
         }
         output += rest
@@ -549,7 +629,11 @@ enum LegadoRssRule {
 
 enum LegadoRssNet {
     static func fetch(url: String, source: LegadoRssSource) async throws -> (body: String, finalUrl: String) {
-        guard let u = URL(string: url) else { throw URLError(.badURL) }
+        let cleaned = LegadoRssSource.cleanedLegadoURL(url)
+        guard let u = URL(string: cleaned)
+            ?? URL(string: cleaned.addingPercentEncoding(
+                withAllowedCharacters: .urlQueryAllowed) ?? cleaned)
+        else { throw URLError(.badURL) }
         var request = URLRequest(url: u)
         request.timeoutInterval = 20
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15",
@@ -1344,8 +1428,14 @@ struct RssSourceArticlesView: View {
         return elements.compactMap { element in
             var item = RssArticleItem()
             item.title = LegadoRssRule.string(rule: source.ruleTitle, element: element, baseUrl: baseUrl)
-            item.link = LegadoRssRule.string(rule: source.ruleLink, element: element, baseUrl: baseUrl)
-            item.image = LegadoRssRule.string(rule: source.ruleImage, element: element, baseUrl: baseUrl)
+            // 相对链接补全：模板规则常产出 /api/... 相对地址，
+            // 不补全点开正文就是「不支持的 URL」（视频源实测）
+            item.link = LegadoRssRule.resolve(
+                LegadoRssRule.string(rule: source.ruleLink, element: element, baseUrl: baseUrl),
+                base: baseUrl)
+            item.image = LegadoRssRule.resolve(
+                LegadoRssRule.string(rule: source.ruleImage, element: element, baseUrl: baseUrl),
+                base: baseUrl)
             item.pubDate = LegadoRssRule.string(rule: source.rulePubDate, element: element, baseUrl: baseUrl)
             item.desc = LegadoRssRule.string(rule: source.ruleDescription, element: element, baseUrl: baseUrl)
             if item.title.isEmpty && item.link.isEmpty { return nil }
@@ -1460,12 +1550,13 @@ struct RssArticleContentView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
                             }
                         case .video(let urlString):
-                            if let url = URL(string: urlString) {
-                                Link(destination: url) {
-                                    Label("播放视频", systemImage: "play.circle.fill")
-                                        .font(.headline)
-                                }
-                            }
+                            // 内嵌播放器直接播（lei 1.11.0：视频订阅源
+                            // 点开要能播，不再只是外链按钮）
+                            RssVideoPlayerView(urlString: urlString,
+                                               headers: source.browserHeaders,
+                                               referer: article.link)
+                        case .embed(let urlString):
+                            RssEmbedWebView(urlString: urlString)
                         }
                     }
                     if let url = URL(string: article.link) {
@@ -1497,55 +1588,102 @@ struct RssArticleContentView: View {
     }
 
     private enum Block {
-        case text(String), image(String), video(String)
+        case text(String), image(String), video(String), embed(String)
     }
 
     private var contentBlocks: [Block] {
         var blocks: [Block] = []
-        let html = contentHTML
-        // 抽图片/视频，其余去标签成段落
-        var rest = html
-        let patterns: [(String, Bool)] = [
-            ("<img[^>]+(?:src|data-src)=\"([^\"]+)\"", true),
-            ("<video[^>]+src=\"([^\"]+)\"", false),
-            ("<source[^>]+src=\"([^\"]+)\"", false)
+        // 先剥 script/style 整块，免脚本代码混进正文
+        var html = contentHTML
+        for tag in ["script", "style"] {
+            html = html.replacingOccurrences(
+                of: "(?is)<\(tag)\b[^>]*>.*?</\(tag)>", with: "",
+                options: .regularExpression)
+        }
+        // 抽图片/视频/iframe/媒体链接，其余去标签成段落。
+        // 标签正则必须非贪婪且吃到闭合 >：旧版匹配只到 src
+        // 引号结束，style="..."> 碎片残留正文（写真乱码）
+        let patterns: [(String, Int)] = [   // 0 图 1 视频 2 内嵌网页
+            ("<img\\b[^>]*?(?:src|data-src|data-original|data-lazy-src)\\s*=\\s*\"([^\"]+)\"[^>]*>", 0),
+            ("<img\\b[^>]*?(?:src|data-src|data-original|data-lazy-src)\\s*=\\s*'([^']+)'[^>]*>", 0),
+            ("<video\\b[^>]*?\\bsrc\\s*=\\s*\"([^\"]+)\"[^>]*>(?:.*?</video>)?", 1),
+            ("<video\\b[^>]*?\\bsrc\\s*=\\s*'([^']+)'[^>]*>(?:.*?</video>)?", 1),
+            ("<source\\b[^>]*?\\bsrc\\s*=\\s*\"([^\"]+\\.(?:m3u8|mp4|mov)(?:\\?[^\"]*)?)\"[^>]*>", 1),
+            ("<iframe\\b[^>]*?\\bsrc\\s*=\\s*\"([^\"]+)\"[^>]*>(?:.*?</iframe>)?", 2),
+            ("<a\\b[^>]*?href\\s*=\\s*\"([^\"]+\\.(?:m3u8|mp4|mov)(?:\\?[^\"]*)?)\"[^>]*>.*?</a>", 1),
+            ("(https?://[^\\s\"'<>]+\\.(?:m3u8|mp4|mov)(?:\\?[^\\s\"'<>]*)?)", 1)
         ]
-        var media: [(range: Range<String.Index>, url: String, isImage: Bool)] = []
-        for (pattern, isImage) in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { continue }
-            for match in regex.matches(in: rest, range: NSRange(rest.startIndex..., in: rest)) {
-                if let r = Range(match.range, in: rest),
-                   let u = Range(match.range(at: 1), in: rest) {
-                    media.append((r, LegadoRssRule.resolve(String(rest[u]), base: article.link), isImage))
+        var media: [(range: Range<String.Index>, url: String, kind: Int)] = []
+        for (pattern, kind) in patterns {
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern,
+                options: [.caseInsensitive, .dotMatchesLineSeparators]) else { continue }
+            for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+                if let r = Range(match.range, in: html),
+                   let u = Range(match.range(at: 1), in: html) {
+                    let url = LegadoRssRule.resolve(
+                        String(html[u]).replacingOccurrences(of: "&amp;", with: "&"),
+                        base: article.link)
+                    if url.hasPrefix("http://") || url.hasPrefix("https://") {
+                        media.append((r, url, kind))
+                    }
                 }
             }
         }
-        media.sort { $0.range.lowerBound < $1.range.lowerBound }
-        var cursor = rest.startIndex
+        media.sort {
+            if $0.range.lowerBound != $1.range.lowerBound {
+                return $0.range.lowerBound < $1.range.lowerBound
+            }
+            return $0.range.upperBound > $1.range.upperBound
+        }
+        var deduped: [(range: Range<String.Index>, url: String, kind: Int)] = []
+        for item in media {
+            if let last = deduped.last, item.range.lowerBound < last.range.upperBound {
+                continue
+            }
+            deduped.append(item)
+        }
+        var cursor = html.startIndex
         func addText(_ s: Substring) {
-            let text = String(s)
-                .replacingOccurrences(of: "(?i)<br[^>]*>", with: "\n", options: .regularExpression)
-                .replacingOccurrences(of: "(?i)</p>", with: "\n\n", options: .regularExpression)
-                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
-                .replacingOccurrences(of: "&nbsp;", with: " ")
+            var text = String(s)
+            // 清未解析模板 {{...}} 与标签碎片（style="..."> 等）
+            text = text.replacingOccurrences(
+                of: "(?s)\\{\\{.*?\\}\\}", with: "", options: .regularExpression)
+            text = text.replacingOccurrences(
+                of: "(?i)<br[^>]*>", with: "\n", options: .regularExpression)
+            text = text.replacingOccurrences(
+                of: "(?i)</p>", with: "\n\n", options: .regularExpression)
+            text = text.replacingOccurrences(
+                of: "<[^>]+>", with: "", options: .regularExpression)
+            text = text.replacingOccurrences(
+                of: "(?m)^\\s*[a-zA-Z-]+\\s*=\\s*\"[^\"]*\"\\s*>?\\s*$",
+                with: "", options: .regularExpression)
+            text = text.replacingOccurrences(
+                of: "\\s*\"\\s*>", with: "", options: .regularExpression)
+            text = text.replacingOccurrences(of: "&nbsp;", with: " ")
                 .replacingOccurrences(of: "&amp;", with: "&")
                 .replacingOccurrences(of: "&lt;", with: "<")
                 .replacingOccurrences(of: "&gt;", with: ">")
                 .replacingOccurrences(of: "&quot;", with: "\"")
+                .replacingOccurrences(of: "&#39;", with: "'")
             for para in text.components(separatedBy: "\n\n") {
                 let t = para.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !t.isEmpty { blocks.append(.text(t)) }
             }
         }
-        for item in media {
+        for item in deduped {
             if item.range.lowerBound > cursor {
-                addText(rest[cursor..<item.range.lowerBound])
+                addText(html[cursor..<item.range.lowerBound])
             }
-            blocks.append(item.isImage ? .image(item.url) : .video(item.url))
+            switch item.kind {
+            case 0: blocks.append(.image(item.url))
+            case 2: blocks.append(.embed(item.url))
+            default: blocks.append(.video(item.url))
+            }
             cursor = item.range.upperBound
         }
-        if cursor < rest.endIndex { addText(rest[cursor...]) }
-        if blocks.isEmpty, !article.desc.isEmpty {
+        if cursor < html.endIndex { addText(html[cursor...]) }
+        if blocks.isEmpty, !article.desc.isEmpty, contentHTML != article.desc {
             blocks.append(.text(article.desc))
         }
         return blocks
@@ -1553,25 +1691,37 @@ struct RssArticleContentView: View {
 
     private func load() {
         guard contentHTML.isEmpty else { return }
+        let rule = source.ruleContent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // 无 ruleContent 且描述里带媒体/HTML（视频源 ruleDescription
+        // 内嵌 <video> 是常见写法）：直接用描述当正文，不去抓
+        // 文章链接（相对链接/接口地址抓了也只是 JSON 或报错）
+        if rule.isEmpty, article.desc.contains("<") {
+            contentHTML = article.desc
+            isLoading = false
+            return
+        }
         loadTask?.cancel()
         isLoading = true
         loadTask = Task {
             do {
-                let (body, finalUrl) = try await LegadoRssNet.fetch(url: article.link, source: source)
+                let link = LegadoRssRule.resolve(
+                    LegadoRssSource.cleanedLegadoURL(article.link),
+                    base: source.cleanedSourceUrl)
+                let (body, finalUrl) = try await LegadoRssNet.fetch(url: link, source: source)
                 if Task.isCancelled { return }
                 var html = ""
-                if let rule = source.ruleContent, !rule.isEmpty {
+                if !rule.isEmpty {
                     let doc = try? SwiftSoup.parse(body)
                     html = LegadoRssRule.string(rule: rule, element: doc,
                                                 baseUrl: finalUrl, pageTitle: article.title)
                 }
                 if html.isEmpty {
-                    // 无规则/没抓到：取 body 正文
                     if let doc = try? SwiftSoup.parse(body),
                        let bodyEl = doc.body() {
                         html = (try? bodyEl.html()) ?? ""
                     }
                 }
+                if html.isEmpty { html = article.desc }
                 await MainActor.run {
                     contentHTML = html
                     isLoading = false
@@ -1580,11 +1730,87 @@ struct RssArticleContentView: View {
             } catch {
                 if Task.isCancelled { return }
                 await MainActor.run {
-                    errorText = "加载失败：\(error.localizedDescription)"
+                    // 抓取失败但描述有内容：先显示描述，不整页报错
+                    if !article.desc.isEmpty {
+                        contentHTML = article.desc
+                    } else {
+                        errorText = "加载失败：\(error.localizedDescription)"
+                    }
                     isLoading = false
                 }
             }
         }
+    }
+}
+
+// MARK: - 订阅内嵌视频/网页
+
+/// 文章内视频内嵌播放（m3u8/mp4/mov）：带源请求头 + Referer，
+/// 离开页面暂停。地址不可播时给外链兜底，不白屏。
+struct RssVideoPlayerView: View {
+    let urlString: String
+    let headers: [String: String]
+    let referer: String
+    var autoPlay = false
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        Group {
+            if let player {
+                VideoPlayer(player: player)
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else if let url = URL(string: urlString) {
+                Link(destination: url) {
+                    Label("播放视频", systemImage: "play.circle.fill")
+                        .font(.headline)
+                }
+            }
+        }
+        .onAppear {
+            guard player == nil, let url = URL(string: urlString) else { return }
+            var allHeaders = headers
+            if allHeaders["Referer"] == nil, referer.hasPrefix("http") {
+                allHeaders["Referer"] = referer
+            }
+            if allHeaders["User-Agent"] == nil {
+                allHeaders["User-Agent"] =
+                    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15"
+            }
+            let asset = AVURLAsset(url: url, options: [
+                "AVURLAssetHTTPHeaderFieldsKey": allHeaders
+            ])
+            let newPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+            player = newPlayer
+            if autoPlay { newPlayer.play() }
+        }
+        .onDisappear { player?.pause() }
+    }
+}
+
+/// iframe 内嵌播放页（B站/直播等 player 页）：WKWebView 内嵌，
+/// 允许内联播放与自动播放（用户点开文章即视为有意播放）。
+struct RssEmbedWebView: UIViewRepresentable {
+    let urlString: String
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.scrollView.isScrollEnabled = false
+        if let url = URL(string: urlString) {
+            webView.load(URLRequest(url: url))
+        }
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {}
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: WKWebView,
+                      context: Context) -> CGSize? {
+        let width = proposal.width ?? 320
+        return CGSize(width: width, height: width * 9.0 / 16.0)
     }
 }
 

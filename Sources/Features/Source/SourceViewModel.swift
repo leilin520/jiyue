@@ -547,7 +547,17 @@ class SourceViewModel: ObservableObject {
     }
     
     func exportAllSources() -> Data? {
-        let exportSources = sources.map { ExportableSource(from: $0) }
+        exportSources(sources)
+    }
+
+    /// 导出所选书源（lei 1.11.0：批量管理底栏导出，
+    /// 顺序按列表原序，格式同导出全部可直接重新导入）
+    func exportSelectedSources(ids: Set<UUID>) -> Data? {
+        exportSources(sources.filter { ids.contains($0.sourceId) && !$0.isDeleted })
+    }
+
+    private func exportSources(_ list: [BookSource]) -> Data? {
+        let exportSources = list.map { ExportableSource(from: $0) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
