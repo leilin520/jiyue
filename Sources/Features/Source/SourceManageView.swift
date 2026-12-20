@@ -40,6 +40,7 @@ struct SourceManageView: View {
     @State private var confirmDeleteDuplicates = false
     @State private var failureStatsText: String?
     @State private var categoryFilter: SourceCategoryFilter = .all
+    @State private var searchText = ""
     
     // 批量操作状态
     @State private var isEditMode = false
@@ -66,8 +67,47 @@ struct SourceManageView: View {
         }
     }
 
+    /// 搜索框（lei 1.10.1：分类行上方，搜名称/分组/地址，
+    /// 与分类叠加过滤；批量管理同一界面同步生效）
+    private func matchesSearch(_ source: BookSource) -> Bool {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if query.isEmpty { return true }
+        return source.bookSourceName.localizedCaseInsensitiveContains(query)
+            || (source.bookSourceGroup?.localizedCaseInsensitiveContains(query) ?? false)
+            || source.bookSourceUrl.localizedCaseInsensitiveContains(query)
+    }
+
     private var filteredSources: [BookSource] {
-        viewModel.sources.filter { matches($0, categoryFilter) }
+        viewModel.sources.filter { matches($0, categoryFilter) && matchesSearch($0) }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundColor(.secondary)
+            TextField("搜索书源名称、分组或地址", text: $searchText)
+                .textFieldStyle(.plain)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.secondary.opacity(0.12), in: Capsule())
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .onChange(of: searchText) { _ in
+            // 搜索变化清掉隐藏选中项，免批量操作误删看不见的源
+            selectedSources.removeAll()
+        }
     }
 
     /// 六个计数一遍扫完（千源时别每胶囊各扫一遍，
@@ -120,6 +160,7 @@ struct SourceManageView: View {
         let visibleSources = filteredSources
         return ZStack {
             VStack(spacing: 0) {
+            searchBar
             categoryBar
             List {
                 if viewModel.sources.isEmpty {
@@ -130,8 +171,8 @@ struct SourceManageView: View {
                     )
                 } else if visibleSources.isEmpty {
                     EmptyStateView(
-                        title: "该分类暂无书源",
-                        subtitle: "切换上方分类查看其他书源",
+                        title: searchText.isEmpty ? "该分类暂无书源" : "没有匹配的书源",
+                        subtitle: searchText.isEmpty ? "切换上方分类查看其他书源" : "换个关键词或切换分类试试",
                         imageName: "square.grid.2x2"
                     )
                 } else {

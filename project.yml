@@ -102,7 +102,7 @@ targets:
               - AppIcon60x60
         CFBundleName: $(PRODUCT_NAME)
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "1.10.0"
+        CFBundleShortVersionString: "1.10.1"
         CFBundleVersion: "25"
         LSRequiresIPhoneOS: true
         UIApplicationSceneManifest:
@@ -146,7 +146,7 @@ targets:
       - Resources/Assets.xcassets
     settings:
       PRODUCT_NAME: Jiyue
-      PRODUCT_BUNDLE_IDENTIFIER: com.leilin520.jiyue
+      PRODUCT_BUNDLE_IDENTIFIER: com.jiyuedu.jiyue
       # 关掉 Xcode 的 Info.plist 生成合并：GENERATE_INFOPLIST_FILE=YES
       # 时只按 INFOPLIST_KEY_* 生成、丢弃 AppInfo.plist 里的自定义键
       # （ATS 就是这么丢的）。显式指向 AppInfo.plist 原样使用。
