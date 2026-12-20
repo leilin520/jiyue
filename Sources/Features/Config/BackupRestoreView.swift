@@ -22,8 +22,9 @@ struct BackupRestoreView: View {
     @State private var ruleCount = 0
     @State private var sourceCount = 0
     @State private var cookieCount = 0
-    // 只用一个 fileImporter：同一视图挂两个会互相顶掉（SwiftUI 已知问题），
-    // 设置 JSON 与安卓 zip 都走 importData 自动识别，入口按钮只是文案区分。
+    // 只用一个文件选择器：设置 JSON 与安卓 zip 都走 importData
+    // 自动识别，入口按钮只是文案区分。选择器用 UIDocumentPicker
+    // + UTType.item，fileImporter 带类型表会灰文件（真机结论）。
     @State private var showingImporter = false
     @State private var showingPasteSheet = false
     @State private var pasteText = ""
@@ -133,12 +134,11 @@ struct BackupRestoreView: View {
         .navigationTitle("设置备份")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { refreshCounts() }
-        .fileImporter(
-            isPresented: $showingImporter,
-            allowedContentTypes: [.json, .zip, .plainText, .data],
-            allowsMultipleSelection: false
-        ) { result in
-            handlePickedFile(result)
+        .sheet(isPresented: $showingImporter) {
+            AnyFileDocumentPicker(onPick: { url in
+                showingImporter = false
+                handlePickedFile(url)
+            }, onCancel: { showingImporter = false })
         }
         .sheet(isPresented: $showingPasteSheet) {
             NavigationView {
@@ -259,22 +259,25 @@ struct BackupRestoreView: View {
         runImport(data: data)
     }
 
-    private func handlePickedFile(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            let granted = url.startAccessingSecurityScopedResource()
-            defer {
-                if granted { url.stopAccessingSecurityScopedResource() }
+    private func handlePickedFile(_ url: URL) {
+        // 大备份读取放后台，主线程同步读会冻界面
+        isWorking = true
+        Task {
+            let data: Data? = await Task.detached(priority: .userInitiated) {
+                let granted = url.startAccessingSecurityScopedResource()
+                defer {
+                    if granted { url.stopAccessingSecurityScopedResource() }
+                }
+                let data = try? Data(contentsOf: url)
+                try? FileManager.default.removeItem(at: url)
+                return data
+            }.value
+            guard let data else {
+                isWorking = false
+                alertMessage = "读取文件失败"
+                return
             }
-            do {
-                let data = try Data(contentsOf: url)
-                runImport(data: data)
-            } catch {
-                alertMessage = "读取文件失败：\(error.localizedDescription)"
-            }
-        case .failure(let error):
-            alertMessage = "选择文件失败：\(error.localizedDescription)"
+            runImport(data: data)
         }
     }
 

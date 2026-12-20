@@ -98,9 +98,10 @@ struct MangaTabSourceManagerView: View {
             pasteSheet
         }
         .sheet(isPresented: $showFileImporter) {
-            AnyFileDocumentPicker { url in
+            AnyFileDocumentPicker(onPick: { url in
+                showFileImporter = false
                 importFromFile(url)
-            }
+            }, onCancel: { showFileImporter = false })
         }
         .sheet(isPresented: Binding(
             get: { indexEntries != nil },
@@ -463,13 +464,23 @@ struct MangaTabSourceManagerView: View {
     }
 
     private func importFromFile(_ url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url) else {
-            notice = "读取文件失败"
-            return
+        // 大文件读取放后台，主线程同步读十几 MB 会冻界面
+        busy = true
+        Task {
+            let data: Data? = await Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let data = try? Data(contentsOf: url)
+                try? FileManager.default.removeItem(at: url)
+                return data
+            }.value
+            guard let data else {
+                busy = false
+                notice = "读取文件失败"
+                return
+            }
+            handleImportedText(String(decoding: data, as: UTF8.self), originURL: "")
         }
-        handleImportedText(String(decoding: data, as: UTF8.self), originURL: "")
     }
 
     private func importFromText(_ text: String) {

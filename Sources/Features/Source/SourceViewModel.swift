@@ -20,7 +20,14 @@ class SourceViewModel: ObservableObject {
     @Published var checkProgress: Double?
     @Published var checkStatus: String?
     @Published var checkMarks: [UUID: SourceCheckMark] = [:]
+    /// 重复书源组数（loadSources 时算好缓存，见 SourceCheck）
+    @Published var duplicateGroupCount = 0
     var checkTask: Task<Void, Never>?
+    /// 全局只允许一轮检测（SourceCheck.swift 用）：ViewModel 是
+    /// 页面级的，检测中退出页面 Task 仍强引用旧 ViewModel 继续
+    /// 跑，重进页面是新 ViewModel，不加全局闸会双开、标记互相
+    /// 覆盖。退出页面时 onDisappear 会 cancelCheck。
+    static var isCheckRunning = false
     
     func loadSources() async {
         loadCheckMarks()
@@ -30,6 +37,7 @@ class SourceViewModel: ObservableObject {
             request.includesPendingChanges = false
             
             sources = try CoreDataStack.shared.viewContext.fetch(request)
+            refreshDuplicateGroupCount()
         } catch {
             errorMessage = "加载书源失败：\(error.localizedDescription)"
         }
@@ -123,10 +131,17 @@ class SourceViewModel: ObservableObject {
     }
     
     func deleteSource(_ source: BookSource) {
+        // 检测中不删源：检测结果回写钉着旧对象引用，
+        // 删了再写已删对象有 fault 异常风险，先取消检测
+        guard checkProgress == nil else {
+            errorMessage = "检测进行中，先取消检测再删除书源"
+            return
+        }
         // 先摘数组再删：delete+save 后对象变 fault，数组里留着它，
         // 批量删除下一轮扫描读 sourceId 触发 fault 抛异常闪退
         // （同书架 removeBooks 的先摘后删模式）
         sources.removeAll { $0.objectID == source.objectID }
+        checkMarks[source.sourceId] = nil
         let context = CoreDataStack.shared.viewContext
         context.delete(source)
         do {
@@ -140,9 +155,43 @@ class SourceViewModel: ObservableObject {
         }
     }
     
-    func deleteSources(at indexSet: IndexSet) {
+    /// 批量删除（编辑模式多选）：先摘数组、循环 delete、
+    /// 只 save 一次只 reload 一次。逐个调 deleteSource 是
+    /// O(n) 次落盘 + O(n) 次全量重查，全选删千源必卡死。
+    func deleteSources(ids: Set<UUID>) {
+        guard checkProgress == nil else {
+            errorMessage = "检测进行中，先取消检测再删除书源"
+            return
+        }
+        let targets = sources.filter { !$0.isDeleted && ids.contains($0.sourceId) }
+        guard !targets.isEmpty else { return }
+        let objectIds = Set(targets.map { $0.objectID })
+        sources.removeAll { objectIds.contains($0.objectID) }
+        let context = CoreDataStack.shared.viewContext
+        for source in targets {
+            checkMarks[source.sourceId] = nil
+            context.delete(source)
+        }
+        do {
+            try CoreDataStack.shared.save()
+        } catch {
+            context.rollback()
+            errorMessage = "删除失败：\(error.localizedDescription)"
+        }
+        Task {
+            await loadSources()
+        }
+    }
+
+    /// indexSet 是调用方列表（可能已按分类过滤）的下标，
+    /// 必须传那份数组进来映射，不能套全量 sources
+    func deleteSources(at indexSet: IndexSet, from list: [BookSource]) {
+        guard checkProgress == nil else {
+            errorMessage = "检测进行中，先取消检测再删除书源"
+            return
+        }
         let targets = indexSet.compactMap {
-            sources.indices.contains($0) ? sources[$0] : nil
+            list.indices.contains($0) ? list[$0] : nil
         }
         // 先摘数组再删，理由同 deleteSource
         let ids = Set(targets.map { $0.objectID })

@@ -46,15 +46,16 @@ struct MangaTabRootView: View {
                 } message: {
                     Text("例如 Venera 官方索引：https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/index.json")
                 }
-                .fileImporter(isPresented: $topBarState.mangaVenFileImportPresented,
-                              allowedContentTypes: [.json, .text, UTType(filenameExtension: "js") ?? .text],
-                              allowsMultipleSelection: false) { result in
-                    switch result {
-                    case .success(let urls):
-                        if let url = urls.first { importVenFromFile(url) }
-                    case .failure(let error):
-                        notice = error.localizedDescription
-                    }
+                // fileImporter 带类型表时 .js/json 在文件 App 里
+                // 仍可能灰色选不了（书源侧真机结论），统一走
+                // UIDocumentPicker + UTType.item 全放开
+                .sheet(isPresented: $topBarState.mangaVenFileImportPresented) {
+                    AnyFileDocumentPicker(onPick: { url in
+                        topBarState.mangaVenFileImportPresented = false
+                        importVenFromFile(url)
+                    }, onCancel: {
+                        topBarState.mangaVenFileImportPresented = false
+                    })
                 }
                 .sheet(isPresented: Binding(
                     get: { venIndexEntries != nil },
@@ -106,15 +107,13 @@ struct MangaTabRootView: View {
                 MangaTabShareSheet(items: [url])
             }
         }
-        .fileImporter(isPresented: $topBarState.mangaRestorePresented,
-                      allowedContentTypes: [.json],
-                      allowsMultipleSelection: false) { result in
-            switch result {
-            case .success(let urls):
-                if let url = urls.first { restoreFromFile(url) }
-            case .failure(let error):
-                notice = error.localizedDescription
-            }
+        .sheet(isPresented: $topBarState.mangaRestorePresented) {
+            AnyFileDocumentPicker(onPick: { url in
+                topBarState.mangaRestorePresented = false
+                restoreFromFile(url)
+            }, onCancel: {
+                topBarState.mangaRestorePresented = false
+            })
         }
     }
 
@@ -136,16 +135,23 @@ struct MangaTabRootView: View {
 
     /// 一键恢复：合并去重，不清空现有数据。
     private func restoreFromFile(_ url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url) else {
-            notice = "读取备份文件失败"
-            return
-        }
-        do {
-            notice = try state.restoreBackup(data: data)
-        } catch {
-            notice = "恢复失败：\(error.localizedDescription)"
+        Task {
+            let data: Data? = await Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let data = try? Data(contentsOf: url)
+                try? FileManager.default.removeItem(at: url)
+                return data
+            }.value
+            guard let data else {
+                notice = "读取备份文件失败"
+                return
+            }
+            do {
+                notice = try state.restoreBackup(data: data)
+            } catch {
+                notice = "恢复失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -166,13 +172,22 @@ struct MangaTabRootView: View {
     }
 
     private func importVenFromFile(_ url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url) else {
-            notice = "读取文件失败"
-            return
+        venBusy = true
+        Task {
+            let data: Data? = await Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let data = try? Data(contentsOf: url)
+                try? FileManager.default.removeItem(at: url)
+                return data
+            }.value
+            guard let data else {
+                venBusy = false
+                notice = "读取文件失败"
+                return
+            }
+            handleVenImportedText(String(decoding: data, as: UTF8.self), originURL: "")
         }
-        handleVenImportedText(String(decoding: data, as: UTF8.self), originURL: "")
     }
 
     private func handleVenImportedText(_ text: String, originURL: String) {

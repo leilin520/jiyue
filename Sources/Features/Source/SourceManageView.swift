@@ -18,6 +18,18 @@ import UIKit
 /// 还是 nil，sheet 首帧空白（白屏），退出再进才正常。
 extension SourceEditViewModel: Identifiable {}
 
+/// 书源分类（lei 1.10.0：全部/小说/漫画/已启用/已禁用/异常，
+/// 带计数横向胶囊，书源页与批量管理共用同一行）
+enum SourceCategoryFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case novel = "小说"
+    case manga = "漫画"
+    case enabled = "已启用"
+    case disabled = "已禁用"
+    case abnormal = "异常"
+    var id: String { rawValue }
+}
+
 struct SourceManageView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var viewModel = SourceViewModel()
@@ -27,6 +39,7 @@ struct SourceManageView: View {
     @State private var confirmDisableByStats = false
     @State private var confirmDeleteDuplicates = false
     @State private var failureStatsText: String?
+    @State private var categoryFilter: SourceCategoryFilter = .all
     
     // 批量操作状态
     @State private var isEditMode = false
@@ -36,8 +49,78 @@ struct SourceManageView: View {
     @State private var exportDocument = JSONDataDocument()
     @State private var exportFileName = "bookSource"
     
+    /// 异常 = 检测标记失效且有失败记录（同失败统计口径，
+    /// 已恢复正常的不算）；小说 = 非漫画源（音频等归小说侧，
+    /// 与参考图 全部=小说+漫画 计数口径一致）
+    private func matches(_ source: BookSource, _ filter: SourceCategoryFilter) -> Bool {
+        if source.isDeleted { return false }
+        switch filter {
+        case .all: return true
+        case .novel: return source.bookSourceType != 2
+        case .manga: return source.bookSourceType == 2
+        case .enabled: return source.enabled
+        case .disabled: return !source.enabled
+        case .abnormal:
+            guard let mark = viewModel.checkMarks[source.sourceId] else { return false }
+            return !mark.ok && mark.failCount > 0
+        }
+    }
+
+    private var filteredSources: [BookSource] {
+        viewModel.sources.filter { matches($0, categoryFilter) }
+    }
+
+    /// 六个计数一遍扫完（千源时别每胶囊各扫一遍，
+    /// 检测进度条频繁刷新会连带重绘）
+    private var categoryCounts: [SourceCategoryFilter: Int] {
+        var counts: [SourceCategoryFilter: Int] = [:]
+        for source in viewModel.sources where !source.isDeleted {
+            counts[.all, default: 0] += 1
+            counts[source.bookSourceType == 2 ? .manga : .novel, default: 0] += 1
+            counts[source.enabled ? .enabled : .disabled, default: 0] += 1
+            if let mark = viewModel.checkMarks[source.sourceId], !mark.ok, mark.failCount > 0 {
+                counts[.abnormal, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
+    private var categoryBar: some View {
+        let counts = categoryCounts
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(SourceCategoryFilter.allCases) { filter in
+                    let selected = categoryFilter == filter
+                    Button {
+                        if categoryFilter != filter {
+                            categoryFilter = filter
+                            // 换分类清掉隐藏选中项，免批量操作误删看不见的源
+                            selectedSources.removeAll()
+                        }
+                    } label: {
+                        Text("\(filter.rawValue) \(counts[filter] ?? 0)")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(selected ? Color.accentColor : Color.secondary.opacity(0.15),
+                                        in: Capsule())
+                            .foregroundColor(selected ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+    }
+
     var body: some View {
-        ZStack {
+        let visibleSources = filteredSources
+        return ZStack {
+            VStack(spacing: 0) {
+            categoryBar
             List {
                 if viewModel.sources.isEmpty {
                     EmptyStateView(
@@ -45,8 +128,14 @@ struct SourceManageView: View {
                         subtitle: "点击右上角导入或创建书源",
                         imageName: "square.grid.2x2"
                     )
+                } else if visibleSources.isEmpty {
+                    EmptyStateView(
+                        title: "该分类暂无书源",
+                        subtitle: "切换上方分类查看其他书源",
+                        imageName: "square.grid.2x2"
+                    )
                 } else {
-                    ForEach(viewModel.sources, id: \.objectID) { source in
+                    ForEach(visibleSources, id: \.objectID) { source in
                         SourceItemView(
                             source: source,
                             isSelected: selectedSources.contains(source.sourceId),
@@ -77,7 +166,8 @@ struct SourceManageView: View {
                         }
                     }
                     .onDelete { indexSet in
-                        viewModel.deleteSources(at: indexSet)
+                        // indexSet 是过滤后列表的下标，不能直接套全量数组
+                        viewModel.deleteSources(at: indexSet, from: visibleSources)
                     }
                 }
             }
@@ -183,6 +273,11 @@ struct SourceManageView: View {
             .task {
                 await viewModel.loadSources()
             }
+            .onDisappear {
+                // 退出页面取消检测：不停的话旧 ViewModel 在后台
+                // 继续跑，重进页面还能再开一轮，两轮互相覆盖
+                viewModel.cancelCheck()
+            }
             .alert("操作失败", isPresented: Binding(
                 get: { viewModel.errorMessage != nil },
                 set: { if !$0 { viewModel.errorMessage = nil } }
@@ -222,6 +317,8 @@ struct SourceManageView: View {
                 Text(failureStatsText ?? "")
             }
             
+            } // VStack（分类行 + 列表）
+
             // MARK: - 检测进度/状态条
             if viewModel.checkProgress != nil || viewModel.checkStatus != nil {
                 VStack {
@@ -262,7 +359,7 @@ struct SourceManageView: View {
                     
                     BatchActionBar(
                         selectedCount: selectedSources.count,
-                        totalCount: viewModel.sources.count,
+                        totalCount: visibleSources.count,
                         onSelectAll: selectAll,
                         onEnable: { batchEnable(true) },
                         onDisable: { batchEnable(false) },
@@ -282,10 +379,12 @@ struct SourceManageView: View {
     }
     
     private func selectAll() {
-        if selectedSources.count == viewModel.sources.count {
+        // 全选只选当前分类（批量管理选漫画即已选漫画数）
+        let visible = filteredSources
+        if selectedSources.count == visible.count {
             selectedSources.removeAll()
         } else {
-            selectedSources = Set(viewModel.sources.map { $0.sourceId })
+            selectedSources = Set(visible.map { $0.sourceId })
         }
     }
     
@@ -300,11 +399,7 @@ struct SourceManageView: View {
     }
     
     private func batchDelete() {
-        for id in selectedSources {
-            if let source = viewModel.sources.first(where: { $0.sourceId == id }) {
-                viewModel.deleteSource(source)
-            }
-        }
+        viewModel.deleteSources(ids: selectedSources)
         selectedSources.removeAll()
     }
 
@@ -491,7 +586,6 @@ struct SourceImportView: View {
     @ObservedObject var viewModel: SourceViewModel
     @Environment(\.dismiss) var dismiss
     
-    @State private var importText = ""
     @State private var importURL = ""
     @State private var showingFilePicker = false
     
@@ -510,6 +604,7 @@ struct SourceImportView: View {
                 }
                 Section(header: Text("从文件导入")) {
                     Button("选择书源 JSON 文件") { showingFilePicker = true }
+                        .disabled(viewModel.importProgress != nil)
                 }
                 Section(header: Text("从 URL 导入")) {
                     TextField("书源 URL", text: $importURL)
@@ -529,39 +624,20 @@ struct SourceImportView: View {
                     .disabled(importURL.isEmpty || viewModel.importProgress != nil)
                 }
                 
-                Section(header: Text("从文本导入")) {
-                    TextEditor(text: $importText)
-                        .frame(minHeight: 200)
-                        .font(.system(.caption, design: .monospaced))
-                    
-                    Button(action: {
-                        Task {
-                            let count = await viewModel.importFromTextAsync(importText)
-                            if count > 0 {
-                                dismiss()
-                            }
-                        }
-                    }) {
-                        Text("导入")
-                    }
-                    .disabled(importText.isEmpty || viewModel.importProgress != nil)
-                }
-                
-                Section {
-                    Text("支持 JSON 格式的书源文件，可以复制书源链接或粘贴书源 JSON 内容")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
             }
             .sheet(isPresented: $showingFilePicker) {
-                AnyFileDocumentPicker { url in
+                AnyFileDocumentPicker(onPick: { url in
+                showingFilePicker = false
                 Task {
                     // 文件读取+解析+入库全后台：shareBookSource.json
                     // 这类十几 MB 千源文件旧版主线程同步导入卡死闪退
                     let data: Data? = await Task.detached(priority: .userInitiated) {
                         let scoped = url.startAccessingSecurityScopedResource()
                         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                        return try? Data(contentsOf: url)
+                        let data = try? Data(contentsOf: url)
+                        // asCopy 副本读完删掉，不在沙盒 Inbox 累积
+                        try? FileManager.default.removeItem(at: url)
+                        return data
                     }.value
                     guard let data else {
                         viewModel.errorMessage = "导入失败：文件读取失败"
@@ -569,7 +645,7 @@ struct SourceImportView: View {
                     }
                     if await viewModel.importDataAsync(data) > 0 { dismiss() }
                 }
-                }
+                }, onCancel: { showingFilePicker = false })
             }
             .alert("导入失败", isPresented: Binding(
                 get: { viewModel.errorMessage != nil },
@@ -606,8 +682,15 @@ struct SourceImportView: View {
 /// 任何文件可选，选中后是沙盒内副本，读取不再受安全作用域限制。
 struct AnyFileDocumentPicker: UIViewControllerRepresentable {
     var onPick: (URL) -> Void
+    /// 取消回调：调用方必须在 onPick/onCancel 两路都把
+    /// sheet 的 isPresented 置 false。只押注系统自 dismiss
+    /// 并回写 binding，一旦不回写 flag 恒 true，再点选择
+    /// 文件是 true→true 不重弹，入口死到退出重进为止。
+    var onCancel: () -> Void = {}
 
-    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
@@ -616,14 +699,24 @@ struct AnyFileDocumentPicker: UIViewControllerRepresentable {
         return picker
     }
 
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {
+        context.coordinator.onPick = onPick
+        context.coordinator.onCancel = onCancel
+    }
 
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: (URL) -> Void
-        init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
+        var onPick: (URL) -> Void
+        var onCancel: () -> Void
+        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
         func documentPicker(_ controller: UIDocumentPickerViewController,
                             didPickDocumentsAt urls: [URL]) {
-            if let url = urls.first { onPick(url) }
+            if let url = urls.first { onPick(url) } else { onCancel() }
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
         }
     }
 }

@@ -47,14 +47,29 @@ extension SourceViewModel {
 
     func startCheck(disableFailed: Bool) {
         guard checkProgress == nil, !sources.isEmpty else { return }
+        guard !Self.isCheckRunning else {
+            checkStatus = "已有一轮检测正在进行，等它结束或取消后再试"
+            return
+        }
+        // sourceId 为全零 UUID 的旧数据不参与：标记按 sourceId
+        // 存储，多条全零会互相覆盖、byId 建字典还会撞键崩溃
+        let zeroId = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
         let snapshot: [(id: UUID, url: String)] = sources
-            .filter { !$0.isDeleted }
+            .filter { !$0.isDeleted && $0.sourceId != zeroId }
             .map { ($0.sourceId, $0.bookSourceUrl) }
         guard !snapshot.isEmpty else { return }
+        Self.isCheckRunning = true
         checkProgress = 0
         checkStatus = "正在检测 0/\(snapshot.count)…"
         checkTask = Task { [weak self] in
-            await self?.runCheck(snapshot: snapshot, disableFailed: disableFailed)
+            // Task 启动前页面就退出、ViewModel 已释放时，
+            // runCheck 不会执行，必须在这里放开全局闸，
+            // 否则 isCheckRunning 永久占用、以后检测全被挡
+            guard let self else {
+                SourceViewModel.isCheckRunning = false
+                return
+            }
+            await self.runCheck(snapshot: snapshot, disableFailed: disableFailed)
         }
     }
 
@@ -74,8 +89,13 @@ extension SourceViewModel {
         var okCount = 0
         var failCount = 0
         var disabledCount = 0
+        var disabledIds: [UUID] = []
         let total = snapshot.count
-        let byId = Dictionary(uniqueKeysWithValues: sources.map { ($0.sourceId, $0) })
+        // uniquingKeysWith：备份恢复可能带重复 sourceId，
+        // uniqueKeysWithValues 撞键直接 fatal error
+        let byId = Dictionary(
+            sources.filter { !$0.isDeleted }.map { ($0.sourceId, $0) },
+            uniquingKeysWith: { first, _ in first })
 
         // 滑动窗口并发 8：千源检测不打爆网络、进度平滑
         await withTaskGroup(of: (UUID, Result<Int, Error>).self) { group in
@@ -113,11 +133,12 @@ extension SourceViewModel {
                     if disableFailed, let source, !source.isDeleted, source.enabled {
                         source.enabled = false
                         disabledCount += 1
+                        disabledIds.append(id)
                     }
                 }
                 checkProgress = Double(done) / Double(total)
                 checkStatus = "正在检测 \(done)/\(total)… 正常 \(okCount) · 失效 \(failCount)"
-                if done % 50 == 0 { saveCheckMarks() }
+                if done % 200 == 0 { saveCheckMarks() }
                 if let item = iterator.next() {
                     group.addTask {
                         (item.id, await Self.probe(urlString: item.url, session: session))
@@ -127,12 +148,34 @@ extension SourceViewModel {
         }
 
         let cancelled = Task.isCancelled
-        try? CoreDataStack.shared.save()
+        // 全军覆没多半是本机没网/DNS 故障，不是源全死了：
+        // 回滚本轮禁用，避免无网时点一次把全部源禁用
+        var rolledBack = false
+        if disableFailed, !cancelled, okCount == 0, total >= 20, disabledCount > 0 {
+            for id in disabledIds {
+                if let source = byId[id], !source.isDeleted {
+                    source.enabled = true
+                }
+            }
+            rolledBack = true
+        }
+        var saveError: Error?
+        do {
+            try CoreDataStack.shared.save()
+        } catch {
+            saveError = error
+        }
         saveCheckMarks()
         checkProgress = nil
         checkTask = nil
-        if cancelled {
-            checkStatus = "检测已取消（已测 \(done)/\(total)）"
+        Self.isCheckRunning = false
+        if let saveError {
+            errorMessage = "检测结果保存失败：\(saveError.localizedDescription)"
+            checkStatus = "检测完成但保存失败：正常 \(okCount) · 失效 \(failCount)"
+        } else if cancelled {
+            checkStatus = "检测已取消（已测 \(done)/\(total)，已测部分结果保留）"
+        } else if rolledBack {
+            checkStatus = "全部 \(total) 个源均未连通，疑似本机网络问题，已回滚本轮禁用（未禁用任何源）"
         } else if disableFailed {
             checkStatus = "检测完成：正常 \(okCount) · 失效 \(failCount)，已禁用 \(disabledCount) 个失效源"
         } else {
@@ -167,8 +210,14 @@ extension SourceViewModel {
             throw URLError(.badServerResponse)
         } catch {
             if error is CancellationError { return .failure(error) }
+            if (error as? URLError)?.code == .cancelled {
+                return .failure(error)
+            }
+            // GET 兜底用流式 bytes：拿到响应头即判定连通并断开，
+            // 服务器忽略 Range 时也不会把整页 body 下载进内存
             do {
-                let (_, response) = try await session.dataWithHTTPSFallback(for: request(method: "GET"))
+                let response = try await Self.headOfResponse(
+                    for: request(method: "GET"), session: session)
                 if response is HTTPURLResponse {
                     return .success(Int(Date().timeIntervalSince(start) * 1000))
                 }
@@ -176,6 +225,22 @@ extension SourceViewModel {
             } catch {
                 return .failure(error)
             }
+        }
+    }
+
+    /// 只取响应头：bytes 流一拿到 response 就返回，迭代器随即
+    /// 释放断开连接，不下载 body。ATS -1022 时 https 升级重试。
+    nonisolated private static func headOfResponse(
+        for request: URLRequest, session: URLSession
+    ) async throws -> URLResponse {
+        do {
+            let (_, response) = try await session.bytes(for: request)
+            return response
+        } catch let error as URLError
+            where error.code == .appTransportSecurityRequiresSecureConnection {
+            guard let upgraded = request.httpsUpgraded else { throw error }
+            let (_, response) = try await session.bytes(for: upgraded)
+            return response
         }
     }
 
@@ -216,14 +281,20 @@ extension SourceViewModel {
     // MARK: - 失败统计 / 批量维护
 
     func failureStatsText() -> String {
+        // 只列当前仍失效的：历史失败过但已恢复正常的源不算异常
         let failed = sources.compactMap { source -> (String, SourceCheckMark)? in
-            guard let mark = checkMarks[source.sourceId], mark.failCount > 0 else { return nil }
+            guard !source.isDeleted,
+                  let mark = checkMarks[source.sourceId],
+                  !mark.ok, mark.failCount > 0 else { return nil }
             return (source.bookSourceName, mark)
         }.sorted { $0.1.failCount > $1.1.failCount }
         guard !failed.isEmpty else {
             return "暂无失败记录。先点「仅检测（不禁用）」或「检测并禁用失效项」跑一轮检测。"
         }
-        let okCount = checkMarks.values.filter { $0.ok }.count
+        // 正常数只统计现存源的标记，已删源的残留标记不计
+        let okCount = sources.filter {
+            !$0.isDeleted && (checkMarks[$0.sourceId]?.ok ?? false)
+        }.count
         var lines = ["已检测正常 \(okCount) 个，有失败记录 \(failed.count) 个：", ""]
         for (name, mark) in failed.prefix(30) {
             lines.append("· \(name)：失败 \(mark.failCount) 次\(mark.lastError.map { "（\($0)）" } ?? "")")
@@ -232,23 +303,40 @@ extension SourceViewModel {
         return lines.joined(separator: "\n")
     }
 
-    /// 按失败统计禁用：失败 >= 3 次且当前仍启用的源
+    /// 维护操作与检测互斥：检测中改 enabled/标记会被检测
+    /// 结果覆盖或互相打架，先取消检测再操作
+    private var checkBusy: Bool {
+        if checkProgress != nil {
+            checkStatus = "检测进行中，先取消检测再操作"
+            return true
+        }
+        return false
+    }
+
+    /// 按失败统计禁用：当前仍失效、失败 >= 3 次且仍启用的源
+    /// （已恢复正常的源不禁用）
     func disableByFailureStats() {
+        guard !checkBusy else { return }
         var count = 0
         for source in sources where !source.isDeleted && source.enabled {
-            if let mark = checkMarks[source.sourceId], mark.failCount >= 3 {
+            if let mark = checkMarks[source.sourceId], !mark.ok, mark.failCount >= 3 {
                 source.enabled = false
                 count += 1
             }
         }
-        try? CoreDataStack.shared.save()
-        checkStatus = count > 0
-            ? "已按失败统计禁用 \(count) 个异常源（失败≥3次）"
-            : "没有失败≥3次且仍启用的源"
+        do {
+            try CoreDataStack.shared.save()
+            checkStatus = count > 0
+                ? "已按失败统计禁用 \(count) 个异常源（失败≥3次）"
+                : "没有失败≥3次且仍启用的源"
+        } catch {
+            errorMessage = "禁用失败：\(error.localizedDescription)"
+        }
         Task { await loadSources() }
     }
 
     func clearFailureRecords() {
+        guard !checkBusy else { return }
         for (id, mark) in checkMarks where mark.failCount > 0 {
             var cleared = mark
             cleared.failCount = 0
@@ -260,35 +348,50 @@ extension SourceViewModel {
     }
 
     func resetCheckMarks() {
+        guard !checkBusy else { return }
         checkMarks.removeAll()
         UserDefaults.standard.removeObject(forKey: Self.checkMarksKey)
         checkStatus = "检测标记已重置"
     }
 
     func enableAllSources() {
+        guard !checkBusy else { return }
         var count = 0
         for source in sources where !source.isDeleted && !source.enabled {
             source.enabled = true
             count += 1
         }
-        try? CoreDataStack.shared.save()
-        checkStatus = "已一键启用全部书源（新启用 \(count) 个）"
+        do {
+            try CoreDataStack.shared.save()
+            checkStatus = "已一键启用全部书源（新启用 \(count) 个）"
+        } catch {
+            errorMessage = "启用失败：\(error.localizedDescription)"
+        }
         Task { await loadSources() }
     }
 
-    /// 重复书源组数（同 bookSourceUrl 规范化后重复）
-    var duplicateGroupCount: Int {
+    /// 重复组数缓存刷新：菜单 .disabled 每次 body 求值都读它，
+    /// 检测中进度每更新一次 body 就重算，2967 源全量规范化
+    /// 扫一遍是 O(n²) 主线程卡顿。只在 loadSources 时算一次，
+    /// 结果存 SourceViewModel.duplicateGroupCount。
+    func refreshDuplicateGroupCount() {
         var seen: [String: Int] = [:]
         for source in sources where !source.isDeleted {
-            seen[Self.normalizedSourceKey(source.bookSourceUrl), default: 0] += 1
+            let key = Self.normalizedSourceKey(source.bookSourceUrl)
+            guard !key.isEmpty else { continue }
+            seen[key, default: 0] += 1
         }
-        return seen.values.filter { $0 > 1 }.count
+        duplicateGroupCount = seen.values.filter { $0 > 1 }.count
     }
 
     func deleteDuplicateSources() {
+        guard !checkBusy else { return }
         var groups: [String: [BookSource]] = [:]
         for source in sources where !source.isDeleted {
-            groups[Self.normalizedSourceKey(source.bookSourceUrl), default: []].append(source)
+            let key = Self.normalizedSourceKey(source.bookSourceUrl)
+            // 空地址不参与判重：多个空地址源不是重复，删了是误删
+            guard !key.isEmpty else { continue }
+            groups[key, default: []].append(source)
         }
         var targets: [BookSource] = []
         for (_, group) in groups where group.count > 1 {
@@ -306,22 +409,29 @@ extension SourceViewModel {
         let ids = Set(targets.map { $0.objectID })
         sources.removeAll { ids.contains($0.objectID) }
         let context = CoreDataStack.shared.viewContext
+        var removedMarks: [UUID: SourceCheckMark] = [:]
         for target in targets {
+            if let mark = checkMarks[target.sourceId] {
+                removedMarks[target.sourceId] = mark
+            }
             checkMarks[target.sourceId] = nil
             context.delete(target)
         }
         do {
             try CoreDataStack.shared.save()
             checkStatus = "已删除 \(targets.count) 个重复书源"
+            saveCheckMarks()
         } catch {
             context.rollback()
+            // 保存失败源还在，标记也要恢复，不能只删标记
+            for (id, mark) in removedMarks { checkMarks[id] = mark }
             errorMessage = "删除重复书源失败：\(error.localizedDescription)"
         }
-        saveCheckMarks()
         Task { await loadSources() }
     }
 
     func clearAllSources() {
+        guard !checkBusy else { return }
         let targets = sources
         sources = []
         let context = CoreDataStack.shared.viewContext
@@ -339,10 +449,25 @@ extension SourceViewModel {
         Task { await loadSources() }
     }
 
+    /// 判重键：只规范化 scheme+host 大小写与末尾斜杠。
+    /// 路径大小写、,{header...} 配置后缀都保留——同地址不同
+    /// header/登录配置是两个不同源，整串小写/剥配置会误删。
+    /// 空地址返回空串，调用方跳过不判重。
     nonisolated private static func normalizedSourceKey(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let cut = s.range(of: ",{") { s = String(s[..<cut.lowerBound]) }
-        while s.hasSuffix("/") { s.removeLast() }
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+        if let schemeEnd = s.range(of: "://") {
+            let rest = s[schemeEnd.upperBound...]
+            let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "," })
+                ?? rest.endIndex
+            let scheme = s[..<schemeEnd.lowerBound].lowercased()
+            let authority = rest[..<authorityEnd].lowercased()
+            var tail = String(rest[authorityEnd...])
+            while tail.hasSuffix("/") { tail.removeLast() }
+            s = scheme + "://" + authority + tail
+        } else {
+            while s.hasSuffix("/") { s.removeLast() }
+        }
         return s
     }
 }

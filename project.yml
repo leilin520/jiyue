@@ -102,8 +102,8 @@ targets:
               - AppIcon60x60
         CFBundleName: $(PRODUCT_NAME)
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "1.9.0"
-        CFBundleVersion: "24"
+        CFBundleShortVersionString: "1.10.0"
+        CFBundleVersion: "25"
         LSRequiresIPhoneOS: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false

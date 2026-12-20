@@ -1057,13 +1057,16 @@ struct RssImportView: View {
                 }
             }
             .sheet(isPresented: $showingFilePicker) {
-                AnyFileDocumentPicker { url in
+                AnyFileDocumentPicker(onPick: { url in
+                showingFilePicker = false
                 busy = true
                 Task {
                     let data: Data? = await Task.detached(priority: .userInitiated) {
                         let scoped = url.startAccessingSecurityScopedResource()
                         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                        return try? Data(contentsOf: url)
+                        let data = try? Data(contentsOf: url)
+                        try? FileManager.default.removeItem(at: url)
+                        return data
                     }.value
                     var count = 0
                     if let data {
@@ -1077,7 +1080,7 @@ struct RssImportView: View {
                         importFailed = true
                     }
                 }
-                }
+                }, onCancel: { showingFilePicker = false })
             }
         }
     }

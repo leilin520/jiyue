@@ -102,20 +102,20 @@ struct BuiltInBrowserView: View {
                 }
             }
             .sheet(isPresented: $viewModel.showSourceView) {
-                if let html = viewModel.currentHTML {
-                    NavigationStack {
-                        ScrollView {
-                            Text(html)
-                                .font(.system(.caption, design: .monospaced))
-                                .padding()
-                        }
-                        .navigationTitle("网页源码")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .navigationBarTrailing) {
-                                Button("关闭") {
-                                    viewModel.showSourceView = false
-                                }
+                // html 未加载完时也要有占位+关闭钮，否则整页
+                // 空白无按钮，只能下滑关
+                NavigationStack {
+                    ScrollView {
+                        Text(viewModel.currentHTML ?? "页面源码尚未加载完成，请稍后再试")
+                            .font(.system(.caption, design: .monospaced))
+                            .padding()
+                    }
+                    .navigationTitle("网页源码")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Button("关闭") {
+                                viewModel.showSourceView = false
                             }
                         }
                     }

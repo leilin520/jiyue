@@ -717,26 +717,23 @@ struct DataMigrationView: View {
             }
         }
         .navigationTitle("数据迁移")
-        .fileImporter(
-            isPresented: $showingImporter,
-            allowedContentTypes: [.json, .zip, .plainText, .data],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
+        // fileImporter 带类型表时备份 zip/json 在文件 App 里
+        // 仍可能灰色选不了（书源侧真机结论），统一走
+        // UIDocumentPicker + UTType.item 全放开
+        .sheet(isPresented: $showingImporter) {
+            AnyFileDocumentPicker(onPick: { url in
+                showingImporter = false
                 Task { @MainActor in
                     let granted = url.startAccessingSecurityScopedResource()
                     defer {
                         if granted {
                             url.stopAccessingSecurityScopedResource()
                         }
+                        try? FileManager.default.removeItem(at: url)
                     }
                     _ = await manager.migrateFromFile(url, type: selectedType)
                 }
-            case .failure:
-                break
-            }
+            }, onCancel: { showingImporter = false })
         }
         .fileExporter(
             isPresented: $showingExporter,
