@@ -26,7 +26,6 @@ struct SourceManageView: View {
     @State private var confirmDisableFailed = false
     @State private var confirmDisableByStats = false
     @State private var confirmDeleteDuplicates = false
-    @State private var confirmClearAll = false
     @State private var failureStatsText: String?
     
     // 批量操作状态
@@ -114,12 +113,12 @@ struct SourceManageView: View {
                             Divider()
 
                             Button(action: { confirmDisableFailed = true }) {
-                                Label("连通体检并禁用失效项", systemImage: "heart.text.square")
+                                Label("检测并禁用失效项", systemImage: "heart.text.square")
                             }
                             .disabled(viewModel.checkProgress != nil || viewModel.sources.isEmpty)
 
                             Button(action: { viewModel.startCheck(disableFailed: false) }) {
-                                Label("仅检测连通性（不禁用）", systemImage: "waveform.path.ecg")
+                                Label("仅检测（不禁用）", systemImage: "waveform.path.ecg")
                             }
                             .disabled(viewModel.checkProgress != nil || viewModel.sources.isEmpty)
 
@@ -138,7 +137,7 @@ struct SourceManageView: View {
                             Divider()
 
                             Button(action: { confirmDeleteDuplicates = true }) {
-                                Label("删除重复书源（\(viewModel.duplicateGroupCount)组）", systemImage: "doc.on.doc")
+                                Label("删除重复书源", systemImage: "doc.on.doc")
                             }
                             .disabled(viewModel.duplicateGroupCount == 0)
 
@@ -149,11 +148,6 @@ struct SourceManageView: View {
                             Button(action: { viewModel.resetCheckMarks() }) {
                                 Label("重置检测标记", systemImage: "tag.slash")
                             }
-
-                            Button(role: .destructive, action: { confirmClearAll = true }) {
-                                Label("清空全部本地书源", systemImage: "trash")
-                            }
-                            .disabled(viewModel.sources.isEmpty)
                         } label: {
                             Image(systemName: "ellipsis")
                         }
@@ -199,7 +193,7 @@ struct SourceManageView: View {
             } message: {
                 Text(viewModel.errorMessage ?? "未知错误")
             }
-            .alert("连通体检并禁用失效项？", isPresented: $confirmDisableFailed) {
+            .alert("检测并禁用失效项？", isPresented: $confirmDisableFailed) {
                 Button("开始检测", role: .destructive) {
                     viewModel.startCheck(disableFailed: true)
                 }
@@ -218,12 +212,6 @@ struct SourceManageView: View {
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("同地址重复 \(viewModel.duplicateGroupCount) 组，每组保留一个（启用优先、最近更新优先），其余删除。")
-            }
-            .alert("清空全部本地书源？", isPresented: $confirmClearAll) {
-                Button("清空", role: .destructive) { viewModel.clearAllSources() }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("将删除全部 \(viewModel.sources.count) 个本地书源，此操作不可恢复。建议先导出全部备份。")
             }
             .alert("失败统计", isPresented: Binding(
                 get: { failureStatsText != nil },
