@@ -221,7 +221,7 @@ extension SourceViewModel {
             return (source.bookSourceName, mark)
         }.sorted { $0.1.failCount > $1.1.failCount }
         guard !failed.isEmpty else {
-            return "暂无失败记录。先点「仅检测连通性」或「连通体检」跑一轮检测。"
+            return "暂无失败记录。先点「仅检测（不禁用）」或「检测并禁用失效项」跑一轮检测。"
         }
         let okCount = checkMarks.values.filter { $0.ok }.count
         var lines = ["已检测正常 \(okCount) 个，有失败记录 \(failed.count) 个：", ""]
