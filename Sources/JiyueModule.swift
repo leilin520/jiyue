@@ -14,7 +14,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "1.7.2"
+        version: "1.8.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -72,6 +72,10 @@ public final class JiyueModule: GnoixModule {
 final class JiyueChrome: ObservableObject {
     static let shared = JiyueChrome()
     @Published var readerActive = false
+    /// IPA「我的」二级页面深度：>0 时根顶栏「我的」大字隐藏、
+    /// 页面整体上移，二级页只留自己的导航条。由设置页各
+    /// NavigationLink 目的地 onAppear/onDisappear 计数。
+    @Published var mySubpageDepth = 0
 }
 
 struct JiyueRootView: View {
@@ -84,7 +88,8 @@ struct JiyueRootView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !chrome.readerActive {
+            if !chrome.readerActive
+                && !(selection == 4 && chrome.mySubpageDepth > 0) {
                 topBar
             }
             ZStack {

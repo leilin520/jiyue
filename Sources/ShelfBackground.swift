@@ -248,23 +248,52 @@ struct ReaderBackgroundLayer: View {
 
     var body: some View {
         if layoutStore.config.useBackgroundImage, let image = store.image {
-            let screen = UIScreen.main.bounds.size
-            Color.clear
-                .ignoresSafeArea()
-                .background {
-                    ZStack {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: screen.width, height: screen.height)
-                            .clipped()
-                        (colorScheme == .dark ? Color.black : Color.white)
-                            .opacity(store.veilOpacity)
-                            .frame(width: screen.width, height: screen.height)
-                    }
-                    .frame(width: screen.width, height: screen.height)
+            // GeometryReader 本身 ignoresSafeArea 后拿到的是整屏尺寸，
+            // 图按整屏 frame 顶边对齐铺满。旧版 Color.clear 在安全区内
+            // ignoresSafeArea + background 里放整屏高图，图以安全区中心
+            // 对齐，顶部留 (上安全区-下安全区)/2 的白带没铺满。
+            GeometryReader { geometry in
+                ZStack {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geometry.size.width,
+                               height: geometry.size.height)
+                        .clipped()
+                    (colorScheme == .dark ? Color.black : Color.white)
+                        .opacity(store.veilOpacity)
+                        .frame(width: geometry.size.width,
+                               height: geometry.size.height)
                 }
-                .allowsHitTesting(false)
+                .frame(width: geometry.size.width,
+                       height: geometry.size.height)
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
         }
+    }
+}
+
+/// IPA「我的」二级页面背景：与一级页一样透出背景图片，
+/// List/Form 白底隐藏、卡片半透明、导航条不铺白底。
+/// 插件版保持原样。
+struct JiyueSecondaryBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        #if JIYUE_APP
+        content
+            .scrollContentBackground(.hidden)
+            .listRowBackground(
+                Color(.secondarySystemBackground).opacity(0.55))
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .background { ShelfBackgroundLayer() }
+        #else
+        content
+        #endif
+    }
+}
+
+extension View {
+    func jiyueSecondaryBackground() -> some View {
+        modifier(JiyueSecondaryBackground())
     }
 }

@@ -15,6 +15,8 @@ public class BookSource: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var sourceId: UUID {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常（同 Book）
+            if isDeleted { return UUID(uuidString: "00000000-0000-0000-0000-000000000000")! }
             willAccessValue(forKey: "sourceId")
             defer { didAccessValue(forKey: "sourceId") }
             return primitiveValue(forKey: "sourceId") as? UUID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
@@ -29,6 +31,8 @@ public class BookSource: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var bookSourceUrl: String {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常（同 Book）
+            if isDeleted { return "" }
             willAccessValue(forKey: "bookSourceUrl")
             defer { didAccessValue(forKey: "bookSourceUrl") }
             return primitiveValue(forKey: "bookSourceUrl") as? String ?? ""
@@ -43,6 +47,8 @@ public class BookSource: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var bookSourceName: String {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常（同 Book）
+            if isDeleted { return "" }
             willAccessValue(forKey: "bookSourceName")
             defer { didAccessValue(forKey: "bookSourceName") }
             return primitiveValue(forKey: "bookSourceName") as? String ?? ""

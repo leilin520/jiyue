@@ -370,6 +370,16 @@ struct SourceImportView: View {
     var body: some View {
         NavigationView {
             Form {
+                if let progress = viewModel.importProgress {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ProgressView(value: progress)
+                            Text(viewModel.importStatus ?? "正在导入…")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
                 Section(header: Text("从文件导入")) {
                     Button("选择书源 JSON 文件") { showingFilePicker = true }
                 }
@@ -388,7 +398,7 @@ struct SourceImportView: View {
                     }) {
                         Text("导入")
                     }
-                    .disabled(importURL.isEmpty)
+                    .disabled(importURL.isEmpty || viewModel.importProgress != nil)
                 }
                 
                 Section(header: Text("从文本导入")) {
@@ -397,14 +407,16 @@ struct SourceImportView: View {
                         .font(.system(.caption, design: .monospaced))
                     
                     Button(action: {
-                        let count = viewModel.importFromText(importText)
-                        if count > 0 {
-                            dismiss()
+                        Task {
+                            let count = await viewModel.importFromTextAsync(importText)
+                            if count > 0 {
+                                dismiss()
+                            }
                         }
                     }) {
                         Text("导入")
                     }
-                    .disabled(importText.isEmpty)
+                    .disabled(importText.isEmpty || viewModel.importProgress != nil)
                 }
                 
                 Section {
@@ -414,14 +426,30 @@ struct SourceImportView: View {
                 }
             }
             .fileImporter(isPresented: $showingFilePicker,
-                          allowedContentTypes: [.json, .data, .plainText]) { result in
+                          allowedContentTypes: [.json, .plainText, .text, .data, .item]) { result in
                 guard case .success(let url) = result else { return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url),
-                   let text = String(data: data, encoding: .utf8) {
-                    if viewModel.importFromText(text) > 0 { dismiss() }
+                Task {
+                    // 文件读取+解析+入库全后台：shareBookSource.json
+                    // 这类十几 MB 千源文件旧版主线程同步导入卡死闪退
+                    let data: Data? = await Task.detached(priority: .userInitiated) {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        return try? Data(contentsOf: url)
+                    }.value
+                    guard let data else {
+                        viewModel.errorMessage = "导入失败：文件读取失败"
+                        return
+                    }
+                    if await viewModel.importDataAsync(data) > 0 { dismiss() }
                 }
+            }
+            .alert("导入失败", isPresented: Binding(
+                get: { viewModel.errorMessage != nil },
+                set: { if !$0 { viewModel.errorMessage = nil } }
+            )) {
+                Button("确定", role: .cancel) { viewModel.errorMessage = nil }
+            } message: {
+                Text(viewModel.errorMessage ?? "")
             }
             .navigationTitle("导入书源")
             .toolbar {

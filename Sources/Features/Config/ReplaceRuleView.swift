@@ -75,20 +75,18 @@ class ReplaceRuleViewModel: ObservableObject {
     }
     
     func removeRules(at offsets: IndexSet) {
-        let request: NSFetchRequest<ReplaceRule> = ReplaceRule.fetchRequest()
-        
-        do {
-            let allRules = try context.fetch(request)
-            for index in offsets {
-                if index < allRules.count {
-                    context.delete(allRules[index])
-                }
-            }
-            try CoreDataStack.shared.save()
-            loadRules()
-        } catch {
-            print("删除规则失败: \(error)")
+        // 按 id 删：列表按 priority 降序，旧版 fetch 无排序直接
+        // 用 offset 取对象，顺序对不上会删错规则
+        let targets = offsets.compactMap {
+            rules.indices.contains($0) ? rules[$0] : nil
         }
+        for item in targets {
+            if let rule = findRule(by: item.id) {
+                context.delete(rule)
+            }
+        }
+        try? CoreDataStack.shared.save()
+        loadRules()
     }
     
     func moveRule(from source: IndexSet, to destination: Int) {

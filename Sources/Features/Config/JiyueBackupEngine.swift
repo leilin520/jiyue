@@ -272,6 +272,9 @@ enum JiyueBackupEngine {
         }
         if summary.isEmpty { throw JiyueBackupError.unrecognized }
         try CoreDataStack.shared.save()
+        // 广播书架重查：插件版设置是书架页上的 sheet，导入后
+        // pageActive 不翻转、不广播的话新书要切页/下拉才出现
+        NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
         return summary
     }
 
@@ -323,6 +326,9 @@ enum JiyueBackupEngine {
         }
         if summary.isEmpty { throw JiyueBackupError.unrecognized }
         try CoreDataStack.shared.save()
+        // 广播书架重查：插件版设置是书架页上的 sheet，导入后
+        // pageActive 不翻转、不广播的话新书要切页/下拉才出现
+        NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
         return summary
     }
 

@@ -189,6 +189,31 @@ private struct JiyueMyPageNavModifier: ViewModifier {
     }
 }
 
+
+/// IPA「我的」二级页计数：进入时根顶栏「我的」大字隐藏、页面上移，
+/// 返回恢复；同时二级页背景透出背景图（jiyueSecondaryBackground）。
+private struct JiyueMySubpageModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if JIYUE_APP
+        content
+            .jiyueSecondaryBackground()
+            .onAppear { JiyueChrome.shared.mySubpageDepth += 1 }
+            .onDisappear {
+                JiyueChrome.shared.mySubpageDepth =
+                    max(0, JiyueChrome.shared.mySubpageDepth - 1)
+            }
+        #else
+        content
+        #endif
+    }
+}
+
+extension View {
+    fileprivate func jiyueMySubpage() -> some View {
+        modifier(JiyueMySubpageModifier())
+    }
+}
+
 // MARK: - 设置视图（完善版）
 struct SettingsView: View {
     @ObservedObject private var shelfBackground = ShelfBackgroundStore.shared
@@ -203,18 +228,22 @@ struct SettingsView: View {
                 Section(header: Label("阅读", systemImage: "book")) {
                     NavigationLink("阅读设置") {
                         ReaderSettingsFullView()
+                            .jiyueMySubpage()
                     }
                     
                     NavigationLink("替换规则") {
                         ReplaceRuleView()
+                            .jiyueMySubpage()
                     }
                     
                     NavigationLink("主题") {
                         ThemeSettingsView()
+                            .jiyueMySubpage()
                     }
 
                     NavigationLink("朗读设置") {
                         TTSSettingsView()
+                            .jiyueMySubpage()
                     }
                 }
                 .modifier(JiyueClearRowBackgroundModifier())
@@ -252,18 +281,22 @@ struct SettingsView: View {
                 Section(header: Label("数据", systemImage: "database")) {
                     NavigationLink("数据") {
                         DataSettingsView()
+                            .jiyueMySubpage()
                     }
 
                     NavigationLink("阅读统计") {
                         ReadingStatisticsView()
+                            .jiyueMySubpage()
                     }
 
                     NavigationLink("词典规则") {
                         DictRuleView()
+                            .jiyueMySubpage()
                     }
                     
                     NavigationLink("清理缓存") {
                         CacheCleanView()
+                            .jiyueMySubpage()
                     }
                 }
                 .modifier(JiyueClearRowBackgroundModifier())
@@ -272,14 +305,17 @@ struct SettingsView: View {
                 Section(header: Label("书源", systemImage: "square.grid.2x2")) {
                     NavigationLink("书源管理") {
                         SourceManageView()
+                            .jiyueMySubpage()
                     }
 
                     NavigationLink("书源订阅") {
                         SourceSubscriptionView()
+                            .jiyueMySubpage()
                     }
 
                     NavigationLink("书源调试") {
                         SourceDebugView(viewModel: SourceDebugViewModel(source: nil))
+                            .jiyueMySubpage()
                     }
                 }
                 .modifier(JiyueClearRowBackgroundModifier())
@@ -289,7 +325,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.7.2")
+                        Text("1.8.0")
                             .foregroundColor(.secondary)
                     }
                     
@@ -336,7 +372,7 @@ struct AboutView: View {
                         .font(.title)
                         .fontWeight(.bold)
                     
-                    Text("版本 1.7.2")
+                    Text("版本 1.8.0")
                         .font(.headline)
                         .foregroundColor(.secondary)
                     

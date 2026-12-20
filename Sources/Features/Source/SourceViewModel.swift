@@ -12,6 +12,10 @@ import CoreData
 class SourceViewModel: ObservableObject {
     @Published var sources: [BookSource] = []
     @Published var errorMessage: String?
+    /// 大批量导入进度（0...1，nil=未在导入）：一千多个源解析+入库
+    /// 全在后台分批，主线程只更新进度，不再卡死闪退
+    @Published var importProgress: Double?
+    @Published var importStatus: String?
     
     func loadSources() async {
         do {
@@ -113,6 +117,10 @@ class SourceViewModel: ObservableObject {
     }
     
     func deleteSource(_ source: BookSource) {
+        // 先摘数组再删：delete+save 后对象变 fault，数组里留着它，
+        // 批量删除下一轮扫描读 sourceId 触发 fault 抛异常闪退
+        // （同书架 removeBooks 的先摘后删模式）
+        sources.removeAll { $0.objectID == source.objectID }
         let context = CoreDataStack.shared.viewContext
         context.delete(source)
         do {
@@ -127,9 +135,15 @@ class SourceViewModel: ObservableObject {
     }
     
     func deleteSources(at indexSet: IndexSet) {
+        let targets = indexSet.compactMap {
+            sources.indices.contains($0) ? sources[$0] : nil
+        }
+        // 先摘数组再删，理由同 deleteSource
+        let ids = Set(targets.map { $0.objectID })
+        sources.removeAll { ids.contains($0.objectID) }
         let context = CoreDataStack.shared.viewContext
-        for index in indexSet {
-            context.delete(sources[index])
+        for source in targets {
+            context.delete(source)
         }
         do {
             try CoreDataStack.shared.save()
@@ -172,14 +186,7 @@ class SourceViewModel: ObservableObject {
                 let (d, _) = try await URLSession.shared.dataWithHTTPSFallback(for: URLRequest(url: url))
                 data = d
             }
-            if let json = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                return importFromJSON(json)
-            }
-            if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                return importSingleSource(json)
-            }
-            errorMessage = "导入失败：不支持的 JSON 格式"
-            return 0
+            return await importDataAsync(data)
         } catch {
             errorMessage = "导入失败：\(error.localizedDescription)"
             return 0
@@ -229,6 +236,98 @@ class SourceViewModel: ObservableObject {
         }
     }
     
+    /// 后台分批导入（文件/文本/URL 大批量共用）：JSON 解析在后台，
+    /// 已有源一次查出建索引（旧版逐个 fetch，千源 O(n²) 主线程卡死），
+    /// 每 200 个一批在后台上下文入库保存，进度回主线程显示。
+    func importDataAsync(_ data: Data) async -> Int {
+        guard importProgress == nil else { return 0 }
+        importProgress = 0
+        importStatus = "正在解析书源…"
+        defer {
+            importProgress = nil
+            importStatus = nil
+        }
+        let parsed: [[String: Any]]? = await Task.detached(priority: .userInitiated) {
+            // 去 BOM，容忍文件头杂质
+            var d = data
+            if d.starts(with: [0xEF, 0xBB, 0xBF]) { d = d.dropFirst(3) }
+            if let list = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] {
+                return list
+            }
+            if let one = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                return [one]
+            }
+            return nil
+        }.value
+        guard let list = parsed, !list.isEmpty else {
+            errorMessage = "导入失败：不支持的 JSON 格式"
+            return 0
+        }
+        let total = list.count
+        let context = CoreDataStack.shared.newBackgroundContext()
+        // 已有源索引：url -> 对象（只在 context.perform 内使用）
+        var existingByUrl: [String: BookSource] = [:]
+        await context.perform {
+            let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+            request.propertiesToFetch = ["bookSourceUrl"]
+            if let all = try? context.fetch(request) {
+                for src in all where !src.bookSourceUrl.isEmpty {
+                    existingByUrl[src.bookSourceUrl] = src
+                }
+            }
+        }
+        var imported = 0
+        var done = 0
+        let batchSize = 200
+        while done < total {
+            let chunk = Array(list[done..<min(done + batchSize, total)])
+            let chunkImported: Int = await context.perform {
+                var count = 0
+                for sourceData in chunk {
+                    guard let url = sourceData["bookSourceUrl"] as? String, !url.isEmpty,
+                          let name = sourceData["bookSourceName"] as? String, !name.isEmpty
+                    else { continue }
+                    let source = existingByUrl[url] ?? BookSource.create(in: context)
+                    existingByUrl[url] = source
+                    source.bookSourceUrl = url
+                    source.bookSourceName = name
+                    Self.applySourceData(source, sourceData)
+                    count += 1
+                }
+                try? context.save()
+                context.reset()
+                return count
+            }
+            // context.reset() 后索引里的对象已失效，下一批重新查
+            // 本批涉及的 url，避免拿失效对象写属性
+            if done + batchSize < total {
+                existingByUrl = [:]
+                await context.perform {
+                    let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+                    request.propertiesToFetch = ["bookSourceUrl"]
+                    if let all = try? context.fetch(request) {
+                        for src in all where !src.bookSourceUrl.isEmpty {
+                            existingByUrl[src.bookSourceUrl] = src
+                        }
+                    }
+                }
+            }
+            imported += chunkImported
+            done += chunk.count
+            importProgress = Double(done) / Double(total)
+            importStatus = "正在导入书源 \(done)/\(total)…"
+        }
+        await loadSources()
+        if imported == 0 {
+            errorMessage = "导入失败：书源数据缺少必要字段"
+        }
+        return imported
+    }
+
+    func importFromTextAsync(_ text: String) async -> Int {
+        await importDataAsync(Data(text.utf8))
+    }
+
     private func importFromJSON(_ sources: [[String: Any]]) -> Int {
         let context = CoreDataStack.shared.viewContext
 
@@ -242,7 +341,7 @@ class SourceViewModel: ObservableObject {
             let source = findOrCreateSource(for: sourceData, in: context)
             source.bookSourceUrl = url
             source.bookSourceName = name
-            applySourceData(source, sourceData)
+            Self.applySourceData(source, sourceData)
             importedCount += 1
         }
         
@@ -269,7 +368,7 @@ class SourceViewModel: ObservableObject {
         let source = findOrCreateSource(for: sourceData, in: context)
         source.bookSourceUrl = url
         source.bookSourceName = name
-        applySourceData(source, sourceData)
+        Self.applySourceData(source, sourceData)
 
         do {
             try CoreDataStack.shared.save()
@@ -283,7 +382,7 @@ class SourceViewModel: ObservableObject {
         }
     }
 
-    private func int32Value(_ value: Any?) -> Int32? {
+    private nonisolated static func int32Value(_ value: Any?) -> Int32? {
         switch value {
         case let n as NSNumber:
             return n.int32Value
@@ -296,7 +395,7 @@ class SourceViewModel: ObservableObject {
         }
     }
 
-    private func int64Value(_ value: Any?) -> Int64? {
+    private nonisolated static func int64Value(_ value: Any?) -> Int64? {
         switch value {
         case let n as NSNumber:
             return n.int64Value
@@ -309,7 +408,7 @@ class SourceViewModel: ObservableObject {
         }
     }
 
-    private func boolValue(_ value: Any?) -> Bool? {
+    private nonisolated static func boolValue(_ value: Any?) -> Bool? {
         switch value {
         case let b as Bool:
             return b
@@ -325,7 +424,7 @@ class SourceViewModel: ObservableObject {
         }
     }
 
-    private func jsonDataValue(_ value: Any?) -> Data? {
+    private nonisolated static func jsonDataValue(_ value: Any?) -> Data? {
         guard let value else { return nil }
         guard JSONSerialization.isValidJSONObject(value) else { return nil }
         return try? JSONSerialization.data(withJSONObject: value)
@@ -356,16 +455,16 @@ class SourceViewModel: ObservableObject {
         return try JSONSerialization.data(withJSONObject: jsonObject)
     }
     
-    private func applySourceData(_ source: BookSource, _ data: [String: Any]) {
+    private nonisolated static func applySourceData(_ source: BookSource, _ data: [String: Any]) {
         source.bookSourceGroup = data["bookSourceGroup"] as? String
-        if let v = int32Value(data["bookSourceType"]) { source.bookSourceType = v }
-        if let v = int32Value(data["customOrder"]) { source.customOrder = v }
-        if let v = boolValue(data["enabled"]) { source.enabled = v }
-        if let v = boolValue(data["enabledExplore"]) { source.enabledExplore = v }
-        if let v = boolValue(data["enabledCookieJar"]) { source.enabledCookieJar = v }
-        if let v = int32Value(data["weight"]) { source.weight = v }
-        if let v = int64Value(data["respondTime"]) { source.respondTime = v }
-        if let v = int64Value(data["lastUpdateTime"]) { source.lastUpdateTime = v }
+        if let v = Self.int32Value(data["bookSourceType"]) { source.bookSourceType = v }
+        if let v = Self.int32Value(data["customOrder"]) { source.customOrder = v }
+        if let v = Self.boolValue(data["enabled"]) { source.enabled = v }
+        if let v = Self.boolValue(data["enabledExplore"]) { source.enabledExplore = v }
+        if let v = Self.boolValue(data["enabledCookieJar"]) { source.enabledCookieJar = v }
+        if let v = Self.int32Value(data["weight"]) { source.weight = v }
+        if let v = Self.int64Value(data["respondTime"]) { source.respondTime = v }
+        if let v = Self.int64Value(data["lastUpdateTime"]) { source.lastUpdateTime = v }
 
         source.bookUrlPattern = data["bookUrlPattern"] as? String
         source.concurrentRate = data["concurrentRate"] as? String
@@ -384,12 +483,12 @@ class SourceViewModel: ObservableObject {
         source.exploreUrl = data["exploreUrl"] as? String
         source.exploreScreen = data["exploreScreen"] as? String
 
-        if let v = jsonDataValue(data["ruleSearch"]) { source.ruleSearchData = v }
-        if let v = jsonDataValue(data["ruleExplore"]) { source.ruleExploreData = v }
-        if let v = jsonDataValue(data["ruleBookInfo"]) { source.ruleBookInfoData = v }
-        if let v = jsonDataValue(data["ruleToc"]) { source.ruleTocData = v }
-        if let v = jsonDataValue(data["ruleContent"]) { source.ruleContentData = v }
-        if let v = jsonDataValue(data["ruleReview"]) { source.ruleReviewData = v }
+        if let v = Self.jsonDataValue(data["ruleSearch"]) { source.ruleSearchData = v }
+        if let v = Self.jsonDataValue(data["ruleExplore"]) { source.ruleExploreData = v }
+        if let v = Self.jsonDataValue(data["ruleBookInfo"]) { source.ruleBookInfoData = v }
+        if let v = Self.jsonDataValue(data["ruleToc"]) { source.ruleTocData = v }
+        if let v = Self.jsonDataValue(data["ruleContent"]) { source.ruleContentData = v }
+        if let v = Self.jsonDataValue(data["ruleReview"]) { source.ruleReviewData = v }
     }
     
     func exportAllSources() -> Data? {

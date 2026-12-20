@@ -252,6 +252,28 @@ final class LegadoRssStore: ObservableObject {
         return incoming.count
     }
 
+    /// 后台解析导入（本地文件/粘贴/链接共用）：解析在后台，
+    /// 合并保存回主线程，文件大也不卡界面
+    func importJSONAsync(_ data: Data) async -> Int {
+        let incoming: [LegadoRssSource] = await Task.detached(priority: .userInitiated) {
+            var d = data
+            if d.starts(with: [0xEF, 0xBB, 0xBF]) { d = d.dropFirst(3) }
+            let decoder = JSONDecoder()
+            var list: [LegadoRssSource] = []
+            if let decoded = try? decoder.decode([LegadoRssSource].self, from: d) {
+                list = decoded
+            } else if let one = try? decoder.decode(LegadoRssSource.self, from: d) {
+                list = [one]
+            }
+            return list.filter { !$0.sourceUrl.isEmpty }
+        }.value
+        guard !incoming.isEmpty else { return 0 }
+        let incomingIds = Set(incoming.map { $0.id })
+        sources = incoming + sources.filter { !incomingIds.contains($0.id) }
+        save()
+        return incoming.count
+    }
+
     func remove(_ source: LegadoRssSource) {
         sources.removeAll { $0.id == source.id }
         save()
@@ -459,7 +481,10 @@ enum LegadoRssRule {
            let json = String(data: data, encoding: .utf8) {
             ctx.evaluateScript("var $ = \(json);")
         }
-        let value = ctx.evaluateScript(js)
+        // 与主引擎一致：let/const 注入名降 var + 顶层 return 包函数重试
+        // （旧版裸跑，订阅规则带顶层 return/let result 整段 SyntaxError）
+        let value = RuleEngine.evaluateRuleScript(
+            RuleEngine.sanitizeJSDeclarations(js), in: ctx)
         if let value, !value.isUndefined, !value.isNull {
             return value.toString() ?? ""
         }
@@ -971,10 +996,20 @@ struct RssImportView: View {
     @State private var linkText = ""
     @State private var pasteText = ""
     @State private var busy = false
+    @State private var importFailed = false
 
     var body: some View {
         NavigationStack {
             Form {
+                if busy {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在导入订阅源…")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                }
                 Section("文件导入") {
                     Button("选择订阅源 JSON 文件") { showingFilePicker = true }
                     Text("支持安卓阅读导出的 shareRssSource.json")
@@ -993,12 +1028,26 @@ struct RssImportView: View {
                         .frame(minHeight: 140)
                         .font(.system(.caption, design: .monospaced))
                     Button("从粘贴内容导入") {
-                        let count = LegadoRssStore.shared.importJSON(Data(pasteText.utf8))
-                        onDone(count)
-                        dismiss()
+                        busy = true
+                        Task {
+                            let count = await LegadoRssStore.shared
+                                .importJSONAsync(Data(pasteText.utf8))
+                            busy = false
+                            if count > 0 {
+                                onDone(count)
+                                dismiss()
+                            } else {
+                                importFailed = true
+                            }
+                        }
                     }
-                    .disabled(pasteText.isEmpty)
+                    .disabled(pasteText.isEmpty || busy)
                 }
+            }
+            .alert("导入失败", isPresented: $importFailed) {
+                Button("确定", role: .cancel) {}
+            } message: {
+                Text("没解析出订阅源，请确认是 shareRssSource.json 格式")
             }
             .navigationTitle("导入订阅源")
             .navigationBarTitleDisplayMode(.inline)
@@ -1008,16 +1057,27 @@ struct RssImportView: View {
                 }
             }
             .fileImporter(isPresented: $showingFilePicker,
-                          allowedContentTypes: [.json, .data, .plainText]) { result in
+                          allowedContentTypes: [.json, .plainText, .text, .data, .item]) { result in
                 guard case .success(let url) = result else { return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
-                    onDone(LegadoRssStore.shared.importJSON(data))
-                } else {
-                    onDone(0)
+                busy = true
+                Task {
+                    let data: Data? = await Task.detached(priority: .userInitiated) {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        return try? Data(contentsOf: url)
+                    }.value
+                    var count = 0
+                    if let data {
+                        count = await LegadoRssStore.shared.importJSONAsync(data)
+                    }
+                    busy = false
+                    if count > 0 {
+                        onDone(count)
+                        dismiss()
+                    } else {
+                        importFailed = true
+                    }
                 }
-                dismiss()
             }
         }
     }
