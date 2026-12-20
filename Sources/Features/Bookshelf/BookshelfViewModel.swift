@@ -173,6 +173,13 @@ final class BookshelfViewModel: ObservableObject {
             } ?? shelfOnly
             counts[filter] = (try? context.count(for: request)) ?? 0
         }
+        #if JIYUE_APP
+        // IPA 合并书架：漫画只在「全部」类显示（mangaShelfBooks），
+        // 计数只加到 .all，其余四类仍是小说口径（真混排不做）。
+        // shelf 在 MangaTabAppState init 同步从 shelf.json 载入，
+        // 冷启动首帧即准；切回书架 pageActive forceReload 会重数。
+        counts[.all, default: 0] += MangaTabAppState.shared.shelf.count
+        #endif
         if counts != filterCounts {
             filterCounts = counts
         }

@@ -526,14 +526,10 @@ struct BookshelfView: View {
                     .buttonStyle(.plain)
                 }
 
-                #if JIYUE_APP
-                ForEach(mangaShelfBooks) { book in
-                    Button { if !organizing { readingManga = book } } label: {
-                        mangaGridItem(book)
-                    }
-                    .buttonStyle(.plain)
-                }
-                #endif
+                // 分页哨兵放在漫画块之前：哨兵在漫画之后的话，
+                // 小说超过一页时要滚过全部漫画才触发 loadMore，
+                // 第二页小说实际看不到。哨兵触发后新页小说插入
+                // 哨兵之前（漫画块仍在最后，真混排不做）。
                 if viewModel.isLoading {
                     ProgressView()
                         .padding()
@@ -544,6 +540,14 @@ struct BookshelfView: View {
                             Task { await viewModel.loadMoreBooks() }
                         }
                 }
+                #if JIYUE_APP
+                ForEach(mangaShelfBooks) { book in
+                    Button { if !organizing { readingManga = book } } label: {
+                        mangaGridItem(book)
+                    }
+                    .buttonStyle(.plain)
+                }
+                #endif
             }
             .padding(.horizontal, 14)
             .padding(.top, 6)
@@ -581,6 +585,17 @@ struct BookshelfView: View {
                 viewModel.removeBooks(targets)
                 Task { await viewModel.forceReload() }
             }
+            // 列表模式同样分页加载（旧版只有书格有哨兵，列表
+            // 超过一页 50 本永远看不到后面的）；哨兵同书格放在
+            // 漫画块之前，理由见 bookGridView
+            if viewModel.hasMore && !viewModel.books.isEmpty {
+                Color.clear
+                    .frame(height: 1)
+                    .listRowBackground(Color.clear)
+                    .onAppear {
+                        Task { await viewModel.loadMoreBooks() }
+                    }
+            }
             #if JIYUE_APP
             ForEach(mangaShelfBooks) { book in
                 Button { if !organizing { readingManga = book } } label: {
@@ -590,16 +605,6 @@ struct BookshelfView: View {
                 .listRowBackground(Color.clear)
             }
             #endif
-            // 列表模式同样分页加载（旧版只有书格有哨兵，列表
-            // 超过一页 50 本永远看不到后面的）
-            if viewModel.hasMore && !viewModel.books.isEmpty {
-                Color.clear
-                    .frame(height: 1)
-                    .listRowBackground(Color.clear)
-                    .onAppear {
-                        Task { await viewModel.loadMoreBooks() }
-                    }
-            }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)

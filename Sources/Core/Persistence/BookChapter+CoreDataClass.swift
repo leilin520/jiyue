@@ -121,17 +121,20 @@ extension BookChapter {
         return generated
     }
 
-    var displayTitle: String { title }
-    
+    var displayTitle: String { isDeleted ? "" : title }
+
     var isPurchased: Bool {
+        if isDeleted { return false }
         return !isVIP || !isPay
     }
-    
+
     var displayIndex: String {
+        if isDeleted { return "0" }
         return "\(index + 1)"
     }
-    
+
     var cacheKey: String {
+        if isDeleted { return "" }
         return "\(safeChapterId.uuidString)_\(index)"
     }
 }

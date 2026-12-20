@@ -1023,6 +1023,9 @@ class BookDetailViewModel: ObservableObject {
     func deleteBook(_ book: Book) {
         context.delete(book)
         try? CoreDataStack.shared.save()
+        // 广播书架重查：不发的话书架数组仍持有已删 Book，
+        // 返回书架渲染时裸读已删对象（崩溃级）且删掉的书不消失
+        NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
     }
 }
 

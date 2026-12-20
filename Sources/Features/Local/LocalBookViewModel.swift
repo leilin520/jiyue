@@ -20,14 +20,17 @@ class LocalBookViewModel: ObservableObject {
     // MARK: - 导入本地书籍
     func importBook(url: URL) async throws -> Book {
         isImporting = true
-        
+        // 先建的 Book 要在 catch 里能拿到清理，故提到 do 外
+        var importedBook: Book?
+
         do {
             let context = CoreDataStack.shared.viewContext
-            
+
             let fileName = url.lastPathComponent
             let fileExtension = url.pathExtension.lowercased()
             
             let book = Book.create(in: context)
+            importedBook = book
             book.name = fileName.replacingOccurrences(of: ".\(fileExtension)", with: "")
             book.author = "未知"
             book.type = fileExtension == "epub" ? 1 : 0
@@ -62,6 +65,15 @@ class LocalBookViewModel: ObservableObject {
             
             return book
         } catch {
+            // 清理幽灵书：Book 已 insert 进 viewContext，解析/保存失败
+            // 不删的话 pending 对象会被书架 fetch 查到（无章节的空书），
+            // 下次任意 save 还会把它落盘。chapters/bookmarks 关系
+            // deletionRule=Cascade（模型 contents 已确认），章节随书删。
+            // 只 delete 不 save：未落盘对象删除即出上下文；save 失败
+            // 场景再 save 可能把其它 pending 改动一并落盘。
+            if let importedBook, !importedBook.isDeleted {
+                CoreDataStack.shared.viewContext.delete(importedBook)
+            }
             isImporting = false
             errorMessage = "导入失败：\(error.localizedDescription)"
             print("❌ 导入失败: \(error)")

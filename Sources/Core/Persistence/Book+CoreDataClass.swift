@@ -15,6 +15,8 @@ public class Book: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var bookId: UUID {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常
+            if isDeleted { return UUID(uuidString: "00000000-0000-0000-0000-000000000000")! }
             willAccessValue(forKey: "bookId")
             defer { didAccessValue(forKey: "bookId") }
             return primitiveValue(forKey: "bookId") as? UUID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
@@ -29,6 +31,8 @@ public class Book: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var name: String {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常
+            if isDeleted { return "" }
             willAccessValue(forKey: "name")
             defer { didAccessValue(forKey: "name") }
             return primitiveValue(forKey: "name") as? String ?? ""
@@ -43,6 +47,8 @@ public class Book: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var author: String {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常
+            if isDeleted { return "" }
             willAccessValue(forKey: "author")
             defer { didAccessValue(forKey: "author") }
             return primitiveValue(forKey: "author") as? String ?? ""
@@ -62,6 +68,8 @@ public class Book: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var bookUrl: String {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常
+            if isDeleted { return "" }
             willAccessValue(forKey: "bookUrl")
             defer { didAccessValue(forKey: "bookUrl") }
             return primitiveValue(forKey: "bookUrl") as? String ?? ""
@@ -76,6 +84,8 @@ public class Book: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var tocUrl: String {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常
+            if isDeleted { return "" }
             willAccessValue(forKey: "tocUrl")
             defer { didAccessValue(forKey: "tocUrl") }
             return primitiveValue(forKey: "tocUrl") as? String ?? ""
@@ -90,6 +100,8 @@ public class Book: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var origin: String {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常
+            if isDeleted { return "" }
             willAccessValue(forKey: "origin")
             defer { didAccessValue(forKey: "origin") }
             return primitiveValue(forKey: "origin") as? String ?? ""
@@ -104,6 +116,8 @@ public class Book: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var originName: String {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常
+            if isDeleted { return "" }
             willAccessValue(forKey: "originName")
             defer { didAccessValue(forKey: "originName") }
             return primitiveValue(forKey: "originName") as? String ?? ""
@@ -116,7 +130,21 @@ public class Book: NSManagedObject {
     }
     
     // MARK: - 最新章节
-    @NSManaged public var latestChapterTitle: String?
+    /// 安全访问：已删对象返回 nil，非可选/可选 @NSManaged 裸读
+    /// 在删后保存的 fault 上可能抛异常（书架/详情渲染已删书时）
+    public var latestChapterTitle: String? {
+        get {
+            if isDeleted { return nil }
+            willAccessValue(forKey: "latestChapterTitle")
+            defer { didAccessValue(forKey: "latestChapterTitle") }
+            return primitiveValue(forKey: "latestChapterTitle") as? String
+        }
+        set {
+            willChangeValue(forKey: "latestChapterTitle")
+            setPrimitiveValue(newValue, forKey: "latestChapterTitle")
+            didChangeValue(forKey: "latestChapterTitle")
+        }
+    }
     @NSManaged public var latestChapterTime: Int64
     @NSManaged public var lastCheckTime: Int64
     @NSManaged public var lastCheckCount: Int32
@@ -164,6 +192,8 @@ public class Book: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var createdAt: Date {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常
+            if isDeleted { return Date(timeIntervalSince1970: 0) }
             willAccessValue(forKey: "createdAt")
             defer { didAccessValue(forKey: "createdAt") }
             return primitiveValue(forKey: "createdAt") as? Date ?? Date(timeIntervalSince1970: 0)
@@ -178,6 +208,8 @@ public class Book: NSManagedObject {
     /// 非可选 @NSManaged 裸读会 signal 5 陷阱
     public var updatedAt: Date {
         get {
+            // 已删对象先短路：willAccessValue 触发 fault 可能抛 ObjC 异常
+            if isDeleted { return Date(timeIntervalSince1970: 0) }
             willAccessValue(forKey: "updatedAt")
             defer { didAccessValue(forKey: "updatedAt") }
             return primitiveValue(forKey: "updatedAt") as? Date ?? Date(timeIntervalSince1970: 0)
@@ -210,39 +242,49 @@ extension Book {
 
 // MARK: - 计算属性
 extension Book {
-    var displayName: String { name }
-    
-    var displayAuthor: String { author }
-    
+    // 计算属性一律先查 isDeleted：底层读的是非可选 @NSManaged
+    // 数值/可选字符串，删后保存的 fault 裸读会 signal 5/抛异常。
+    // 书架数组、详情页在删除广播到达前仍可能渲染已删书。
+    var displayName: String { isDeleted ? "" : name }
+
+    var displayAuthor: String { isDeleted ? "" : author }
+
     var displayCoverUrl: String? {
-        customCoverUrl ?? coverUrl
+        if isDeleted { return nil }
+        return customCoverUrl ?? coverUrl
     }
-    
+
     var displayIntro: String? {
-        customIntro ?? intro
+        if isDeleted { return nil }
+        return customIntro ?? intro
     }
-    
-    var lastReadDate: Date { Date(timeIntervalSince1970: TimeInterval(durChapterTime)) }
-    
+
+    var lastReadDate: Date {
+        if isDeleted { return Date(timeIntervalSince1970: 0) }
+        return Date(timeIntervalSince1970: TimeInterval(durChapterTime))
+    }
+
     var readProgress: Double {
-        guard totalChapterNum > 0 else { return 0 }
+        guard !isDeleted, totalChapterNum > 0 else { return 0 }
         return Double(durChapterIndex) / Double(totalChapterNum)
     }
-    
+
     var isLocal: Bool {
-        origin == "local"
+        !isDeleted && origin == "local"
     }
-    
+
     var unreadChapterNum: Int {
-        max(0, Int(totalChapterNum) - Int(durChapterIndex) - 1)
+        guard !isDeleted else { return 0 }
+        return max(0, Int(totalChapterNum) - Int(durChapterIndex) - 1)
     }
-    
+
     var lastChapterIndex: Int {
-        max(0, Int(totalChapterNum) - 1)
+        guard !isDeleted else { return 0 }
+        return max(0, Int(totalChapterNum) - 1)
     }
-    
+
     var realAuthor: String {
-        author.trimmingCharacters(in: .whitespaces)
+        isDeleted ? "" : author.trimmingCharacters(in: .whitespaces)
     }
 }
 
@@ -250,6 +292,7 @@ extension Book {
 extension Book {
     var readConfigObj: ReadConfig {
         get {
+            if isDeleted { return ReadConfig() }
             if let data = readConfigData,
                let config = try? JSONDecoder().decode(ReadConfig.self, from: data) {
                 return config
@@ -257,6 +300,7 @@ extension Book {
             return ReadConfig()
         }
         set {
+            guard !isDeleted else { return }
             readConfigData = try? JSONEncoder().encode(newValue)
         }
     }

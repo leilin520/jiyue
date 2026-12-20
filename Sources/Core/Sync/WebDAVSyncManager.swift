@@ -543,6 +543,10 @@ class WebDAVSyncManager: ObservableObject {
             context.rollback()
             throw error
         }
+        // 全删+重建后广播书架重查：书架数组里全是已删的旧 Book，
+        // 不重查会渲染已删对象。必须在 save 成功后发——clearAllData
+        // 后立刻发的话 fetch 看到的是未落盘的删除（空书架）且无第二次广播
+        NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
     }
 
     private func clearAllData() {

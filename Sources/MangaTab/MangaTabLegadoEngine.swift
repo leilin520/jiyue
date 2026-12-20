@@ -136,7 +136,8 @@ final class MangaTabLegadoContext {
         js.evaluateScript("var org = { jsoup: { Jsoup: __jsoup } }; var Packages = org;")
         js.exception = nil
         if !source.jsLib.isEmpty {
-            js.evaluateScript(source.jsLib)
+            // 与主引擎一致：let/const 注入名降 var + 顶层 return 包函数重试
+            _ = evaluateLegadoScript(source.jsLib)
             js.exception = nil
         }
         // header 可能是 <js> 脚本（要用到 java.getCookie），等垫片就绪后再求值，
@@ -168,13 +169,50 @@ final class MangaTabLegadoContext {
         js.setObject(baseURL, forKeyedSubscript: "baseUrl" as NSString)
         js.setObject(key, forKeyedSubscript: "key" as NSString)
         js.setObject(page, forKeyedSubscript: "page" as NSString)
-        let value = js.evaluateScript(code)
+        let value = evaluateLegadoScript(code)
         if let exception = js.exception {
             lastJSError = MangaTabJSRunner.describeJSError(exception)
             js.exception = nil
             return nil
         }
         return value
+    }
+
+    /// 执行 Legado 脚本/jsLib，与主引擎 RuleEngine 行为一致
+    /// （evaluateRuleScript + sanitizeJSDeclarations 移植）：
+    /// - 注入名的 let/const 降 var：脚本/jsLib 里 `let result`、
+    ///   `const baseUrl` 与注入的全局同名时 JSC 直接 SyntaxError
+    ///   整段不执行，Rhino 本就允许重声明。名单 = 主引擎七名 +
+    ///   本引擎多注入的 key/page（src 在 header 求值时注入）。
+    /// - 顶层 return：安卓 Rhino 允许，JSC SyntaxError。先按
+    ///   原样执行（保留末表达式完成值语义）；仅当因顶层 return
+    ///   语法错误失败时（此时一句未执行、无副作用）包函数重试。
+    /// 不直调 RuleEngine.evaluateRuleScript：它会给 context 装
+    /// exceptionHandler，与本引擎靠 js.exception 记 lastJSError
+    /// 的路径冲突，故本地移植、保留 js.exception 语义。
+    /// 注意 jsLib 包函数重试时函数内 function/var/let 声明不
+    /// 泄漏到全局——顶层 return 的 jsLib 原本整段不执行，重试
+    /// 至少能跑全局赋值/java.* 副作用，不比原来差。
+    private func evaluateLegadoScript(_ code: String) -> JSValue? {
+        let sanitized = Self.sanitizeJSDeclarations(code)
+        var value = js.evaluateScript(sanitized)
+        if let exception = js.exception,
+           MangaTabJSRunner.describeJSError(exception)
+               .contains("Return statements are only valid") {
+            js.exception = nil
+            value = js.evaluateScript(
+                "(function(){\n" + sanitized + "\n})()")
+        }
+        return value
+    }
+
+    private static func sanitizeJSDeclarations(_ js: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\b(?:let|const)\s+(result|src|baseUrl|source|java|cookie|cache|key|page)\b"#)
+        else { return js }
+        return regex.stringByReplacingMatches(
+            in: js, range: NSRange(js.startIndex..., in: js),
+            withTemplate: "var $1")
     }
 }
 

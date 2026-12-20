@@ -7,8 +7,8 @@
 
 import Foundation
 import UIKit
-#if canImport(ZIPFoundation)
-#endif
+// ZIP 解压用已并入本体的 VendorZIPFoundation（同模块，无需 import，
+// 也没有 ZIPFoundation 模块可 canImport——旧守卫恒假，EPUB 永远解压失败）
 
 /// EPUB 解析器
 class EPUBParser {
@@ -92,15 +92,14 @@ class EPUBParser {
     
     // MARK: - 解压文件
     private static func unzipFile(at sourceURL: URL, to destinationURL: URL) throws {
-        #if canImport(ZIPFoundation)
         do {
+            // vendored 签名 unzipItem(at:to:skipCRC32:allowUncontainedSymlinks:
+            // progress:pathEncoding:)，to 之后全有默认值；deprecated 重载
+            // 要求 preferredEncoding 无默认值，两参调用无歧义
             try FileManager.default.unzipItem(at: sourceURL, to: destinationURL)
         } catch {
             throw EPUBError.parseFailed("解压失败：\(error.localizedDescription)")
         }
-        #else
-        throw EPUBError.parseFailed("缺少 ZIPFoundation 依赖，无法解压 EPUB")
-        #endif
     }
     
     // MARK: - 解析 container.xml
