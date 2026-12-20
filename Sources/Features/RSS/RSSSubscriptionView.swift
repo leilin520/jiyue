@@ -479,6 +479,16 @@ enum LegadoRssRule {
         return current
     }
 
+    private static func elementMatches(_ el: Element, css: String) -> Bool {
+        if let parent = el.parent(), let found = try? parent.select(css) {
+            return found.array().contains { $0 === el }
+        }
+        let c = css.trimmingCharacters(in: .whitespaces)
+        if c.hasPrefix(".") { return el.hasClass(String(c.dropFirst())) }
+        if c.hasPrefix("#") { return el.id() == String(c.dropFirst()) }
+        return el.tagName().lowercased() == c.lowercased()
+    }
+
     private static func jsonValue(_ rule: String, element: Any?) -> String {
         var path = rule
         if path.hasPrefix("$.") { path = String(path.dropFirst(2)) }
@@ -1587,15 +1597,6 @@ struct RssArticleContentView: View {
         }
     }
 
-    private static func elementMatches(_ el: Element, css: String) -> Bool {
-        if let parent = el.parent(), let found = try? parent.select(css) {
-            return found.array().contains { $0 === el }
-        }
-        let c = css.trimmingCharacters(in: .whitespaces)
-        if c.hasPrefix(".") { return el.hasClass(String(c.dropFirst())) }
-        if c.hasPrefix("#") { return el.id() == String(c.dropFirst()) }
-        return el.tagName().lowercased() == c.lowercased()
-    }
     private enum Block {
         case text(String), image(String), video(String), embed(String)
     }
