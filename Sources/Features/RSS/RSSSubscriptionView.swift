@@ -467,7 +467,7 @@ enum LegadoRssRule {
             }
             let selected = (try? base.select(toCSS(css)))?.array() ?? []
             if selected.isEmpty {
-                if base === element, (try? base.`is`(toCSS(css))) == true {
+                if base === element, Self.elementMatches(base, css: toCSS(css)) {
                     current = base
                     continue
                 }
@@ -1587,6 +1587,15 @@ struct RssArticleContentView: View {
         }
     }
 
+    private static func elementMatches(_ el: Element, css: String) -> Bool {
+        if let parent = el.parent(), let found = try? parent.select(css) {
+            return found.array().contains { $0 === el }
+        }
+        let c = css.trimmingCharacters(in: .whitespaces)
+        if c.hasPrefix(".") { return el.hasClass(String(c.dropFirst())) }
+        if c.hasPrefix("#") { return el.id() == String(c.dropFirst()) }
+        return el.tagName().lowercased() == c.lowercased()
+    }
     private enum Block {
         case text(String), image(String), video(String), embed(String)
     }
@@ -1597,7 +1606,7 @@ struct RssArticleContentView: View {
         var html = contentHTML
         for tag in ["script", "style"] {
             html = html.replacingOccurrences(
-                of: "(?is)<\(tag)\b[^>]*>.*?</\(tag)>", with: "",
+                of: "(?is)<\(tag)\\b[^>]*>.*?</\(tag)>", with: "",
                 options: .regularExpression)
         }
         // 抽图片/视频/iframe/媒体链接，其余去标签成段落。
