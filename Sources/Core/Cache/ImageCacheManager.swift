@@ -174,3 +174,33 @@ extension String {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 }
+
+/// AsyncImage 的替代：AsyncImage 内部裸 URLSession，http 图在宿主
+/// 容器被 ATS 拦且无重试（RSS 图标/文章图、音频封面等）。这里走
+/// dataWithHTTPSFallback。content(image, finished)：finished=false
+/// 加载中，true 且 image=nil 为失败。
+struct FallbackRemoteImage<Content: View>: View {
+    let url: URL?
+    @ViewBuilder let content: (Image?, Bool) -> Content
+    @State private var image: UIImage?
+    @State private var finished = false
+
+    init(url: URL?, @ViewBuilder content: @escaping (Image?, Bool) -> Content) {
+        self.url = url
+        self.content = content
+    }
+
+    var body: some View {
+        content(image.map { Image(uiImage: $0) }, finished)
+            .task(id: url) {
+                image = nil
+                finished = false
+                guard let url else { finished = true; return }
+                if let (data, _) = try? await URLSession.shared
+                    .dataWithHTTPSFallback(for: URLRequest(url: url)) {
+                    image = UIImage(data: data)
+                }
+                finished = true
+            }
+    }
+}

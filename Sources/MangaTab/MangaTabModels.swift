@@ -700,7 +700,17 @@ final class MangaTabAppState: ObservableObject {
             if totalChapters > 0 { book.totalChapters = totalChapters }
             book.hasUpdate = false
             if !item.coverHeaders.isEmpty { book.coverHeaders = item.coverHeaders }
-            updateShelf(book)
+            // 按阅读时间排最前：漫画页书架与主书架漫画区块都按
+            // shelf 数组顺序显示，读过的移首位（已在首位不移，
+            // 每翻页都调这里，避免无谓数组变更触发整表刷新）
+            if let i = shelf.firstIndex(where: { $0.id == book.id }) {
+                if i == 0 {
+                    shelf[0] = book
+                } else {
+                    shelf.remove(at: i)
+                    shelf.insert(book, at: 0)
+                }
+            }
         }
         saveAll()
     }

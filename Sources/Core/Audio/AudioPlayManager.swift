@@ -31,6 +31,7 @@ class AudioPlayManager: ObservableObject {
     
     private var player: AVPlayer?
     private var timeObserver: Any?
+    private var statusObserver: NSKeyValueObservation?
     private var ruleEngine = RuleEngine()
     
     // MARK: - 初始化
@@ -141,8 +142,10 @@ class AudioPlayManager: ObservableObject {
             let audioURL = try await getAudioURL(for: chapter)
             
             // 创建播放器
+            removeTimeObserver()
             let playerItem = AVPlayerItem(url: audioURL)
             player = AVPlayer(playerItem: playerItem)
+            observeItemFailure(playerItem, url: audioURL, allowHTTPSUpgrade: true)
             
             // 添加时间观察者
             addTimeObserver()
@@ -280,6 +283,36 @@ class AudioPlayManager: ObservableObject {
     
     // MARK: - 私有方法
     
+    /// AVPlayer 拉 http 音频在宿主容器被 ATS 拦时 item 直接 failed
+    /// （-1022），升级 https 重建一次；其余失败只报错误不重试。
+    private func observeItemFailure(_ item: AVPlayerItem, url: URL,
+                                    allowHTTPSUpgrade: Bool) {
+        statusObserver?.invalidate()
+        statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            let nsError = item.error as NSError?
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if allowHTTPSUpgrade,
+                   nsError?.domain == NSURLErrorDomain,
+                   nsError?.code == NSURLErrorAppTransportSecurityRequiresSecureConnection,
+                   let upgraded = URLRequest(url: url).httpsUpgraded?.url {
+                    let wasPlaying = self.isPlaying
+                    self.removeTimeObserver()
+                    let newItem = AVPlayerItem(url: upgraded)
+                    self.player = AVPlayer(playerItem: newItem)
+                    self.observeItemFailure(newItem, url: upgraded,
+                                            allowHTTPSUpgrade: false)
+                    self.addTimeObserver()
+                    if wasPlaying { self.play() }
+                } else {
+                    self.errorMessage = "音频加载失败：\(item.error?.localizedDescription ?? "未知错误")"
+                    self.isLoading = false
+                }
+            }
+        }
+    }
+
     private func addTimeObserver() {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserver = player?.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in

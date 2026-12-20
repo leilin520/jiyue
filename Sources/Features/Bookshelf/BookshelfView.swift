@@ -29,6 +29,9 @@ struct BookshelfView: View {
     @AppStorage(JiyuePrefs.shelfShowPercent) private var shelfShowPercent: Bool = true
     @AppStorage(JiyuePrefs.shelfSort) private var shelfSort: Int = 0
 
+    /// 阅读中被跳过的广播记账：书架再出现时补一次重查
+    /// （从详情进阅读返回书架不触发 readingBook 变化）
+    @State private var pendingShelfReload = false
     @State private var showingSettings = false
     @State private var showingReadingRecord = false
     @State private var showingBackgroundPicker = false
@@ -48,6 +51,20 @@ struct BookshelfView: View {
     @State private var selectedBookIds: Set<UUID> = []
     @State private var showingDeleteConfirm = false
     @State private var bookGroups: [BookGroup] = []
+
+    /// 阅读 cover 打开中：进度保存每翻页都广播，书架在 cover
+    /// 底下不重查（主线程无谓全量查询+已加载分页被重置），
+    /// 返回时 onChange(readingBook) 恒重查兜底。
+    private var readingCoverPresented: Bool {
+        // readerActive 覆盖从详情/发现进阅读的路径（书架自己的
+        // readingBook 此时为 nil）
+        if JiyueChrome.shared.readerActive { return true }
+        #if JIYUE_APP
+        return readingBook != nil || readingManga != nil
+        #else
+        return readingBook != nil
+        #endif
+    }
 
     private var shelfIsEmpty: Bool {
         #if JIYUE_APP
@@ -108,6 +125,11 @@ struct BookshelfView: View {
             if pageActive && JiyueTopBarState.shared.trailingPage != 0 {
                 JiyueTopBarState.shared.register(page: 0, trailing: AnyView(functionMenu))
             }
+            if pendingShelfReload {
+                pendingShelfReload = false
+                viewModel.refreshFilterCounts()
+                Task { await viewModel.forceReload() }
+            }
         }
         .onChange(of: pageActive) { active in
             // 墓碑解冻：重新注册顶栏菜单；冻结时不做任何事（无网络任务）
@@ -136,8 +158,10 @@ struct BookshelfView: View {
         .onReceive(NotificationCenter.default.publisher(
             for: .jiyueBookshelfChanged)) { _ in
             // 入架/移出广播：当前页立即重查；冻结页等解冻时
-            // onChange(pageActive) 的 forceReload 兜底
-            guard pageActive else { return }
+            // onChange(pageActive) 的 forceReload 兜底；阅读 cover
+            // 打开中跳过（进度广播每翻页一次），返回恒重查兜底
+            if readingCoverPresented { pendingShelfReload = true }
+            guard pageActive, !readingCoverPresented else { return }
             viewModel.refreshFilterCounts()
             Task { await viewModel.forceReload() }
         }

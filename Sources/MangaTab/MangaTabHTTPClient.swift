@@ -77,15 +77,19 @@ enum MangaTabHTTPClient {
         do {
             return try await perform(url: url, method: method, headers: headers,
                                      body: body, defaultUserAgent: defaultUserAgent, timeout: timeout)
-        } catch {
-            // ATS 拦截 http://（如优酷页图 http CDN）时升级 https 重试一次；
-            // 宿主 App 的 ATS 策略插件改不了，这是唯一能救的办法。
-            if url.lowercased().hasPrefix("http://") {
-                let upgraded = "https://" + url.dropFirst("http://".count)
-                return try await perform(url: upgraded, method: method, headers: headers,
-                                         body: body, defaultUserAgent: defaultUserAgent, timeout: timeout)
-            }
-            throw error
+        } catch let error as URLError
+            where error.code == .appTransportSecurityRequiresSecureConnection {
+            // 只对 ATS 拦截（-1022）升级 https 重试一次，与主引擎
+            // dataWithHTTPSFallback 一致。旧版 catch 全部错误：超时/
+            // 取消/POST 已达服务端时也重发一遍（双倍等待、POST 重复
+            // 提交、信号量已超时后台还在重试）。
+            guard url.lowercased().hasPrefix("http://"),
+                  let parsed = sanitizedURL(url),
+                  let upgraded = URLRequest(url: parsed).httpsUpgraded?.url
+            else { throw error }
+            return try await perform(url: upgraded.absoluteString, method: method,
+                                     headers: headers, body: body,
+                                     defaultUserAgent: defaultUserAgent, timeout: timeout)
         }
     }
 

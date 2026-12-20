@@ -133,7 +133,7 @@ class WebDAVClient {
 
     func exists(path: String) async throws -> Bool {
         let request = try makeRequest(path: path, method: "HEAD")
-        let (_, response) = try await session.data(for: request)
+        let (_, response) = try await session.dataWithHTTPSFallback(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw WebDAVError.invalidResponse
         }
@@ -166,7 +166,7 @@ class WebDAVClient {
         request.setValue("0", forHTTPHeaderField: "Depth")
         request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
 
-        let (_, response) = try await session.data(for: request)
+        let (_, response) = try await session.dataWithHTTPSFallback(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw WebDAVError.invalidResponse
         }
@@ -195,7 +195,7 @@ class WebDAVClient {
     }
 
     private func send(_ request: URLRequest, validStatusCodes: Set<Int> = Set(200..<300)) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.dataWithHTTPSFallback(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw WebDAVError.invalidResponse
         }

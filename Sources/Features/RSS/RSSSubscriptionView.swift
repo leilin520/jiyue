@@ -935,8 +935,8 @@ struct RssSourceIcon: View {
     var body: some View {
         Group {
             if let icon = source.sourceIcon, let url = URL(string: icon), !icon.isEmpty {
-                AsyncImage(url: url) { phase in
-                    if let image = phase.image {
+                FallbackRemoteImage(url: url) { image, _ in
+                    if let image {
                         image.resizable().scaledToFill()
                     } else {
                         placeholder
@@ -1116,8 +1116,8 @@ struct RssSourceArticlesView: View {
                         } label: {
                             HStack(spacing: 10) {
                                 if !article.image.isEmpty, let url = URL(string: article.image) {
-                                    AsyncImage(url: url) { phase in
-                                        if let image = phase.image {
+                                    FallbackRemoteImage(url: url) { image, _ in
+                                        if let image {
                                             image.resizable().scaledToFill()
                                         } else {
                                             Color.secondary.opacity(0.1)
@@ -1386,8 +1386,8 @@ struct RssArticleContentView: View {
                             Text(text).font(.body).textSelection(.enabled)
                         case .image(let urlString):
                             if let url = URL(string: urlString) {
-                                AsyncImage(url: url) { phase in
-                                    if let image = phase.image {
+                                FallbackRemoteImage(url: url) { image, _ in
+                                    if let image {
                                         image.resizable().scaledToFit()
                                     } else {
                                         Color.secondary.opacity(0.1)
@@ -1673,6 +1673,7 @@ final class RssWebController: NSObject, ObservableObject {
 
     private weak var webView: WKWebView?
     private var observations: [NSKeyValueObservation] = []
+    private var upgradedFrom: Set<String> = []
 
     init(source: LegadoRssSource) {
         self.source = source
@@ -1738,6 +1739,7 @@ final class RssWebController: NSObject, ObservableObject {
     func stopLoading() { webView?.stopLoading() }
 
     func reload() {
+        upgradedFrom.removeAll()
         if webView?.url == nil, let url = source.browserURL {
             webView?.load(URLRequest(url: url))
         } else {
@@ -1762,18 +1764,28 @@ extension RssWebController: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
                  withError error: Error) {
-        reportLoadError(error)
+        reportLoadError(error, webView: webView)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                  withError error: Error) {
-        reportLoadError(error)
+        reportLoadError(error, webView: webView)
     }
 
-    private func reportLoadError(_ error: Error) {
+    private func reportLoadError(_ error: Error, webView: WKWebView) {
         let nsError = error as NSError
         // -999 是主动取消（后退/刷新打断），不算失败
         guard nsError.code != NSURLErrorCancelled else { return }
+        // singleUrl 源是 http 时宿主 ATS 直接拦，升级 https 重试一次
+        if nsError.domain == NSURLErrorDomain,
+           nsError.code == NSURLErrorAppTransportSecurityRequiresSecureConnection,
+           let failing = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL,
+           !upgradedFrom.contains(failing.absoluteString),
+           let upgraded = URLRequest(url: failing).httpsUpgraded {
+            upgradedFrom.insert(failing.absoluteString)
+            webView.load(upgraded)
+            return
+        }
         noticeText = "加载失败：\(error.localizedDescription)"
     }
 

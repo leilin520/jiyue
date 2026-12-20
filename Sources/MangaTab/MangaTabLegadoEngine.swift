@@ -118,6 +118,7 @@ final class MangaTabLegadoContext {
         self.baseURL = source.url
         self.js = JSContext()!
         java.baseURL = source.url
+        java.sourceKey = source.url
         java.getStringHandler = { [weak self] rule in
             guard let self = self else { return "" }
             return MangaTabLegadoEngine.evalRule(rule, content: self.currentContent, ctx: self).first ?? ""
@@ -497,7 +498,8 @@ enum MangaTabLegadoEngine {
     /// （尾逗号/单引号/name 键/method-body-headers 配置）、
     /// 空 url 标题行过滤（X漫首行 url 为空，旧版保留后自动
     /// 选中报「地址无效」）、&& 分隔、@js 结果递归解析。
-    static func parseExploreUrl(_ exploreUrl: String, ctx: MangaTabLegadoContext) -> [MangaTabExploreCategory] {
+    static func parseExploreUrl(_ exploreUrl: String, ctx: MangaTabLegadoContext,
+                                depth: Int = 0) -> [MangaTabExploreCategory] {
         var text = exploreUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return [] }
         if text.hasPrefix("@js:") || text.hasPrefix("<js>") {
@@ -518,11 +520,29 @@ enum MangaTabLegadoEngine {
                 } else {
                     text = value.toString() ?? ""
                 }
+            } else if let assigned = ctx.js.objectForKeyedSubscript("result"),
+                      !assigned.isUndefined, !assigned.isNull,
+                      !(assigned.isString && (assigned.toString() ?? "").isEmpty) {
+                // 脚本只给 result 赋值不 return（主引擎同此兜底）
+                if assigned.isArray || assigned.isObject {
+                    let json = assigned.context?
+                        .objectForKeyedSubscript("JSON")?
+                        .objectForKeyedSubscript("stringify")?
+                        .call(withArguments: [assigned])
+                    text = json?.toString() ?? ""
+                } else {
+                    text = assigned.toString() ?? ""
+                }
             } else {
                 text = ""
             }
             text = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { return [] }
+            // 求值结果本身又是 @js:/<js> 时递归（主引擎 parse 递归，
+            // 旧版漫画版把 "@js:..." 当分类 URL 直接请求必失败）
+            if depth < 3, text.hasPrefix("@js:") || text.hasPrefix("<js>") {
+                return parseExploreUrl(text, ctx: ctx, depth: depth + 1)
+            }
         }
         if text.hasPrefix("[") {
             if let array = parseExploreJSONArray(text) {

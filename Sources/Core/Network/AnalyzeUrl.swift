@@ -418,6 +418,8 @@ private final class WebViewHTMLFetcher: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
     private var timeoutTask: Task<Void, Never>?
     private var requestedURL: URL?
+    private var originalRequest: URLRequest?
+    private var didHTTPSUpgrade = false
 
     func fetchHTML(request: URLRequest, timeout: TimeInterval) async throws -> (html: String, finalURL: String) {
         if continuation != nil {
@@ -425,6 +427,8 @@ private final class WebViewHTMLFetcher: NSObject, WKNavigationDelegate {
         }
 
         requestedURL = request.url
+        originalRequest = request
+        didHTTPSUpgrade = false
 
         return try await withCheckedThrowingContinuation { cont in
             continuation = cont
@@ -474,14 +478,30 @@ private final class WebViewHTMLFetcher: NSObject, WKNavigationDelegate {
 
     nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         Task { @MainActor in
-            finish(.failure(error))
+            handleFailure(error, webView: webView)
         }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         Task { @MainActor in
-            finish(.failure(error))
+            handleFailure(error, webView: webView)
         }
+    }
+
+    /// webView:true 的源在宿主容器里 http 同样被 ATS 拦（-1022），
+    /// 与 URLSession 路径一致升级 https 重试一次（方法/头/body 保留）。
+    private func handleFailure(_ error: Error, webView: WKWebView) {
+        let nsError = error as NSError
+        if !didHTTPSUpgrade,
+           nsError.domain == NSURLErrorDomain,
+           nsError.code == NSURLErrorAppTransportSecurityRequiresSecureConnection,
+           let upgraded = originalRequest?.httpsUpgraded {
+            didHTTPSUpgrade = true
+            requestedURL = upgraded.url
+            webView.load(upgraded)
+            return
+        }
+        finish(.failure(error))
     }
 
     private func finish(_ result: Result<(html: String, finalURL: String), Error>) {
@@ -494,6 +514,7 @@ private final class WebViewHTMLFetcher: NSObject, WKNavigationDelegate {
         webView?.navigationDelegate = nil
         webView = nil
         requestedURL = nil
+        originalRequest = nil
 
         switch result {
         case .success(let value):

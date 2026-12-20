@@ -35,8 +35,8 @@ struct BookInfoEditView: View {
                 
                 Section("封面") {
                     HStack {
-                        AsyncImage(url: URL(string: viewModel.coverUrl)) { phase in
-                            if let image = phase.image {
+                        FallbackRemoteImage(url: URL(string: viewModel.coverUrl)) { image, _ in
+                            if let image {
                                 image.resizable().aspectRatio(contentMode: .fill)
                             } else {
                                 Color.gray.opacity(0.3)

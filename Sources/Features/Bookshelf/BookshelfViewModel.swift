@@ -41,7 +41,6 @@ final class BookshelfViewModel: ObservableObject {
     private var isFetching = false
     
     private let pageSize = 50
-    private var currentPage = 0
     
     enum ViewMode: Int, CaseIterable {
         case grid = 0
@@ -115,7 +114,7 @@ final class BookshelfViewModel: ObservableObject {
         viewMode = UserDefaults.standard.string(
             forKey: JiyuePrefs.shelfLayout) == "list" ? .list : .grid
         refreshFilterCounts()
-        if let firstPage = try? fetchBooksSync(page: 0, size: pageSize) {
+        if let firstPage = try? fetchBooksSync(offset: 0, size: pageSize) {
             books = firstPage
             hasMore = firstPage.count == pageSize
             hasLoadedOnce = true
@@ -123,23 +122,23 @@ final class BookshelfViewModel: ObservableObject {
         }
     }
 
-    func loadBooks() async {
+    /// keepLoadedCount：广播/返回触发的重查保持已加载本数，
+    /// 不把已下拉加载的几页砍回第一页 50 本（滚动位置随之丢失）。
+    func loadBooks(keepLoadedCount: Bool = false) async {
         guard !isFetching else { return }
         isFetching = true
         defer { isFetching = false }
 
-        isLoading = true
-        currentPage = 0
+        // 已有书时重查不翻 isLoading：书架在阅读 cover 底下或
+        // 广播重查时不闪转圈格子/空状态
+        if books.isEmpty { isLoading = true }
+        let size = keepLoadedCount ? max(pageSize, books.count) : pageSize
 
         refreshFilterCounts()
         do {
-            let firstPage = try fetchBooksSync(page: 0, size: pageSize)
-            print("📚 loadBooks: 获取到 \(firstPage.count) 本书")
-            for book in firstPage.prefix(3) {
-                print("  - \(book.name) (origin: \(book.origin))")
-            }
+            let firstPage = try fetchBooksSync(offset: 0, size: size)
             books = firstPage
-            hasMore = firstPage.count == pageSize
+            hasMore = firstPage.count == size
             hasLoadedOnce = true
         } catch {
             errorMessage = "加载失败：\(error.localizedDescription)"
@@ -150,8 +149,7 @@ final class BookshelfViewModel: ObservableObject {
     }
 
     func forceReload() async {
-        print("🔄 forceReload: 强制刷新书架")
-        await loadBooks()
+        await loadBooks(keepLoadedCount: true)
     }
 
     /// 点选分组行：切类后从第一页按新谓词重查（分页重置）。
@@ -188,8 +186,7 @@ final class BookshelfViewModel: ObservableObject {
         isLoading = true
 
         do {
-            currentPage += 1
-            let nextPage = try fetchBooksSync(page: currentPage, size: pageSize)
+            let nextPage = try fetchBooksSync(offset: books.count, size: pageSize)
             books.append(contentsOf: nextPage)
             hasMore = nextPage.count == pageSize
         } catch {
@@ -201,12 +198,12 @@ final class BookshelfViewModel: ObservableObject {
     
     /// 同步查询（viewContext 本就是主线程上下文，旧版 async 包装没有
     /// 任何挂起点，只是把首载推迟到 .task 造成首帧空状态闪烁）
-    private func fetchBooksSync(page: Int, size: Int) throws -> [Book] {
+    private func fetchBooksSync(offset: Int, size: Int) throws -> [Book] {
         let context = CoreDataStack.shared.viewContext
 
         let request: NSFetchRequest<Book> = Book.fetchRequest()
         request.fetchLimit = size
-        request.fetchOffset = page * size
+        request.fetchOffset = offset
 
         // 仅阅读记录的书不进书架
         var predicates: [NSPredicate] = [

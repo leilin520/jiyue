@@ -36,6 +36,9 @@ class LocalBookViewModel: ObservableObject {
             book.bookUrl = url.path
             book.tocUrl = ""
             book.canUpdate = false
+            // 刚导入按阅读时间排最前（旧版 0，导入成功却沉到
+            // 书架最底、第一页看不见新书）
+            book.durChapterTime = Int64(Date().timeIntervalSince1970)
             
             if fileExtension == "txt" {
                 try await parseTXT(file: url, book: book)

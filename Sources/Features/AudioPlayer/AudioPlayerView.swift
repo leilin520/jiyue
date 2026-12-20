@@ -47,11 +47,13 @@ struct AudioPlayerView: View {
                 Spacer()
                 
                 // 封面图
-                AsyncImage(url: URL(string: book.displayCoverUrl ?? "")) { phase in
-                    switch phase {
-                    case .success(let image): image.resizable().aspectRatio(contentMode: .fill)
-                    case .failure: Image(systemName: "book.fill").font(.system(size: 60)).foregroundColor(.gray)
-                    default: ProgressView()
+                FallbackRemoteImage(url: URL(string: book.displayCoverUrl ?? "")) { image, finished in
+                    if let image {
+                        image.resizable().aspectRatio(contentMode: .fill)
+                    } else if finished {
+                        Image(systemName: "book.fill").font(.system(size: 60)).foregroundColor(.gray)
+                    } else {
+                        ProgressView()
                     }
                 }
                 .frame(width: 200, height: 280)

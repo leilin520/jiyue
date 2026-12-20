@@ -248,6 +248,7 @@ struct WebViewRepresentable: UIViewRepresentable {
     
     class Coordinator: NSObject, WKNavigationDelegate {
         var parent: WebViewRepresentable
+        private var upgradedFrom: Set<String> = []
         
         init(_ parent: WebViewRepresentable) {
             self.parent = parent
@@ -279,6 +280,25 @@ struct WebViewRepresentable: UIViewRepresentable {
         }
         
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            handleFailure(webView, error: error)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            // 旧版没实现此回调：ATS 拦 http 时 isLoading 永远转圈
+            handleFailure(webView, error: error)
+        }
+
+        private func handleFailure(_ webView: WKWebView, error: Error) {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain,
+               nsError.code == NSURLErrorAppTransportSecurityRequiresSecureConnection,
+               let failing = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL,
+               !upgradedFrom.contains(failing.absoluteString),
+               let upgraded = URLRequest(url: failing).httpsUpgraded {
+                upgradedFrom.insert(failing.absoluteString)
+                webView.load(upgraded)
+                return
+            }
             DispatchQueue.main.async {
                 self.parent.viewModel.isLoading = false
             }

@@ -1,1 +1,1 @@
-{"apiVersion":1,"author":"Muse","binaryPath":"Jiyue.framework/Jiyue","details":"己阅：自己的阅读。基于 oilycn/legado-ios（GPL-3.0）二创的 Legado 阅读器插件，书架、发现、订阅、搜索聚合、阅读、听书，兼容安卓阅读备份，书源自行导入。","entryClass":"JiyuePluginEntry","id":"jiyue","name":"己阅","version":"1.7.0"}
+{"apiVersion":1,"author":"Muse","binaryPath":"Jiyue.framework/Jiyue","details":"己阅：自己的阅读。基于 oilycn/legado-ios（GPL-3.0）二创的 Legado 阅读器插件，书架、发现、订阅、搜索聚合、阅读、听书，兼容安卓阅读备份，书源自行导入。","entryClass":"JiyuePluginEntry","id":"jiyue","name":"己阅","version":"1.7.1"}

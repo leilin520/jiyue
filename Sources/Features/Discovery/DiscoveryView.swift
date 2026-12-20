@@ -213,6 +213,39 @@ enum ExploreUrlParser {
           removeCookie: function() {}, setCookie: function() {}
         };
         """)
+        // java.ajax/put/get/t2s/s2t 真实现覆盖空桩（与漫画引擎一致；
+        // 旧版 explore @js 里 java.ajax 恒空、put/get 不存、繁简恒等，
+        // 靠它们拼分类的源发现页直接空）
+        if let java = ctx.objectForKeyedSubscript("java") {
+            let ajaxBlock: @convention(block) (JSValue) -> String = { value in
+                var url = RuleEngine.jsValueString(value)
+                if value.isObject, let dict = value.toDictionary(),
+                   let dictUrl = dict["url"] as? String {
+                    url = dictUrl
+                }
+                return RuleEngine.syncAjax(url: url, baseUrl: snapshot.url,
+                                           sourceHeader: snapshot.header)
+            }
+            java.setObject(ajaxBlock, forKeyedSubscript: "ajax" as NSString)
+            let putBlock: @convention(block) (String, JSValue) -> String = { key, value in
+                let text = RuleEngine.jsValueString(value)
+                RuleEngine.putVariable(sourceUrl: snapshot.url, key: key, value: text)
+                return text
+            }
+            java.setObject(putBlock, forKeyedSubscript: "put" as NSString)
+            let getBlock: @convention(block) (String) -> String = { key in
+                RuleEngine.getVariable(sourceUrl: snapshot.url, key: key)
+            }
+            java.setObject(getBlock, forKeyedSubscript: "get" as NSString)
+            let t2sBlock: @convention(block) (String) -> String = { text in
+                RuleEngine.convertScript(text, traditionalToSimplified: true)
+            }
+            java.setObject(t2sBlock, forKeyedSubscript: "t2s" as NSString)
+            let s2tBlock: @convention(block) (String) -> String = { text in
+                RuleEngine.convertScript(text, traditionalToSimplified: false)
+            }
+            java.setObject(s2tBlock, forKeyedSubscript: "s2t" as NSString)
+        }
         // 书源 jsLib 定义了 exploreUrl 里调用的函数（如 T9_HOST），必须先执行
         if let jsLib = snapshot.jsLib,
            !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

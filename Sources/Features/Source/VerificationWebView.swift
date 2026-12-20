@@ -34,6 +34,8 @@ struct VerificationWebView: UIViewControllerRepresentable {
     
     class Coordinator: NSObject, WKNavigationDelegate {
         let onComplete: () -> Void
+        /// 已升级过的 http 地址（防 https→http 重定向死循环）
+        private var upgradedFrom: Set<String> = []
         
         init(onComplete: @escaping () -> Void) {
             self.onComplete = onComplete
@@ -47,6 +49,19 @@ struct VerificationWebView: UIViewControllerRepresentable {
             decisionHandler(.allow)
         }
         
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            // 宿主容器 ATS 拦 http 登录页时升级 https 重试一次
+            let nsError = error as NSError
+            guard nsError.domain == NSURLErrorDomain,
+                  nsError.code == NSURLErrorAppTransportSecurityRequiresSecureConnection,
+                  let failing = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL,
+                  !upgradedFrom.contains(failing.absoluteString),
+                  let upgraded = URLRequest(url: failing).httpsUpgraded
+            else { return }
+            upgradedFrom.insert(failing.absoluteString)
+            webView.load(upgraded)
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             webView.evaluateJavaScript("document.cookie") { result, error in
                 if let cookieString = result as? String {

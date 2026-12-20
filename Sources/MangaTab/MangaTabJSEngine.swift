@@ -192,7 +192,9 @@ enum MangaTabCryptoUtil {
 @objc protocol MangaTabJavaShimExport: JSExport {
     func ajax(_ url: String) -> String
     func post(_ url: String, _ body: String, _ headers: JSValue) -> String
-    func get(_ url: String, _ headers: JSValue) -> String
+    /// java.get 两义：get(key) 取变量 / get(url, headers) 发请求。
+    /// JSExport 同名重载只会保留一个，必须单入口按第二参分发。
+    func get(_ arg: String, _ headers: JSValue) -> String
     func md5Encode(_ s: String) -> String
     func base64Encode(_ s: String) -> String
     func base64Decode(_ s: String) -> String
@@ -204,8 +206,7 @@ enum MangaTabCryptoUtil {
     func longToast(_ s: String)
     func t2s(_ s: String) -> String
     func s2t(_ s: String) -> String
-    func put(_ key: String, _ value: String) -> String
-    func get(_ key: String) -> String
+    func put(_ key: String, _ value: JSValue) -> String
     func randomUUID() -> String
     func getCookie(_ url: String) -> String
     func setCookie(_ url: String, _ cookie: String)
@@ -247,8 +248,13 @@ final class MangaTabJavaShim: NSObject, MangaTabJavaShimExport {
     func post(_ url: String, _ body: String, _ headers: JSValue) -> String {
         fetch(url, method: "POST", body: body, headers: headerDict(headers))
     }
-    func get(_ url: String, _ headers: JSValue) -> String {
-        fetch(url, method: "GET", body: nil, headers: headerDict(headers))
+    func get(_ arg: String, _ headers: JSValue) -> String {
+        // 第二参缺省（undefined/null）= java.get(key) 取变量；
+        // 带 headers 对象 = java.get(url, headers) 发请求（安卓重载语义）
+        if headers.isUndefined || headers.isNull {
+            return Self.variable(sourceKey: sourceKey, key: arg)
+        }
+        return fetch(arg, method: "GET", body: nil, headers: headerDict(headers))
     }
     func md5Encode(_ s: String) -> String { MangaTabCryptoUtil.md5(s) }
     func base64Encode(_ s: String) -> String { MangaTabCryptoUtil.base64Encode(s) }
@@ -266,15 +272,57 @@ final class MangaTabJavaShim: NSObject, MangaTabJavaShimExport {
     func log(_ s: String) {}
     func toast(_ s: String) {}
     func longToast(_ s: String) {}
-    // 繁简转换暂恒等（与主引擎发现页垫片一致），不让脚本抛错
-    func t2s(_ s: String) -> String { s }
-    func s2t(_ s: String) -> String { s }
-    private var variables: [String: String] = [:]
-    func put(_ key: String, _ value: String) -> String {
-        variables[key] = value
-        return value
+    // 繁简真转换（与主引擎 RuleEngine.convertScript 一致，CFStringTransform）
+    func t2s(_ s: String) -> String { Self.convertScript(s, traditionalToSimplified: true) }
+    func s2t(_ s: String) -> String { Self.convertScript(s, traditionalToSimplified: false) }
+
+    private static func convertScript(_ text: String, traditionalToSimplified: Bool) -> String {
+        let mutable = NSMutableString(string: text)
+        CFStringTransform(mutable, nil,
+                          (traditionalToSimplified ? "Hant-Hans" : "Hans-Hant") as CFString,
+                          false)
+        return mutable as String
     }
-    func get(_ key: String) -> String { variables[key] ?? "" }
+
+    /// java.put/get 变量表：按书源分桶、进程内保留（与主引擎
+    /// variableStore 一致）。旧版挂在单次操作的 shim 实例上，
+    /// 详情/目录 put 的 id 到正文 pages() 新建上下文就丢了。
+    var sourceKey: String = ""
+    private static var variableStore: [String: [String: String]] = [:]
+    private static let variableStoreLock = NSLock()
+
+    private static func variable(sourceKey: String, key: String) -> String {
+        variableStoreLock.lock()
+        defer { variableStoreLock.unlock() }
+        return variableStore[sourceKey]?[key] ?? ""
+    }
+
+    func put(_ key: String, _ value: JSValue) -> String {
+        // value 可能是数字/对象，String 桥接会抛异常（主引擎同注）
+        let text: String
+        if value.isString {
+            text = value.toString() ?? ""
+        } else if value.isNumber || value.isBoolean {
+            text = value.toString() ?? ""
+        } else if value.isObject,
+                  let json = value.context?.objectForKeyedSubscript("JSON")?
+                      .objectForKeyedSubscript("stringify")?
+                      .call(withArguments: [value]),
+                  !json.isUndefined, !json.isNull {
+            text = json.toString() ?? ""
+        } else {
+            text = ""
+        }
+        guard text.count <= 256 * 1024 else { return text }
+        Self.variableStoreLock.lock()
+        if Self.variableStore.count > 512 { Self.variableStore.removeAll() }
+        if (Self.variableStore[sourceKey]?.count ?? 0) > 256 {
+            Self.variableStore[sourceKey] = [:]
+        }
+        Self.variableStore[sourceKey, default: [:]][key] = text
+        Self.variableStoreLock.unlock()
+        return text
+    }
     func randomUUID() -> String { UUID().uuidString }
     func getCookie(_ url: String) -> String {
         MangaTabHTTPClient.cookieHeader(url: MangaTabHTTPClient.absoluteURL(url, base: baseURL))

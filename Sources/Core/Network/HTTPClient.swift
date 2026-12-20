@@ -126,7 +126,7 @@ class HTTPClient {
             throw NetworkError.invalidURL
         }
         
-        let (tempURL, response) = try await session.download(from: url)
+        let (tempURL, response) = try await session.downloadWithHTTPSFallback(for: URLRequest(url: url))
         
         guard let httpResponse = response as? HTTPURLResponse,
               (200..<300).contains(httpResponse.statusCode) else {
@@ -179,6 +179,11 @@ extension URLRequest {
         guard let upgraded = comps.url else { return nil }
         var copy = self
         copy.url = upgraded
+        // 显式 Host 头带 :80 时升级后端口对不上，剥掉让系统按新 URL 生成
+        if let host = copy.value(forHTTPHeaderField: "Host"),
+           host.hasSuffix(":80") {
+            copy.setValue(String(host.dropLast(3)), forHTTPHeaderField: "Host")
+        }
         return copy
     }
 }
@@ -196,6 +201,18 @@ extension URLSession {
             where error.code == .appTransportSecurityRequiresSecureConnection {
             guard let upgraded = request.httpsUpgraded else { throw error }
             return try await data(for: upgraded)
+        }
+    }
+
+    /// download 版，语义同上（httpBody 为 Data 时可重发；本仓无
+    /// httpBodyStream 用法，stream 无法重发故不走此路）。
+    func downloadWithHTTPSFallback(for request: URLRequest) async throws -> (URL, URLResponse) {
+        do {
+            return try await download(for: request)
+        } catch let error as URLError
+            where error.code == .appTransportSecurityRequiresSecureConnection {
+            guard let upgraded = request.httpsUpgraded else { throw error }
+            return try await download(for: upgraded)
         }
     }
 
