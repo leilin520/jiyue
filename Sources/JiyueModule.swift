@@ -14,7 +14,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "1.13.0"
+        version: "1.14.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -62,10 +62,11 @@ public final class JiyueModule: GnoixModule {
 /// 墓碑模式：各页首次访问才构建，之后保活冻结——非当前页不显示、
 /// 不可交互、不刷新、网络任务由各页按 jiyuePageActive 取消/暂停；
 /// 切回解冻，状态与滚动位置保留，不重建。
-/// 顶栏搜索按当前页分流：书架/我的打开全局书籍搜索，发现页打开
-/// 只搜发现源的书籍搜索（范围见 DiscoverySearchScopeStore），
+/// 顶栏搜索按当前页分流：书架/我的打开全局书籍搜索，
 /// 订阅页打开订阅源搜索（见 JiyueTopBarState.rssSearchPresented），
 /// IPA 漫画页打开漫画搜书（mangaSearchPresented）；
+/// 发现页无搜索按钮（lei 要求取消，插件/IPA 均然，只留图册/
+/// 刷新），1.13 的发现搜索范围代码保留但不再从发现页进入；
 /// 右上角按钮由各页注册（JiyueTopBarState，见 MainTabView.swift）：
 /// 书架 ellipsis.circle 菜单、发现刷新、订阅列表/图册切换与导入、
 /// IPA 漫画功能菜单。阅读时隐藏顶栏（IPA 版同时隐藏底栏）。
@@ -96,8 +97,9 @@ struct JiyueRootView: View {
     @ObservedObject private var topBarState = JiyueTopBarState.shared
     @State private var selection = 0
     @State private var showsSearch = false
-    /// 本次打开搜索的范围：发现页点搜索时取发现源范围快照，
-    /// 书架/我的点搜索为 nil（全局搜索，原样不变）
+    /// 本次打开搜索的范围：书架/我的点搜索为 nil（全局搜索，
+    /// 原样不变）；发现页已无搜索按钮，发现源范围快照代码
+    /// 保留备用、不再从发现页进入
     @State private var searchScope: SearchSourceScope?
     /// 已访问过的页才构建；构建后保活冻结，不再销毁重建
     @State private var visitedPages: Set<Int> = [0]
@@ -191,13 +193,29 @@ struct JiyueRootView: View {
                     searchAndTrailing
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        // 发现页无搜索按钮、功能按钮未注册到位的
+                        // 首帧胶囊里可能是空的：空时不画胶囊底，
+                        // 免得右上角闪一个空药丸
+                        .background {
+                            if hasTopBarButtons {
+                                Capsule().fill(.ultraThinMaterial)
+                            }
+                        }
                 }
             }
         }
         .padding(.horizontal, 16)
         .frame(height: 60)
         .padding(.top, 2)
+    }
+
+    /// IPA 顶栏右胶囊里此刻有没有按钮：非发现页恒有搜索；
+    /// 发现页（无搜索）看功能按钮注册到位没有；漫画页恒有
+    /// 功能菜单（且有搜索）
+    private var hasTopBarButtons: Bool {
+        selection != 1
+            || (topBarState.trailingPage == selection
+                && topBarState.trailing != nil)
     }
 
     /// IPA 版顶栏左标题：与底部五栏同名
@@ -287,37 +305,39 @@ struct JiyueRootView: View {
     #endif
 
     /// 顶栏右上角：搜索 + 当前页注册的功能按钮。
-    /// 搜索按当前页分流：订阅页搜订阅源，IPA 漫画页搜漫画，
-    /// 其余（书架/发现/我的）搜书。
+    /// 发现页（1）无搜索按钮（lei 要求取消，插件顶栏与 IPA
+    /// 发现页右上胶囊均然，只留图册/刷新）；其余页搜索保留，
+    /// 按当前页分流：订阅页搜订阅源，IPA 漫画页搜漫画，
+    /// 书架/我的搜书。
     private var searchAndTrailing: some View {
         HStack(spacing: 4) {
-            Button {
-                // 页 3（漫画）仅 IPA 版存在，插件版 selection 永不为 3。
-                // 发现页（1）搜索关联发现源：取发现页发布的源表
-                // 快照（当前选中源优先），只搜发现里有的源；
-                // 书架/我的保持全局搜索。发现页还没发布过范围
-                // （理论上进过发现页就已发布）时给空范围，不
-                // 退化成全局，免得结果里混进发现外的源。
-                switch selection {
-                case 1:
-                    searchScope = DiscoverySearchScopeStore.shared.scope
-                        ?? SearchSourceScope(sourceIds: [],
-                                             prioritySourceId: nil,
-                                             label: "发现")
-                    showsSearch = true
-                case 2: topBarState.rssSearchPresented = true
-                case 3: topBarState.mangaSearchPresented = true
-                default:
-                    searchScope = nil
-                    showsSearch = true
+            if selection != 1 {
+                Button {
+                    // 页 3（漫画）仅 IPA 版存在，插件版 selection 永不为 3。
+                    // 书架/我的保持全局搜索。case 1（发现源范围搜索）
+                    // 保留但已不可达：发现页搜索按钮已取消（见上），
+                    // 范围代码留着免牵连搜索页，日后恢复入口即用。
+                    switch selection {
+                    case 1:
+                        searchScope = DiscoverySearchScopeStore.shared.scope
+                            ?? SearchSourceScope(sourceIds: [],
+                                                 prioritySourceId: nil,
+                                                 label: "发现")
+                        showsSearch = true
+                    case 2: topBarState.rssSearchPresented = true
+                    case 3: topBarState.mangaSearchPresented = true
+                    default:
+                        searchScope = nil
+                        showsSearch = true
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 20, weight: .semibold))
+                        .frame(width: 28, height: 42)
+                        .contentShape(Rectangle())
                 }
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 20, weight: .semibold))
-                    .frame(width: 28, height: 42)
-                    .contentShape(Rectangle())
+                .accessibilityLabel(searchAccessibilityLabel)
             }
-            .accessibilityLabel(searchAccessibilityLabel)
             // 当前页注册的右上角按钮（书架 ellipsis 菜单 / 发现刷新 /
             // 订阅切换与导入 / IPA 漫画功能菜单）；页下标不匹配时不
             // 显示，避免串页。font 环境传进 AnyView，各页图标一并
@@ -442,33 +462,42 @@ private struct JiyuePagesView: View, Equatable {
     }
 
     var body: some View {
-        ZStack {
-            if visitedPages.contains(0) {
-                JiyueTombstonePage(index: 0, active: selection == 0)
+        // GeometryReader 钉死页面区尺寸 = VStack 分给它的剩余
+        // 空间。1.13 回归根因：非当前页 .frame(height: 屏高)
+        // 直接挂在 ZStack 子页上，ZStack 按最大子页定尺寸，
+        // 页面区被撑到整屏高，VStack 总高超屏，顶栏大字和
+        // 底部导航被挤出屏幕上下（发现/订阅/漫画/我的全中，
+        // 切不了页）。现在页面区尺寸由 GeometryReader 决定、
+        // 与子页无关，非当前页固定屏高只在区内溢出被裁，
+        // 不再参与外层布局；顶栏折叠动画逐帧改的也只是
+        // GeometryReader 的高，非当前页仍不重排。
+        GeometryReader { geometry in
+            ZStack {
+                if visitedPages.contains(0) {
+                    JiyueTombstonePage(index: 0, active: selection == 0)
+                }
+                if visitedPages.contains(1) {
+                    JiyueTombstonePage(index: 1, active: selection == 1)
+                }
+                if visitedPages.contains(2) {
+                    JiyueTombstonePage(index: 2, active: selection == 2)
+                }
+                #if JIYUE_APP
+                // IPA 版五栏：3 漫画（MangaTab，阅读+Venera 两类源）/
+                // 4 我的（现有设置页，阅读统计入口在其中）。
+                // 插件版无此两页，顶栏三栏不变。
+                if visitedPages.contains(3) {
+                    JiyueTombstonePage(index: 3, active: selection == 3)
+                }
+                if visitedPages.contains(4) {
+                    JiyueTombstonePage(index: 4, active: selection == 4)
+                }
+                #endif
             }
-            if visitedPages.contains(1) {
-                JiyueTombstonePage(index: 1, active: selection == 1)
-            }
-            if visitedPages.contains(2) {
-                JiyueTombstonePage(index: 2, active: selection == 2)
-            }
-            #if JIYUE_APP
-            // IPA 版五栏：3 漫画（MangaTab，阅读+Venera 两类源）/
-            // 4 我的（现有设置页，阅读统计入口在其中）。
-            // 插件版无此两页，顶栏三栏不变。
-            if visitedPages.contains(3) {
-                JiyueTombstonePage(index: 3, active: selection == 3)
-            }
-            if visitedPages.contains(4) {
-                JiyueTombstonePage(index: 4, active: selection == 4)
-            }
-            #endif
+            .frame(width: geometry.size.width,
+                   height: geometry.size.height)
+            .clipped()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        #if JIYUE_APP
-        // 非当前页固定屏高、比容器高出的部分裁掉（见下）
-        .clipped()
-        #endif
     }
 }
 

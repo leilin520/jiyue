@@ -303,11 +303,12 @@ final class DiscoveryViewModel: ObservableObject {
         sources.first { $0.id == selectedSourceId }
     }
 
-    /// 把发现页当前源表发布为顶栏搜索范围：发现页点搜索只搜
+    /// 把发现页当前源表发布为搜索范围（1.13 发现搜索关联）：
     /// 这里列出的源（已启用 + 有 exploreUrl + 有发现规则、
     /// 当前分类内），当前选中源置首优先搜、聚合代表源也优先
-    /// 它。重列源/换选中源/切分类后都要重新发布，根顶栏点
-    /// 搜索时取快照（见 DiscoverySearchScopeStore）。
+    /// 它。发现页搜索按钮已按 lei 要求取消、不再从发现页进入，
+    /// 发布代码保留免牵连搜索页，日后恢复入口即用
+    /// （见 DiscoverySearchScopeStore）。
     private func publishSearchScope() {
         var ids = sources.map(\.id)
         if let selectedSourceId,
@@ -887,8 +888,9 @@ struct DiscoveryView: View {
     #endif
 
     private func registerTopBar() {
-        // 顶栏右上：图册/列表切换 + 刷新（搜索在其左侧，由根视图
-        // 顶栏统一放）。图册按钮图标示意将切到的排版，同订阅页。
+        // 顶栏右上：图册/列表切换 + 刷新（发现页无搜索按钮，
+        // lei 要求取消，根顶栏对发现页不放搜索）。图册按钮
+        // 图标示意将切到的排版，同订阅页。
         JiyueTopBarState.shared.register(page: 1, trailing: AnyView(
             HStack(spacing: 2) {
                 Button {
@@ -1215,19 +1217,45 @@ struct DiscoveredBookGridCell: View {
 
 /// 全部发现书源网格：图标（源名首字）+ 源名，当前源高亮并带
 /// 对勾，打开时滚到当前源，点选切换并由调用方关闭面板。
+/// 标题与网格之间有横向搜索框，按源名过滤（大小写不敏感）：
+/// 源可上千，小写名在 init 预计算一次、过滤结果存 State，
+/// 每敲一键只跑一趟 contains，body 渲染/滚动不重算。
 struct ExploreSourceGalleryView: View {
     let sources: [ExploreSource]
     let selectedSourceId: UUID?
     let onSelect: (ExploreSource) -> Void
+    /// 与 sources 一一对应的小写源名，过滤时免每键全量 lowercased
+    private let lowercasedNames: [String]
 
     @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var filteredSources: [ExploreSource]
+    @FocusState private var searchFocused: Bool
+
+    init(sources: [ExploreSource],
+         selectedSourceId: UUID?,
+         onSelect: @escaping (ExploreSource) -> Void) {
+        self.sources = sources
+        self.selectedSourceId = selectedSourceId
+        self.onSelect = onSelect
+        self.lowercasedNames = sources.map { $0.name.lowercased() }
+        _filteredSources = State(initialValue: sources)
+    }
+
+    /// 去空白后的搜索词；空 = 未过滤，计数显示总数
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Text("发现源")
                     .font(.headline)
-                Text("\(sources.count) 个")
+                // 过滤时显示「匹配数 / 总数」，未过滤只显示总数
+                Text(trimmedQuery.isEmpty
+                     ? "\(sources.count) 个"
+                     : "\(filteredSources.count) / \(sources.count) 个")
                     .font(.caption).foregroundColor(.secondary)
                 Spacer()
                 Button {
@@ -1244,28 +1272,104 @@ struct ExploreSourceGalleryView: View {
             .padding(.top, 16)
             .padding(.bottom, 10)
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 76, maximum: 110),
-                                           spacing: 12)],
-                        spacing: 12
-                    ) {
-                        ForEach(sources) { source in
-                            sourceCell(source)
-                                .id(source.id)
+            searchField
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+
+            if filteredSources.isEmpty {
+                emptySearchView
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 76, maximum: 110),
+                                               spacing: 12)],
+                            spacing: 12
+                        ) {
+                            ForEach(filteredSources) { source in
+                                sourceCell(source)
+                                    .id(source.id)
+                            }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 20)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
-                }
-                .onAppear {
-                    if let selectedSourceId {
-                        proxy.scrollTo(selectedSourceId, anchor: .center)
+                    .onAppear {
+                        // 仅打开面板时（未过滤）滚到当前源；
+                        // 过滤/清空后重现不跳滚动位置
+                        if trimmedQuery.isEmpty, let selectedSourceId {
+                            proxy.scrollTo(selectedSourceId, anchor: .center)
+                        }
                     }
                 }
             }
         }
+        .onChange(of: query) { _ in
+            applyFilter()
+        }
+    }
+
+    /// 横向搜索框：放大镜 + 输入 + 清除按钮（有字才出现）
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            TextField("搜索发现源", text: $query)
+                .font(.subheadline)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+                .focused($searchFocused)
+                .onSubmit { searchFocused = false }
+                .accessibilityLabel("搜索发现源")
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color.secondary.opacity(0.12))
+        )
+    }
+
+    /// 无匹配空状态：说明 + 一键清除回到全部源
+    private var emptySearchView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 40))
+                .foregroundColor(.secondary.opacity(0.5))
+            Text("没有匹配的发现源")
+                .font(.subheadline).foregroundColor(.secondary)
+            Button("清除搜索") { query = "" }
+                .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, 20)
+    }
+
+    /// 按源名过滤（大小写不敏感）：小写名已预计算，这里只把
+    /// 搜索词小写一次再逐个 contains，上千源一趟远低于一帧；
+    /// 结果存 State，计数与网格共用、渲染时不再重算。
+    private func applyFilter() {
+        let keyword = trimmedQuery.lowercased()
+        guard !keyword.isEmpty else {
+            filteredSources = sources
+            return
+        }
+        filteredSources = zip(sources, lowercasedNames)
+            .filter { $0.1.contains(keyword) }
+            .map { $0.0 }
     }
 
     private func sourceCell(_ source: ExploreSource) -> some View {

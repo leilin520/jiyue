@@ -39,7 +39,7 @@ struct SettingsLegacyView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.13.0")
+                        Text("1.14.0")
                             .foregroundColor(.secondary)
                     }
 
