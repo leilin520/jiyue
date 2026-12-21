@@ -526,6 +526,37 @@ class RuleEngine {
             }
         }
 
+        // 列表规则嵌入 @get:{key} 先文本替换（拼分类 id 等）；
+        // 带 @put:{...} 抽出后按主规则取元素、变量按整页求值存入
+        // （旧版 @put 段被当选择器段，列表恒空，同 getString）。
+        if rule.contains("@get:{") {
+            rule = Self.substituteGetVariables(in: rule, sourceUrl: sourceUrl)
+        }
+        if let put = Self.extractPutRule(from: rule) {
+            var elements: [ElementContext] = []
+            if !put.mainRule.isEmpty {
+                elements = try getElements(ruleStr: put.mainRule, body: body,
+                                           baseUrl: baseUrl, jsLib: jsLib,
+                                           sourceUrl: sourceUrl,
+                                           sourceName: sourceName,
+                                           sourceHeader: sourceHeader)
+            }
+            let putContext = bodyContext()
+            let trimmedBody = body
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedBody.hasPrefix("{") || trimmedBody.hasPrefix("["),
+               let data = body.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) {
+                // JSON 页的 @put 值多是 $.字段，元素要给 JSON 对象
+                putContext.element = json
+                putContext.rawText = body
+            }
+            _ = storePutAssignments(put.assignments,
+                                    elementContext: putContext,
+                                    baseUrl: baseUrl, rawURLAttrs: false)
+            return elements
+        }
+
         // 正则列表规则（:开头）暂不支持，返回空而不是抛错整源失败
         if rule.hasPrefix(":") {
             return []
@@ -873,8 +904,167 @@ class RuleEngine {
         return current
     }
     
+    // MARK: - @put / @get 变量规则
+
+    /// 抽出规则中的 @put:{key:rule,...} 段（安卓 SourceRule.putMap）。
+    /// 返回去掉该段的主规则与赋值表；赋值表解析失败也返回（空表），
+    /// 主规则照常求值。旧版主引擎 getString/getElements 完全不认
+    /// @put：`h3.-1@text@put:{t:@@h3.-1@text}` 被按 @ 切成选择器段，
+    /// name 恒空，parseBookList 把整页书过滤掉，发现/搜索都报
+    /// 「没抓到书」（视频类源常用此写法把标题存给目录 @get:{t}；
+    /// 漫画页引擎已有此处理，主引擎漏了）。<js>...</js> / {{...}}
+    /// 内部与 @js: 之后的脚本字面量不算 @put。
+    static func extractPutRule(from rule: String)
+        -> (mainRule: String, assignments: [(key: String, rule: String)])? {
+        var index = rule.startIndex
+        var templateDepth = 0
+        while index < rule.endIndex {
+            let rest = rule[index...]
+            if rest.hasPrefix("<js>") {
+                guard let close = rule.range(
+                    of: "</js>", range: index..<rule.endIndex)
+                else { return nil }
+                index = close.upperBound
+                continue
+            }
+            if rest.hasPrefix("{{") {
+                templateDepth += 1
+                index = rule.index(index, offsetBy: 2)
+                continue
+            }
+            if rest.hasPrefix("}}"), templateDepth > 0 {
+                templateDepth -= 1
+                index = rule.index(index, offsetBy: 2)
+                continue
+            }
+            if templateDepth == 0, rule[index] == "@" {
+                // 只在 @ 处小写化比对：长 JS 规则逐字 lowercased
+                // 整段后缀是 O(n²) 拷贝，搜索扫几千源时扛不住
+                let lowered = rest.lowercased()
+                // @js: 之后整段是脚本，里面的字面量不是 @put 段
+                if lowered.hasPrefix("@js:") { return nil }
+                if lowered.hasPrefix("@put:{") {
+                    let open = rule.index(index, offsetBy: 5)
+                    guard let close = matchingBraceIndex(in: rule, from: open)
+                    else { return nil }
+                    // parsePut 只认小写 @put:，统一拼回再解析赋值表
+                    let putText = "@put:" + String(rule[open...close])
+                    let assignments = (TemplateEngine.parsePut(putText) ?? [])
+                        .map { assignment in
+                            (key: assignment.key.trimmingCharacters(
+                                in: CharacterSet(charactersIn: "\"' ")),
+                             rule: assignment.rule)
+                        }
+                    let main = String(rule[..<index])
+                        + String(rule[rule.index(after: close)...])
+                    return (main.trimmingCharacters(
+                                in: .whitespacesAndNewlines),
+                            assignments)
+                }
+            }
+            index = rule.index(after: index)
+        }
+        return nil
+    }
+
+    /// 与 { 配对的 } 位置（引号内的花括号不计数）。
+    private static func matchingBraceIndex(in text: String,
+                                           from open: String.Index)
+        -> String.Index? {
+        var depth = 0
+        var quote: Character?
+        var escaping = false
+        var index = open
+        while index < text.endIndex {
+            let char = text[index]
+            if escaping {
+                escaping = false
+            } else if char == "\\", quote != nil {
+                escaping = true
+            } else if let activeQuote = quote {
+                if char == activeQuote { quote = nil }
+            } else if char == "\"" || char == "'" {
+                quote = char
+            } else if char == "{" {
+                depth += 1
+            } else if char == "}" {
+                depth -= 1
+                if depth == 0 { return index }
+            }
+            index = text.index(after: index)
+        }
+        return nil
+    }
+
+    /// @put 赋值求值并存入与 java.put 同一变量桶（@get/java.get
+    /// 共用）。值是引号字面量取字面量；@@规则 / $.字段 / @get /
+    /// 含 @ 的选择器链 / {{模板}} 按规则在当前元素上求值；其余
+    /// 纯文本按字面量存。返回最后一个存入的值（主规则为空时作
+    /// 字段结果，与旧 executePut 语义一致）。
+    private func storePutAssignments(
+        _ assignments: [(key: String, rule: String)],
+        elementContext: ElementContext,
+        baseUrl: String?, rawURLAttrs: Bool) -> String {
+        var lastStored = ""
+        for assignment in assignments where !assignment.key.isEmpty {
+            let valueRule = assignment.rule
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let value: String
+            if valueRule.count >= 2,
+               (valueRule.hasPrefix("\"") && valueRule.hasSuffix("\""))
+                || (valueRule.hasPrefix("'") && valueRule.hasSuffix("'")) {
+                value = String(valueRule.dropFirst().dropLast())
+            } else if valueRule.hasPrefix("@@") {
+                value = getString(ruleStr: String(valueRule.dropFirst(2)),
+                                  elementContext: elementContext,
+                                  baseUrl: baseUrl,
+                                  rawURLAttrs: rawURLAttrs)
+            } else if valueRule.contains("@") || valueRule.hasPrefix("$")
+                        || valueRule.hasPrefix("//")
+                        || valueRule.contains("{{") {
+                value = getString(ruleStr: valueRule,
+                                  elementContext: elementContext,
+                                  baseUrl: baseUrl,
+                                  rawURLAttrs: rawURLAttrs)
+            } else {
+                value = valueRule
+            }
+            Self.putVariable(sourceUrl: elementContext.sourceUrl,
+                             key: assignment.key, value: value)
+            lastStored = value
+        }
+        return lastStored
+    }
+
+    /// 嵌入式 @get:{key} 文本替换（安卓 makeUpRule，同漫画页引擎）：
+    /// 拼进 URL/选择器/脚本的变量先替换再求值，未存过的替换为
+    /// 空，不把字面量拼进去。整条规则就是 @get:{key} 时由
+    /// getString 直接返回变量值，不走这里（标题文本被当选择器
+    /// 求值恒空）。
+    private static func substituteGetVariables(in rule: String,
+                                               sourceUrl: String?) -> String {
+        guard rule.contains("@get:{") else { return rule }
+        var output = ""
+        var rest = rule[...]
+        while let open = rest.range(of: "@get:{") {
+            output += String(rest[..<open.lowerBound])
+            let afterOpen = rest[open.upperBound...]
+            guard let close = afterOpen.firstIndex(of: "}") else {
+                output += String(rest[open.lowerBound...])
+                rest = rest[rest.endIndex...]
+                break
+            }
+            let key = String(afterOpen[..<close])
+                .trimmingCharacters(in: .whitespaces)
+            output += getVariable(sourceUrl: sourceUrl, key: key)
+            rest = afterOpen[afterOpen.index(after: close)...]
+        }
+        output += String(rest)
+        return output
+    }
+
     // MARK: - 在元素上下文中提取字符串
-    
+
     /// 从单个元素中提取字符串（用于从列表项中提取书名、作者等）
     /// 支持 Legado 常用语法：&& / ||、规则##正则##替换、@js:/<js>、
     /// {{@@规则}} / {{$.字段}} / {{JS}} 模板、@css:/@xpath:/@json: 前缀、
@@ -890,6 +1080,46 @@ class RuleEngine {
         var rule = rawRule.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rule.isEmpty else { return "" }
         let base = baseUrl ?? elementContext.baseUrl
+
+        // @put:{key:rule}：先求主规则、再存变量，字段结果是主规则
+        // 结果（h3.-1@text@put:{t:@@h3.-1@text} 书名靠这个，目录
+        // chapterName 再 @get:{t} 取回）。必须在链式 JS/## 拆分前
+        // 抽出，否则 @put 段被当选择器段、字段恒空整页书被过滤。
+        if let put = Self.extractPutRule(from: rule) {
+            let mainResult = put.mainRule.isEmpty ? nil
+                : getString(ruleStr: put.mainRule,
+                            elementContext: elementContext,
+                            baseUrl: base, rawURLAttrs: rawURLAttrs)
+            let lastStored = storePutAssignments(
+                put.assignments, elementContext: elementContext,
+                baseUrl: base, rawURLAttrs: rawURLAttrs)
+            return mainResult ?? lastStored
+        }
+
+        // @get:{key}：整条规则就是取变量时直接返回变量值（标题等
+        // 文本不能再当选择器求值），可带 ##正则##替换 尾巴；
+        // 嵌入式 @get 先文本替换再走普通求值（拼 URL/选择器）。
+        if rule.hasPrefix("@get:{"),
+           let close = rule.firstIndex(of: "}") {
+            let key = String(
+                rule[rule.index(rule.startIndex, offsetBy: 6)..<close])
+                .trimmingCharacters(in: .whitespaces)
+            let value = Self.getVariable(
+                sourceUrl: elementContext.sourceUrl, key: key)
+            let tail = String(rule[rule.index(after: close)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if tail.isEmpty { return value }
+            if tail.hasPrefix("##") {
+                return Self.applyReplaceSuffix(value, tail: tail)
+            }
+            rule = Self.substituteGetVariables(
+                in: rule, sourceUrl: elementContext.sourceUrl)
+        } else if rule.contains("@get:{") {
+            rule = Self.substituteGetVariables(
+                in: rule, sourceUrl: elementContext.sourceUrl)
+            guard !rule.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty else { return "" }
+        }
 
         // 链式 JS：选择器/JSONPath/模板后跟 @js:/<js>...</js>
         // （h4@a@href@js:'http://站'+result、$.bid<js>…</js>）。

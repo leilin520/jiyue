@@ -539,6 +539,10 @@ struct ReaderHeaderFooterSection: View {
 
     var body: some View {
         Section("页眉页脚") {
+            Toggle("系统状态栏", isOn: store.binding(\.showSystemStatusBar))
+            Text("开启后阅读时系统状态栏一直显示；关闭时点按唤出菜单才显示。页眉/页脚选「状态栏显示时隐藏」时，开启本开关会让它们一直隐藏。")
+                .font(.caption)
+                .foregroundColor(.secondary)
             BarVisibilityPickerRow(title: "页眉显示",
                                    selection: store.binding(\.headerVisibility))
             Group {

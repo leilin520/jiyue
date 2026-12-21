@@ -74,18 +74,22 @@ final class JiyueTopBarState: ObservableObject {
                                   forKey: JiyueDiscoveryKind.defaultsKey)
     }
     #endif
-    /// IPA 版漫画页顶栏按钮（添加 ven 源 + 功能菜单）：直接渲染在
-    /// JiyueRootView 顶栏里（selection==3 时恒显示），动作经下面
-    /// 几个开关跨到 MangaTabRootView 打开对应弹窗/导入器。
-    /// 旧版靠 MangaTabRootView onAppear/onChange 注册 AnyView 到
-    /// trailing，切页后被别的页注册覆盖、切回重注册被墓碑吞掉，
-    /// 表现为添加 ven 源按钮只第一次显示、之后不显示。
+    /// IPA 版漫画页顶栏功能按钮：直接渲染在 JiyueRootView 顶栏
+    /// 里（selection==3 时恒显示，只剩搜索+功能菜单，+ 导入
+    /// 按钮已按 lei 要求去掉），动作经下面几个开关跨到
+    /// MangaTabRootView 打开对应弹窗。旧版靠 MangaTabRootView
+    /// onAppear/onChange 注册 AnyView 到 trailing，切页后被别
+    /// 的页注册覆盖、切回重注册被墓碑吞掉。
+    /// 下面两个 ven 导入开关已无顶栏触发点（导入入口在功能
+    /// 菜单「ven源管理」内，管理页自带导入弹窗）；开关与
+    /// MangaTabRootView 的导入处理保留不删，功能本身不丢。
     @Published var mangaVenFileImportPresented = false
     @Published var mangaVenNetworkImportPresented = false
     @Published var mangaSourceManagerPresented = false
     @Published var mangaHistoryPresented = false
     @Published var mangaRestorePresented = false
-    /// 一键备份是动作不是弹窗：计数 +1 触发 MangaTabRootView 执行
+    /// 一键备份 ven 源是动作不是弹窗：计数 +1 触发
+    /// MangaTabRootView 执行
     @Published var mangaBackupRequestCount = 0
 
     func register(page: Int, trailing: AnyView) {
@@ -190,18 +194,19 @@ private struct JiyueMyPageNavModifier: ViewModifier {
 }
 
 
-/// IPA「我的」二级页计数：进入时根顶栏「我的」大字隐藏、页面上移，
-/// 返回恢复；同时二级页背景透出背景图（jiyueSecondaryBackground）。
+/// IPA「我的」二级页：只负责背景透出背景图
+/// （jiyueSecondaryBackground）。根顶栏「我的」大字的隐藏/恢复
+/// 不再靠这里计数——二级页 onDisappear 在返回转场结束后才
+/// 触发，大字迟到闪一下；且二级页再推三级页时中间页的
+/// 消失/出现会把计数搅乱。深度改由「我的」根页 List 的
+/// onAppear/onDisappear 驱动（见 SettingsView）：根页出现
+/// 在返回转场开始时触发，大字常驻视图随转场同步展开；
+/// 推入任意深层级根页都保持消失，深度恒为 1。
 private struct JiyueMySubpageModifier: ViewModifier {
     func body(content: Content) -> some View {
         #if JIYUE_APP
         content
             .jiyueSecondaryBackground()
-            .onAppear { JiyueChrome.shared.mySubpageDepth += 1 }
-            .onDisappear {
-                JiyueChrome.shared.mySubpageDepth =
-                    max(0, JiyueChrome.shared.mySubpageDepth - 1)
-            }
         #else
         content
         #endif
@@ -325,7 +330,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.8.0")
+                        Text("1.12.0")
                             .foregroundColor(.secondary)
                     }
                     
@@ -347,6 +352,16 @@ struct SettingsView: View {
             .background { ShelfBackgroundLayer() }
             #endif
             .modifier(JiyueMyPageNavModifier())
+            #if JIYUE_APP
+            // 「我的」根页出现/消失驱动顶栏大字深度（见
+            // JiyueChrome.setMySubpageDepth）：推入二级页时根页
+            // 消失→大字折叠隐藏、页面上移；返回时根页在转场
+            // 开始即出现→大字随转场同步展开，不再转场结束才
+            // 迟到出现闪一下。墓碑切 tab 只改透明度、不触发
+            // 出现/消失，停在二级页切走再切回深度保持不变。
+            .onAppear { JiyueChrome.shared.setMySubpageDepth(0) }
+            .onDisappear { JiyueChrome.shared.setMySubpageDepth(1) }
+            #endif
             .preferredColorScheme(appTheme == "dark" ? .dark : (appTheme == "light" ? .light : nil))
             .sheet(isPresented: $showingAbout) {
                 AboutView()

@@ -1614,8 +1614,13 @@ struct RssArticleContentView: View {
         // 标签正则必须非贪婪且吃到闭合 >：旧版匹配只到 src
         // 引号结束，style="..."> 碎片残留正文（写真乱码）
         let patterns: [(String, Int)] = [   // 0 图 1 视频 2 内嵌网页
-            ("<img\\b[^>]*?(?:src|data-src|data-original|data-lazy-src)\\s*=\\s*\"([^\"]+)\"[^>]*>", 0),
-            ("<img\\b[^>]*?(?:src|data-src|data-original|data-lazy-src)\\s*=\\s*'([^']+)'[^>]*>", 0),
+            // 深审修复（1.11.0）：懒加载图 src 常是占位图、真图在
+            // data-*，必须先匹配 data-*（同 range 靠稳定排序优先），
+            // src 用负向后顾排除 data-src 里的 src
+            ("<img\\b[^>]*?\\bdata-(?:src|original|lazy-src)\\s*=\\s*\"([^\"]+)\"[^>]*>", 0),
+            ("<img\\b[^>]*?\\bdata-(?:src|original|lazy-src)\\s*=\\s*'([^']+)'[^>]*>", 0),
+            ("<img\\b[^>]*?(?<![-\\w])src\\s*=\\s*\"([^\"]+)\"[^>]*>", 0),
+            ("<img\\b[^>]*?(?<![-\\w])src\\s*=\\s*'([^']+)'[^>]*>", 0),
             ("<video\\b[^>]*?\\bsrc\\s*=\\s*\"([^\"]+)\"[^>]*>(?:.*?</video>)?", 1),
             ("<video\\b[^>]*?\\bsrc\\s*=\\s*'([^']+)'[^>]*>(?:.*?</video>)?", 1),
             ("<source\\b[^>]*?\\bsrc\\s*=\\s*\"([^\"]+\\.(?:m3u8|mp4|mov)(?:\\?[^\"]*)?)\"[^>]*>", 1),
@@ -1657,19 +1662,23 @@ struct RssArticleContentView: View {
         func addText(_ s: Substring) {
             var text = String(s)
             // 清未解析模板 {{...}} 与标签碎片（style="..."> 等）
+            // 深审修复（1.11.0）：{{...}} 只删同行短模板，旧 dotall
+            // 会跨段落吞正文（孤立 {{ 到很远的 }} 全删）
             text = text.replacingOccurrences(
-                of: "(?s)\\{\\{.*?\\}\\}", with: "", options: .regularExpression)
+                of: "\\{\\{[^\\n{}]{0,200}\\}\\}", with: "", options: .regularExpression)
             text = text.replacingOccurrences(
                 of: "(?i)<br[^>]*>", with: "\n", options: .regularExpression)
             text = text.replacingOccurrences(
                 of: "(?i)</p>", with: "\n\n", options: .regularExpression)
             text = text.replacingOccurrences(
                 of: "<[^>]+>", with: "", options: .regularExpression)
+            // 深审修复（1.11.0）：属性碎片行必须以 > 结尾才删，
+            // "> 只删行首碎片；旧写法吃正常正文/代码行
             text = text.replacingOccurrences(
-                of: "(?m)^\\s*[a-zA-Z-]+\\s*=\\s*\"[^\"]*\"\\s*>?\\s*$",
+                of: "(?m)^\\s*[a-zA-Z-]+\\s*=\\s*\"[^\"]*\"\\s*>\\s*$",
                 with: "", options: .regularExpression)
             text = text.replacingOccurrences(
-                of: "\\s*\"\\s*>", with: "", options: .regularExpression)
+                of: "(?m)^\\s*\"\\s*>\\s*", with: "", options: .regularExpression)
             text = text.replacingOccurrences(of: "&nbsp;", with: " ")
                 .replacingOccurrences(of: "&amp;", with: "&")
                 .replacingOccurrences(of: "&lt;", with: "<")
@@ -1757,19 +1766,48 @@ struct RssArticleContentView: View {
 
 /// 文章内视频内嵌播放（m3u8/mp4/mov）：带源请求头 + Referer，
 /// 离开页面暂停。地址不可播时给外链兜底，不白屏。
+///
+/// 控件为自绘层（lei 要求）：系统 VideoPlayer 的 … 功能按钮固定在
+/// 右下无法挪位，故改 AVPlayerLayer + 自定义 overlay——… 功能菜单
+/// 在右上、全屏按钮在右下，播放/暂停、进度条、时间显示保留，
+/// 倍速/画中画/隔空播放/字幕/音轨收进 … 菜单（原系统功能里
+/// 能实现的都保留）。全屏走 fullScreenCover 同一 AVPlayer 实例
+/// 接续播放（不重建、不重播），进全屏请求横屏（竖屏视频请求
+/// 竖屏）、退出恢复进入前的方向；插件版在 Gnoix 宿主内方向请求
+/// 被宿主限制时静默失败，全屏页自适应当前方向、视频 aspect fit。
 struct RssVideoPlayerView: View {
     let urlString: String
     let headers: [String: String]
     let referer: String
     var autoPlay = false
-    @State private var player: AVPlayer?
+    @State private var controller: RssVideoPlayerController?
+    @State private var isFullscreen = false
+    /// 画中画从全屏启动时记下，点画中画恢复按钮要回全屏页
+    @State private var pipRestoreToFullscreen = false
+    /// 本视图是否还在屏上（全屏 cover 盖住时仍算在屏上；
+    /// 真正离开页面时 cover 关闭要顺带停播，防音频泄漏）
+    @State private var isParentVisible = false
+    // 深审修复（1.11.0）：墓碑冻结不触发 onDisappear，切 tab 后
+    // 视频会继续出声；按 pageActive 暂停（默认 true，阅读器内不受影响）
+    @Environment(\.jiyuePageActive) private var pageActive
 
     var body: some View {
         Group {
-            if let player {
-                VideoPlayer(player: player)
-                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            if let controller {
+                ZStack {
+                    Color.black
+                    if isFullscreen {
+                        // 播放层已移到全屏 cover，内嵌处留黑底，
+                        // 同一 AVPlayer 只挂一个 layer
+                    } else {
+                        RssVideoSurfaceView(controller: controller,
+                                            isFullscreen: false) {
+                            isFullscreen = true
+                        }
+                    }
+                }
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             } else if let url = URL(string: urlString) {
                 Link(destination: url) {
                     Label("播放视频", systemImage: "play.circle.fill")
@@ -1778,23 +1816,871 @@ struct RssVideoPlayerView: View {
             }
         }
         .onAppear {
-            guard player == nil, let url = URL(string: urlString) else { return }
-            var allHeaders = headers
-            if allHeaders["Referer"] == nil, referer.hasPrefix("http") {
-                allHeaders["Referer"] = referer
-            }
-            if allHeaders["User-Agent"] == nil {
-                allHeaders["User-Agent"] =
-                    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15"
-            }
-            let asset = AVURLAsset(url: url, options: [
-                "AVURLAssetHTTPHeaderFieldsKey": allHeaders
-            ])
-            let newPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-            player = newPlayer
-            if autoPlay { newPlayer.play() }
+            isParentVisible = true
+            setupIfNeeded()
+            wirePiPCallbacks()
         }
-        .onDisappear { player?.pause() }
+        .onDisappear {
+            isParentVisible = false
+            // 全屏 cover 呈现期间不暂停（接续播放）；画中画是用户
+            // 主动开的，离开页面不杀画中画。其余情况照旧停播。
+            if !isFullscreen, controller?.isPiPActive != true {
+                controller?.pause()
+            }
+        }
+        .onChange(of: pageActive) { active in
+            if !active, controller?.isPiPActive != true {
+                controller?.pause()
+            }
+        }
+        .fullScreenCover(isPresented: $isFullscreen, onDismiss: {
+            RssVideoOrientation.exitFullscreen()
+            if !isParentVisible, controller?.isPiPActive != true {
+                controller?.pause()
+            }
+        }) {
+            if let controller {
+                RssVideoFullscreenView(controller: controller) {
+                    isFullscreen = false
+                }
+            }
+        }
+    }
+
+    private func setupIfNeeded() {
+        guard controller == nil, let url = URL(string: urlString) else { return }
+        var allHeaders = headers
+        if allHeaders["Referer"] == nil, referer.hasPrefix("http") {
+            allHeaders["Referer"] = referer
+        }
+        if allHeaders["User-Agent"] == nil {
+            allHeaders["User-Agent"] =
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15"
+        }
+        let asset = AVURLAsset(url: url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": allHeaders
+        ])
+        let newController = RssVideoPlayerController(
+            player: AVPlayer(playerItem: AVPlayerItem(asset: asset)))
+        controller = newController
+        // 深审修复（1.11.0）：默认 soloAmbient 下静音键开着视频无声
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if autoPlay { newController.play() }
+    }
+
+    private func wirePiPCallbacks() {
+        guard let controller else { return }
+        controller.onPiPWillStart = {
+            pipRestoreToFullscreen = isFullscreen
+            if isFullscreen { isFullscreen = false }
+        }
+        controller.onRestorePiP = {
+            if pipRestoreToFullscreen { isFullscreen = true }
+        }
+    }
+}
+
+/// 播放画面 + 自绘控件层（内嵌与全屏共用，同一 controller）。
+private struct RssVideoSurfaceView: View {
+    @ObservedObject var controller: RssVideoPlayerController
+    let isFullscreen: Bool
+    let onToggleFullscreen: () -> Void
+
+    var body: some View {
+        ZStack {
+            // 全屏时画面层铺满含安全区，控件层仍守安全区
+            // （横屏刘海/灵动岛不压控件）
+            if isFullscreen {
+                Color.black.ignoresSafeArea()
+            } else {
+                Color.black
+            }
+            if controller.isPiPActive {
+                // 画面已进画中画小窗，本处只留提示，控件仍可操作
+                VStack(spacing: 6) {
+                    Image(systemName: "pip")
+                        .font(.title2)
+                    Text("画中画播放中")
+                        .font(.caption)
+                }
+                .foregroundColor(.white.opacity(0.85))
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .top)
+                .padding(.top, 48)
+            } else if isFullscreen {
+                RssPlayerLayerView(controller: controller)
+                    .ignoresSafeArea()
+            } else {
+                RssPlayerLayerView(controller: controller)
+            }
+            RssVideoControlsView(controller: controller,
+                                 isFullscreen: isFullscreen,
+                                 onToggleFullscreen: onToggleFullscreen)
+        }
+    }
+}
+
+/// 全屏播放页：黑底铺满、视频 aspect fit、状态栏/Home 指示条隐藏，
+/// 进页请求方向（横屏视频横屏、竖屏视频竖屏），退出由 cover 的
+/// onDismiss 恢复进入前方向。插件版方向请求被宿主限制时本页就按
+/// 当前方向自适应布局，视频仍 aspect fit 填满宽度/高度。
+private struct RssVideoFullscreenView: View {
+    @ObservedObject var controller: RssVideoPlayerController
+    let onClose: () -> Void
+
+    var body: some View {
+        RssVideoSurfaceView(controller: controller,
+                            isFullscreen: true,
+                            onToggleFullscreen: onClose)
+            .statusBar(hidden: true)
+            .persistentSystemOverlays(.hidden)
+            .onAppear {
+                RssVideoOrientation.enterFullscreen(
+                    portraitVideo: controller.videoIsPortrait)
+            }
+            .onChange(of: controller.videoIsPortrait) { portrait in
+                // 元数据晚到（进全屏时还不知道是竖屏视频）：
+                // 只调整锁定方向，不覆盖「进入前方向」记录
+                RssVideoOrientation.adjustFullscreen(portraitVideo: portrait)
+            }
+    }
+}
+
+/// 方向锁定共享状态：IPA 版由 JiyueAppDelegate 的
+/// supportedInterfaceOrientationsFor 读这里实现锁定；
+/// 插件版宿主不读，靠几何请求尽力而为、失败静默。
+enum JiyueOrientationLock {
+    static var mask: UIInterfaceOrientationMask = .allButUpsideDown
+}
+
+/// 全屏方向请求/恢复（iOS 16 UIWindowScene 几何更新）。
+private enum RssVideoOrientation {
+    /// 进入全屏前的方向，退出时恢复（默认竖屏）
+    private static var previousMask: UIInterfaceOrientationMask = .portrait
+    /// 是否在全屏中：退出后迟到的元数据 adjust 不许再锁方向
+    private static var isActive = false
+
+    static func enterFullscreen(portraitVideo: Bool) {
+        previousMask = currentMask()
+        isActive = true
+        apply(portraitVideo ? .portrait : .landscape)
+    }
+
+    static func adjustFullscreen(portraitVideo: Bool) {
+        guard isActive else { return }
+        apply(portraitVideo ? .portrait : .landscape)
+    }
+
+    static func exitFullscreen() {
+        isActive = false
+        // 先解锁再请求恢复方向，否则 supported 集合里没有目标方向
+        JiyueOrientationLock.mask = .allButUpsideDown
+        request(previousMask)
+    }
+
+    private static func apply(_ mask: UIInterfaceOrientationMask) {
+        JiyueOrientationLock.mask = mask
+        request(mask)
+    }
+
+    private static func currentMask() -> UIInterfaceOrientationMask {
+        switch keyWindowScene()?.interfaceOrientation {
+        case .landscapeLeft: return .landscapeLeft
+        case .landscapeRight: return .landscapeRight
+        default: return .portrait
+        }
+    }
+
+    private static func keyWindowScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        return scenes.first { scene in
+            scene.windows.contains { $0.isKeyWindow }
+        } ?? scenes.first
+    }
+
+    private static func request(_ mask: UIInterfaceOrientationMask) {
+        guard let scene = keyWindowScene() else { return }
+        let root = scene.windows.first { $0.isKeyWindow }?.rootViewController
+            ?? scene.windows.first?.rootViewController
+        root?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in
+            // 插件版宿主限制方向时请求失败：静默，全屏页自适应布局
+        }
+    }
+}
+
+/// AVPlayerLayer 承载视图。内嵌/全屏切换时旧 layer 拆除、新 layer
+/// 挂同一 AVPlayer，播放不中断、不重播。
+private struct RssPlayerLayerView: UIViewRepresentable {
+    let controller: RssVideoPlayerController
+
+    func makeUIView(context: Context) -> RssPlayerLayerUIView {
+        let view = RssPlayerLayerUIView()
+        view.playerLayer.player = controller.player
+        controller.attachLayer(view.playerLayer)
+        return view
+    }
+
+    func updateUIView(_ view: RssPlayerLayerUIView, context: Context) {
+        if view.playerLayer.player !== controller.player {
+            view.playerLayer.player = controller.player
+        }
+        controller.attachLayer(view.playerLayer)
+    }
+    // 不写 dismantleUIView 清 player：画中画进行中 layer 被拆除时
+    // 清掉 player 会杀掉画中画；layer 随视图释放即可，AVPlayer
+    // 本体由 controller 持有。
+}
+
+private final class RssPlayerLayerUIView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+
+    var playerLayer: AVPlayerLayer {
+        // layerClass 已指定 AVPlayerLayer，强转安全
+        layer as! AVPlayerLayer
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        playerLayer.backgroundColor = UIColor.black.cgColor
+        playerLayer.videoGravity = .resizeAspect
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+/// 自绘控件层：… 功能菜单右上、全屏按钮右下，底栏
+/// 播放/暂停 + 当前时间 + 进度条 + 总时长。点按画面显隐控件，
+/// 播放中自动隐藏，暂停/拖进度时保持显示。
+private struct RssVideoControlsView: View {
+    @ObservedObject var controller: RssVideoPlayerController
+    let isFullscreen: Bool
+    let onToggleFullscreen: () -> Void
+
+    @State private var showControls = true
+    @State private var isScrubbing = false
+    @State private var scrubValue: Double = 0
+    @State private var hideTask: Task<Void, Never>?
+
+    var body: some View {
+        ZStack {
+            // 点按层（控件之下）：显隐控件
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showControls.toggle()
+                    }
+                    if showControls { scheduleHide() }
+                }
+
+            if showControls || !controller.wantsPlayback {
+                VStack(spacing: 0) {
+                    topBar
+                    Spacer()
+                    bottomBar
+                }
+                .transition(.opacity)
+            }
+
+            centerIndicator
+
+            // 隔空播放选择器：不可见地挂在右上，… 菜单里点
+            // 「隔空播放」时程序触发它的按钮弹出系统选择界面
+            RssRoutePickerView(controller: controller)
+                .frame(width: 36, height: 36)
+                .opacity(0.01)
+                .allowsHitTesting(false)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .topTrailing)
+                .padding(.top, 8)
+                .padding(.trailing, 8)
+        }
+        .onAppear { scheduleHide() }
+        .onDisappear { hideTask?.cancel() }
+        .onChange(of: controller.wantsPlayback) { playing in
+            if playing {
+                scheduleHide()
+            } else {
+                hideTask?.cancel()
+                withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+            }
+        }
+        .onChange(of: isScrubbing) { scrubbing in
+            if scrubbing {
+                hideTask?.cancel()
+            } else {
+                scheduleHide()
+            }
+        }
+    }
+
+    // MARK: 顶栏（右上 … 功能菜单）
+
+    private var topBar: some View {
+        HStack {
+            Spacer()
+            Menu {
+                Menu {
+                    ForEach(RssVideoPlayerController.rateOptions, id: \.self) { rate in
+                        Button {
+                            controller.setRate(rate)
+                        } label: {
+                            if controller.desiredRate == rate {
+                                Label(rateLabel(rate), systemImage: "checkmark")
+                            } else {
+                                Text(rateLabel(rate))
+                            }
+                        }
+                    }
+                } label: {
+                    Label("倍速（\(rateLabel(controller.desiredRate))）",
+                          systemImage: "speedometer")
+                }
+
+                if controller.isPiPSupported {
+                    Button {
+                        controller.startPiP()
+                    } label: {
+                        Label("画中画", systemImage: "pip.enter")
+                    }
+                    .disabled(!controller.isPiPPossible)
+                }
+
+                Button {
+                    controller.presentRoutePicker()
+                } label: {
+                    Label("隔空播放", systemImage: "airplay.video")
+                }
+
+                Button {
+                    controller.toggleMute()
+                } label: {
+                    Label(controller.isMuted ? "取消静音" : "静音",
+                          systemImage: controller.isMuted
+                              ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                }
+
+                mediaSelectionMenus
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(Color.black.opacity(0.35)))
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel("更多功能")
+            // 打开菜单期间别让控件自动隐藏把菜单锚点撤掉
+            .simultaneousGesture(TapGesture().onEnded {
+                hideTask?.cancel()
+                scheduleHide(after: 10)
+            })
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 8)
+        .padding(.bottom, 16)
+        .background(
+            LinearGradient(colors: [.black.opacity(0.45), .clear],
+                           startPoint: .top, endPoint: .bottom)
+                .allowsHitTesting(false))
+    }
+
+    /// 字幕/音轨子菜单（源里有才出现，原系统 … 菜单同类功能）
+    @ViewBuilder
+    private var mediaSelectionMenus: some View {
+        // selectionTick 变化时重读选中项刷新对勾
+        let _ = controller.selectionTick
+        if let group = controller.mediaGroup(.legible), group.options.count > 1 {
+            Menu {
+                Button {
+                    controller.selectMediaOption(nil, in: group)
+                } label: {
+                    if controller.selectedOption(in: group) == nil {
+                        Label("关闭字幕", systemImage: "checkmark")
+                    } else {
+                        Text("关闭字幕")
+                    }
+                }
+                ForEach(Array(group.options.enumerated()), id: \.offset) { _, option in
+                    Button {
+                        controller.selectMediaOption(option, in: group)
+                    } label: {
+                        if controller.selectedOption(in: group) === option {
+                            Label(option.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(option.displayName)
+                        }
+                    }
+                }
+            } label: {
+                Label("字幕", systemImage: "captions.bubble")
+            }
+        }
+        if let group = controller.mediaGroup(.audible), group.options.count > 1 {
+            Menu {
+                ForEach(Array(group.options.enumerated()), id: \.offset) { _, option in
+                    Button {
+                        controller.selectMediaOption(option, in: group)
+                    } label: {
+                        if controller.selectedOption(in: group) === option {
+                            Label(option.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(option.displayName)
+                        }
+                    }
+                }
+            } label: {
+                Label("音轨", systemImage: "waveform")
+            }
+        }
+    }
+
+    // MARK: 底栏（播放/暂停、时间、进度条、右下全屏）
+
+    private var bottomBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                controller.togglePlayPause()
+            } label: {
+                Image(systemName: playPauseIcon)
+                    .font(.title3)
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(controller.wantsPlayback ? "暂停" : "播放")
+
+            Text(timeLabel(isScrubbing ? scrubValue : controller.currentTime))
+                .font(.caption.monospacedDigit())
+                .foregroundColor(.white)
+
+            Slider(value: sliderBinding, in: 0...max(controller.duration, 1)) { editing in
+                if editing {
+                    isScrubbing = true
+                    scrubValue = controller.currentTime
+                } else {
+                    controller.seek(to: scrubValue)
+                    isScrubbing = false
+                }
+            }
+            .tint(.white)
+            .disabled(controller.duration <= 0)
+            .opacity(controller.duration <= 0 ? 0.4 : 1)
+
+            Text(controller.duration > 0 ? timeLabel(controller.duration) : "直播")
+                .font(.caption.monospacedDigit())
+                .foregroundColor(.white)
+
+            Button {
+                onToggleFullscreen()
+            } label: {
+                Image(systemName: isFullscreen
+                      ? "arrow.down.right.and.arrow.up.left"
+                      : "arrow.up.left.and.arrow.down.right")
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(isFullscreen ? "退出全屏" : "全屏")
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 16)
+        .padding(.bottom, 4)
+        .background(
+            LinearGradient(colors: [.clear, .black.opacity(0.45)],
+                           startPoint: .top, endPoint: .bottom)
+                .allowsHitTesting(false))
+    }
+
+    private var sliderBinding: Binding<Double> {
+        Binding(
+            get: {
+                isScrubbing ? scrubValue
+                    : min(controller.currentTime, max(controller.duration, 0))
+            },
+            set: { scrubValue = $0 })
+    }
+
+    private var playPauseIcon: String {
+        if controller.ended { return "arrow.counterclockwise" }
+        return controller.wantsPlayback ? "pause.fill" : "play.fill"
+    }
+
+    // MARK: 中央指示（缓冲/播放/错误）
+
+    @ViewBuilder
+    private var centerIndicator: some View {
+        if let errorMessage = controller.errorMessage {
+            VStack(spacing: 6) {
+                Image(systemName: "play.slash")
+                    .font(.title2)
+                Text("视频加载失败")
+                    .font(.subheadline)
+                Text(errorMessage)
+                    .font(.caption2)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+            }
+            .foregroundColor(.white.opacity(0.9))
+            .padding(.horizontal, 24)
+            .allowsHitTesting(false)
+        } else if controller.isBuffering && controller.wantsPlayback {
+            ProgressView()
+                .tint(.white)
+                .scaleEffect(1.3)
+                .allowsHitTesting(false)
+        } else if showControls || !controller.wantsPlayback {
+            Button {
+                controller.togglePlayPause()
+            } label: {
+                Image(systemName: playPauseIcon)
+                    .font(.system(size: 30))
+                    .foregroundColor(.white)
+                    .frame(width: 64, height: 64)
+                    .background(Circle().fill(Color.black.opacity(0.35)))
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel(controller.wantsPlayback ? "暂停" : "播放")
+        }
+    }
+
+    // MARK: 工具
+
+    private func scheduleHide(after seconds: Double = 3.5) {
+        hideTask?.cancel()
+        guard controller.wantsPlayback, !isScrubbing else { return }
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.2)) { showControls = false }
+        }
+    }
+
+    private func rateLabel(_ rate: Float) -> String {
+        rate == 1 ? "1.0×" : String(format: "%g×", rate)
+    }
+
+    private func timeLabel(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
+        return String(format: "%d:%02d", m, s)
+    }
+}
+
+/// 隔空播放选择器承载（不可见，菜单触发）。
+private struct RssRoutePickerView: UIViewRepresentable {
+    let controller: RssVideoPlayerController
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.prioritizesVideoDevices = true
+        picker.tintColor = .white
+        picker.activeTintColor = .white
+        controller.routePickerView = picker
+        return picker
+    }
+
+    func updateUIView(_ picker: AVRoutePickerView, context: Context) {
+        controller.routePickerView = picker
+    }
+
+    static func dismantleUIView(_ picker: AVRoutePickerView,
+                                coordinator: ()) {
+        // 弱引用随视图释放自动变 nil；另一表面（全屏/内嵌）的
+        // picker 会在 make/update 时重新登记
+    }
+}
+
+/// 订阅视频播放控制器：持有 AVPlayer 本体，内嵌/全屏/画中画
+/// 共用同一实例接续播放。
+/// 不标 @MainActor：AVPictureInPictureControllerDelegate 回调本身
+/// 就在主线程，标了反而和协议的非隔离要求冲突（同 RssWebController）。
+/// KVO/通知回调手动切主线程更新 @Published。
+final class RssVideoPlayerController: NSObject, ObservableObject {
+    static let rateOptions: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+
+    let player: AVPlayer
+
+    /// 用户意图播放（点播放/自动播放置 true，暂停置 false；
+    /// 缓冲中也算 true，控件据此显隐与图标）
+    @Published var wantsPlayback = false
+    @Published var isBuffering = false
+    @Published var currentTime: Double = 0
+    /// 总时长；0 = 直播/未知（进度条禁用、时长处显示「直播」）
+    @Published var duration: Double = 0
+    @Published var desiredRate: Float = 1.0
+    @Published var isMuted = false
+    @Published var ended = false
+    @Published var errorMessage: String?
+    @Published var videoIsPortrait = false
+    @Published var isPiPPossible = false
+    @Published var isPiPActive = false
+    /// 字幕/音轨选中变化计数，驱动菜单对勾刷新
+    @Published var selectionTick = 0
+
+    /// 画中画即将启动（视图层据此收起全屏 cover 等）
+    var onPiPWillStart: (() -> Void)?
+    /// 用户在画中画小窗点恢复按钮
+    var onRestorePiP: (() -> Void)?
+
+    weak var routePickerView: AVRoutePickerView?
+
+    private var observations: [NSKeyValueObservation] = []
+    private var pipObservation: NSKeyValueObservation?
+    private var timeObserver: Any?
+    private var pipController: AVPictureInPictureController?
+
+    var isPiPSupported: Bool {
+        AVPictureInPictureController.isPictureInPictureSupported()
+    }
+
+    init(player: AVPlayer) {
+        self.player = player
+        super.init()
+        observePlayer()
+    }
+
+    deinit {
+        if let timeObserver {
+            player.removeTimeObserver(timeObserver)
+        }
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: 播放控制
+
+    func play() {
+        if ended {
+            ended = false
+            player.seek(to: .zero)
+        }
+        wantsPlayback = true
+        errorMessage = nil
+        // 直接设 rate 即开始播放并带上所选倍速
+        player.rate = desiredRate
+    }
+
+    func pause() {
+        wantsPlayback = false
+        player.pause()
+    }
+
+    func togglePlayPause() {
+        if wantsPlayback {
+            pause()
+        } else {
+            play()
+        }
+    }
+
+    func seek(to seconds: Double) {
+        guard seconds.isFinite else { return }
+        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        let tolerance = CMTime(seconds: 1, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: tolerance,
+                    toleranceAfter: tolerance) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.currentTime = max(0, seconds)
+                if self.wantsPlayback, self.player.rate == 0 {
+                    self.player.rate = self.desiredRate
+                }
+            }
+        }
+        if duration > 0, seconds < duration { ended = false }
+    }
+
+    func setRate(_ rate: Float) {
+        desiredRate = rate
+        if wantsPlayback {
+            player.rate = rate
+        }
+    }
+
+    func toggleMute() {
+        player.isMuted.toggle()
+        isMuted = player.isMuted
+    }
+
+    // MARK: 字幕/音轨
+
+    func mediaGroup(_ characteristic: AVMediaCharacteristic)
+        -> AVMediaSelectionGroup? {
+        player.currentItem?.asset.mediaSelectionGroup(
+            forMediaCharacteristic: characteristic)
+    }
+
+    func selectedOption(in group: AVMediaSelectionGroup)
+        -> AVMediaSelectionOption? {
+        player.currentItem?.selectedMediaOption(in: group)
+    }
+
+    func selectMediaOption(_ option: AVMediaSelectionOption?,
+                           in group: AVMediaSelectionGroup) {
+        player.currentItem?.select(option, in: group)
+        selectionTick += 1
+    }
+
+    // MARK: 画中画 / 隔空播放
+
+    /// layer 换了（内嵌↔全屏）就重绑画中画控制器；
+    /// 画中画进行中不重绑，免打断小窗。
+    func attachLayer(_ layer: AVPlayerLayer) {
+        guard isPiPSupported, !isPiPActive else { return }
+        if pipController?.playerLayer === layer { return }
+        pipObservation?.invalidate()
+        pipObservation = nil
+        guard let pip = AVPictureInPictureController(playerLayer: layer) else {
+            pipController = nil
+            // attachLayer 在视图更新中被调用，@Published 异步改
+            DispatchQueue.main.async { [weak self] in
+                self?.isPiPPossible = false
+            }
+            return
+        }
+        pip.delegate = self
+        pipController = pip
+        pipObservation = pip.observe(\.isPictureInPicturePossible,
+                                     options: [.initial, .new]) { [weak self] pip, _ in
+            let possible = pip.isPictureInPicturePossible
+            DispatchQueue.main.async { self?.isPiPPossible = possible }
+        }
+    }
+
+    func startPiP() {
+        guard let pipController, pipController.isPictureInPicturePossible else {
+            return
+        }
+        pipController.startPictureInPicture()
+    }
+
+    func stopPiP() {
+        pipController?.stopPictureInPicture()
+    }
+
+    func presentRoutePicker() {
+        guard let picker = routePickerView else { return }
+        // AVRoutePickerView 内部是一个按钮，程序触发它弹出系统
+        // 隔空播放选择界面（锚点即 picker 所在右上位置）
+        func findButton(in view: UIView) -> UIButton? {
+            if let button = view as? UIButton { return button }
+            for subview in view.subviews {
+                if let button = findButton(in: subview) { return button }
+            }
+            return nil
+        }
+        findButton(in: picker)?.sendActions(for: .touchUpInside)
+    }
+
+    // MARK: 观察
+
+    private func observePlayer() {
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+            queue: .main) { [weak self] time in
+            guard let self else { return }
+            let seconds = time.seconds
+            if seconds.isFinite { self.currentTime = max(0, seconds) }
+        }
+
+        observations = [
+            player.observe(\.timeControlStatus, options: [.initial, .new]) {
+                [weak self] player, _ in
+                let buffering = player.timeControlStatus
+                    == .waitingToPlayAtSpecifiedRate
+                DispatchQueue.main.async { self?.isBuffering = buffering }
+            }
+        ]
+
+        guard let item = player.currentItem else { return }
+        observations += [
+            item.observe(\.status, options: [.initial, .new]) {
+                [weak self] item, _ in
+                let status = item.status
+                let message = item.error?.localizedDescription
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if status == .failed {
+                        self.errorMessage = message ?? "未知错误"
+                        self.wantsPlayback = false
+                    } else if status == .readyToPlay {
+                        self.errorMessage = nil
+                    }
+                }
+            },
+            item.observe(\.duration, options: [.initial, .new]) {
+                [weak self] item, _ in
+                let seconds = item.duration.seconds
+                DispatchQueue.main.async {
+                    self?.duration = (seconds.isFinite && seconds > 0)
+                        ? seconds : 0
+                }
+            },
+            item.observe(\.presentationSize, options: [.initial, .new]) {
+                [weak self] item, _ in
+                let size = item.presentationSize
+                guard size.width > 0, size.height > 0 else { return }
+                let portrait = size.height > size.width
+                DispatchQueue.main.async { self?.videoIsPortrait = portrait }
+            }
+        ]
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(itemDidPlayToEnd),
+            name: .AVPlayerItemDidPlayToEndTime, object: item)
+    }
+
+    @objc private func itemDidPlayToEnd() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.ended = true
+            self.wantsPlayback = false
+            if self.duration > 0 { self.currentTime = self.duration }
+        }
+    }
+}
+
+extension RssVideoPlayerController: AVPictureInPictureControllerDelegate {
+    func pictureInPictureControllerWillStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        isPiPActive = true
+        onPiPWillStart?()
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        isPiPActive = false
+        // 点小窗 × 关闭时系统会暂停播放，同步意图状态，
+        // 免得回内嵌页图标还显示暂停、控件却自动隐藏
+        wantsPlayback = player.rate != 0
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error) {
+        isPiPActive = false
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
+        completionHandler: @escaping (Bool) -> Void) {
+        onRestorePiP?()
+        // 等全屏 cover 呈现动画走完再告诉系统界面已恢复
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            completionHandler(true)
+        }
     }
 }
 
@@ -1802,6 +2688,9 @@ struct RssVideoPlayerView: View {
 /// 允许内联播放与自动播放（用户点开文章即视为有意播放）。
 struct RssEmbedWebView: UIViewRepresentable {
     let urlString: String
+    // 深审修复（1.11.0）：墓碑冻结时暂停内嵌页媒体，拆除时停加载，
+    // 否则切 tab 后 iframe 继续自动播放出声
+    @Environment(\.jiyuePageActive) private var pageActive
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -1815,7 +2704,20 @@ struct RssEmbedWebView: UIViewRepresentable {
         return webView
     }
 
-    func updateUIView(_ webView: WKWebView, context: Context) {}
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        if !pageActive {
+            webView.evaluateJavaScript(
+                "document.querySelectorAll('video,audio').forEach(function(m){m.pause()})",
+                completionHandler: nil)
+        }
+    }
+
+    // 必须是 static：UIViewRepresentable 的 dismantleUIView 是静态
+    // 要求，实例方法永不被 SwiftUI 调用（深审补丁二审修正）
+    static func dismantleUIView(_ webView: WKWebView, coordinator: ()) {
+        webView.stopLoading()
+        webView.load(URLRequest(url: URL(string: "about:blank")!))
+    }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: WKWebView,
                       context: Context) -> CGSize? {

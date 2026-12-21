@@ -6,16 +6,23 @@
 //  Backup.swift
 //  MangaReader
 //
-//  一键备份/恢复（书架+书源+历史记录+排版偏好，背景图不进备份）与书源导出。
-//  恢复为合并去重，永不静默清空现有数据；文件损坏直接报错、什么都不改。
+//  一键备份/恢复 ven 源（只含 Venera 源，不含阅读漫画源、
+//  漫画书架/进度/历史记录/排版偏好）与书源导出。
+//  恢复为合并去重，永不静默清空现有数据；文件损坏直接报错、
+//  什么都不改。旧版全量备份文件仍可恢复：只取其中 ven 源，
+//  阅读源/书架/记录/排版一律忽略、不报错。
 //
 
 import SwiftUI
 import UIKit
 
+/// 备份文件格式。version 2 起只装 ven 源（sources 只含
+/// .venera，shelf/history 恒空、排版恒默认）；version 1 是
+/// 旧全量备份（阅读源+书架+记录+排版）。字段全保留是为了
+/// 旧文件能照常解码，恢复时只取 ven 部分、其余忽略。
 struct MangaTabBackup: Codable {
     var app: String = "manga-reader"
-    var version: Int = 1
+    var version: Int = 2
     var exportedAt: Date = Date()
     var sources: [MangaTabSourceRecord] = []
     var shelf: [MangaTabShelfBook] = []
@@ -37,21 +44,27 @@ struct MangaTabVeneraSourceExport: Codable {
 }
 
 extension MangaTabAppState {
-    /// 生成备份 JSON 数据。
+    /// 生成 ven 源备份 JSON 数据：只含 Venera 源，阅读漫画源、
+    /// 书架/进度、历史记录、排版偏好一律不进备份。
     func makeBackupData() -> Data? {
-        let backup = MangaTabBackup(
-            sources: sources,
-            shelf: shelf,
-            history: history,
-            shelfListLayout: shelfListLayout
-        )
+        let venSources = sources
+            .filter { $0.kind == .venera }
+            .map { record -> MangaTabSourceRecord in
+                var copy = record
+                copy.fromMainStore = nil
+                return copy
+            }
+        let backup = MangaTabBackup(sources: venSources)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted]
         return try? encoder.encode(backup)
     }
 
-    /// 从备份数据恢复（合并去重）。返回汇总文案；格式不对抛错且不改动数据。
+    /// 从备份文件恢复 ven 源（合并去重）。返回汇总文案；
+    /// 格式不对抛错且不改动数据。旧版全量备份只取 ven 源，
+    /// 阅读源/书架/记录/排版忽略不报错（汇总里注明忽略数），
+    /// 现有阅读源/书架/进度/记录一概不动。
     func restoreBackup(data: Data) throws -> String {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -60,38 +73,24 @@ extension MangaTabAppState {
             throw MangaTabError.message("不是有效的漫画插件备份文件")
         }
         var addedSources = 0, skippedSources = 0
-        for record in backup.sources {
-            if sources.contains(where: { $0.id == record.id && $0.kind == record.kind }) {
+        for record in backup.sources where record.kind == .venera {
+            if sources.contains(where: { $0.id == record.id && $0.kind == .venera }) {
                 skippedSources += 1
             } else {
-                sources.append(record)
+                var restored = record
+                restored.fromMainStore = nil
+                sources.append(restored)
                 addedSources += 1
             }
         }
-        var addedBooks = 0, skippedBooks = 0
-        for book in backup.shelf {
-            if shelf.contains(where: { $0.id == book.id }) {
-                skippedBooks += 1
-            } else {
-                shelf.append(book)
-                addedBooks += 1
-            }
-        }
-        var addedHistory = 0
-        for entry in backup.history {
-            if !history.contains(where: { $0.id == entry.id }) {
-                history.append(entry)
-                addedHistory += 1
-            }
-        }
-        history.sort { $0.date > $1.date }
-        if history.count > 200 { history = Array(history.prefix(200)) }
-        setShelfListLayout(backup.shelfListLayout)
         saveAll()
-        // 恢复出的 type=2 阅读源迁入主存储，与「我的」同一份数据
-        syncLegadoSourcesFromMainStore()
-        return "恢复完成：新增书源 \(addedSources) 个（跳过已有 \(skippedSources) 个），"
-            + "新增书架 \(addedBooks) 本（跳过已有 \(skippedBooks) 本），新增阅读记录 \(addedHistory) 条"
+        var summary = "恢复完成：新增 ven 源 \(addedSources) 个（跳过已有 \(skippedSources) 个）"
+        let ignoredLegado = backup.sources.filter { $0.kind != .venera }.count
+        if ignoredLegado > 0 || !backup.shelf.isEmpty || !backup.history.isEmpty {
+            summary += "；旧备份中的阅读源 \(ignoredLegado) 个、书架 \(backup.shelf.count) 本、"
+                + "阅读记录 \(backup.history.count) 条已忽略"
+        }
+        return summary
     }
 
     /// 导出指定书源为可重新导入的文件数据。

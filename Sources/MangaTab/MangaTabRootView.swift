@@ -8,8 +8,9 @@
 //
 //  漫画 tab 根视图：只留发现界面（lei 要求删书架/发现切换行，
 //  选择源行上移贴顶栏）。IPA 版顶栏在 JiyueRootView：左「漫画」
-//  二字，右胶囊气泡里搜索 + 添加 ven 源 + 功能菜单（页下标 3
-//  注册）；搜索经 JiyueTopBarState.mangaSearchPresented 打开搜书。
+//  二字，右胶囊气泡里只剩搜索 + 功能菜单（页下标 3，+ 导入
+//  按钮已去掉，ven 源导入在功能菜单「ven源管理」里）；搜索经
+//  JiyueTopBarState.mangaSearchPresented 打开搜书。
 //  UI 按用户截图：继续阅读卡、筛选芯片、3 列封面网格；
 //  发现页左书源切换与右 阅读书源/venera书源 联动。
 //
@@ -23,9 +24,10 @@ struct MangaTabRootView: View {
     @ObservedObject private var topBarState = JiyueTopBarState.shared
     @State private var notice: String?
     @State private var shareFileURL: URL?
-    // 添加 ven 源/功能菜单按钮在 JiyueRootView 顶栏恒显示
-    // （selection==3），弹窗开关走 JiyueTopBarState 跨过来；
-    // 识别导入走 MangaTabSourceImporter（与书源管理页共用）
+    // 功能菜单按钮在 JiyueRootView 顶栏恒显示（selection==3），
+    // 弹窗开关走 JiyueTopBarState 跨过来。顶栏 + 导入按钮已去
+    // 掉，下面 ven 导入弹窗暂无触发点，处理代码保留不删（导入
+    // 入口在 ven源管理页，识别走 MangaTabSourceImporter 共用）
     @State private var venNetworkURL = ""
     @State private var venIndexEntries: [MangaTabVeneraIndexEntry]?
     @State private var venBusy = false
@@ -35,7 +37,7 @@ struct MangaTabRootView: View {
             // 只留发现：选择源行就是发现页第一行，直接上移贴顶栏
             MangaTabDiscoverView(state: state)
                 .navigationBarHidden(true)
-                // 添加 ven 源的弹窗挂在内层，与外层恢复备份的
+                // ven 源导入弹窗挂在内层，与外层恢复备份的
                 // fileImporter 分开，避免两个 fileImporter 同层冲突
                 .alert("网络链接导入 ven 源", isPresented: $topBarState.mangaVenNetworkImportPresented) {
                     TextField("Venera 索引或 .js 链接", text: $venNetworkURL)
@@ -115,7 +117,8 @@ struct MangaTabRootView: View {
         }
     }
 
-    /// 一键备份：书架+书源+历史记录打包 JSON 分享/存文件。
+    /// 一键备份 ven 源：只打包 Venera 源 JSON 分享/存文件，
+    /// 不含阅读漫画源、书架/进度、历史记录。
     private func backupAll() {
         guard let data = state.makeBackupData() else {
             notice = "备份生成失败"
@@ -123,7 +126,7 @@ struct MangaTabRootView: View {
         }
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyyMMdd-HHmm"
-        let name = "漫画备份-\(fmt.string(from: Date())).json"
+        let name = "ven源备份-\(fmt.string(from: Date())).json"
         if let url = mangaTabWriteTempFile(data: data, name: name) {
             shareFileURL = url
         } else {
@@ -131,7 +134,8 @@ struct MangaTabRootView: View {
         }
     }
 
-    /// 一键恢复：合并去重，不清空现有数据。
+    /// 一键恢复 ven 源：合并去重，不清空现有数据；旧全量
+    /// 备份只取 ven 源，其余忽略（见 MangaTabBackup）。
     private func restoreFromFile(_ url: URL) {
         Task {
             let data: Data? = await Task.detached(priority: .userInitiated) {
@@ -562,6 +566,15 @@ struct MangaTabDiscoverView: View {
         return state.enabledSources(of: state.discoverKind).first
     }
 
+    /// 深审修复（1.11.0）：启停/重导入更新源不改变 sources.count，
+    /// 旧 onChange 三件套不触发，发现页停在旧源分类上错位。
+    /// 用启用源签名（id+payload 长度+版本）监听变化重拉。
+    private var enabledSignature: String {
+        state.enabledSources(of: state.discoverKind)
+            .map { "\($0.id):\($0.name):\($0.payload.count):\($0.version)" }
+            .joined(separator: "|")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
@@ -600,10 +613,13 @@ struct MangaTabDiscoverView: View {
         // 前背景）；内层铺无罩背景图，卡片/芯片之间空隙透图
         .background { ShelfBackgroundLayer() }
         .onAppear { reloadCategories() }
-        // 顶栏「添加 ven 源」导入后 discoverKind 切到 venera、书源数
+        // ven 源导入后 discoverKind 切到 venera、书源数
         // 变化（索引安装同理），自动重拉分类，不用手动切页签刷新
         .onChange(of: state.discoverKind) { _ in reloadCategories() }
         .onChange(of: state.sources.count) { _ in reloadCategories() }
+        // ven/阅读源管理里启停、重导入更新后重拉（见 enabledSignature）
+        .onChange(of: enabledSignature) { _ in reloadCategories() }
+        .onChange(of: currentSource?.id) { _ in reloadCategories() }
         // 主存储同步（我的里加/删/启停漫画源）后重拉当前源分类
         .onChange(of: state.legadoSyncVersion) { _ in
             if state.discoverKind == .legado { reloadCategories() }
@@ -703,7 +719,7 @@ struct MangaTabDiscoverView: View {
                     .font(.largeTitle)
                     .foregroundColor(.secondary)
                 Text("还没有\(state.discoverKind.title)源")
-                Text("点右上角 + 添加 ven 源；阅读源在我的 → 书源管理里导入")
+                Text("点右上角功能菜单 → ven源管理导入 ven 源；阅读源在我的 → 书源管理里导入")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }

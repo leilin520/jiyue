@@ -267,6 +267,9 @@ struct ReadLayoutConfig: Codable, Equatable {
     var customTextHex: String = "#1A1A1A"
     /// 阅读时启用背景图（图片本身存 ReaderBackgroundStore，与书架背景分开）
     var useBackgroundImage: Bool = true
+    /// 系统状态栏常显（lei 要求）：开 = 阅读时系统状态栏一直在；
+    /// 关 = 现状，点按唤出菜单时才显示。默认关。
+    var showSystemStatusBar: Bool = false
 
     // 排版页 - 字体
     /// 字体名（UIFont name）；"System" = 系统字体
@@ -390,6 +393,7 @@ struct ReadLayoutConfig: Codable, Equatable {
         customBackgroundHex = try c.decodeIfPresent(String.self, forKey: .customBackgroundHex) ?? d.customBackgroundHex
         customTextHex = try c.decodeIfPresent(String.self, forKey: .customTextHex) ?? d.customTextHex
         useBackgroundImage = try c.decodeIfPresent(Bool.self, forKey: .useBackgroundImage) ?? d.useBackgroundImage
+        showSystemStatusBar = try c.decodeIfPresent(Bool.self, forKey: .showSystemStatusBar) ?? d.showSystemStatusBar
         fontFamily = try c.decodeIfPresent(String.self, forKey: .fontFamily) ?? d.fontFamily
         fontWeight = try c.decodeIfPresent(ReaderFontWeight.self, forKey: .fontWeight) ?? d.fontWeight
         letterSpacing = try c.decodeIfPresent(Double.self, forKey: .letterSpacing) ?? d.letterSpacing

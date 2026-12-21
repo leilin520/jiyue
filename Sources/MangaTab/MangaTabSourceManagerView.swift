@@ -472,8 +472,8 @@ struct MangaTabSourceManagerView: View {
     }
 
     /// 自动识别：Venera 索引 / Legado JSON / Venera JS。
-    /// 识别/导入本体在 MangaTabSourceImporter（漫画页「添加 ven 源」
-    /// 按钮与本页共用同一份，不复制两份逻辑）。
+    /// 识别/导入本体在 MangaTabSourceImporter（本页是 ven 源
+    /// 导入入口，漫画页顶栏已无 + 按钮，不复制两份逻辑）。
     private func handleImportedText(_ text: String, originURL: String) {
         busy = true
         MangaTabSourceImporter.handle(text: text, originURL: originURL, state: state, venOnly: true) { result in
@@ -524,7 +524,7 @@ struct MangaTabSourceManagerView: View {
     }
 }
 
-// MARK: - 书源导入（书源管理页与漫画页「添加 ven 源」共用）
+// MARK: - 书源导入（ven源管理页导入入口）
 
 enum MangaTabImportResult {
     /// 提示文案 + 导入成功的书源类型（失败/恢复备份为 nil，不切页签）
@@ -543,7 +543,8 @@ enum MangaTabSourceImporter {
                        venOnly: Bool = false,
                        completion: @escaping (MangaTabImportResult) -> Void) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 漫画插件备份文件：直接走恢复（合并去重）
+        // 漫画备份文件：直接走恢复（只恢复 ven 源，合并去重；
+        // 旧全量备份的阅读源/书架/记录忽略）
         if trimmed.contains("\"manga-reader\""),
            let data = trimmed.data(using: .utf8),
            let summary = try? state.restoreBackup(data: data) {

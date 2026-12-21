@@ -511,7 +511,13 @@ class SourceViewModel: ObservableObject {
     }
     
     private nonisolated static func applySourceData(_ source: BookSource, _ data: [String: Any]) {
-        source.bookSourceGroup = data["bookSourceGroup"] as? String
+        // 深审修复（1.11.0）：字符串字段仅在键存在时赋值。旧写法无条件
+        // 赋值，导入缺字段的文件（如旧版有损导出）会把已有源的
+        // jsLib/loginUi 等抹成 nil。键存在但值为 null 仍按清空处理。
+        func assign(_ key: String, _ set: (String?) -> Void) {
+            if data.keys.contains(key) { set(data[key] as? String) }
+        }
+        assign("bookSourceGroup") { source.bookSourceGroup = $0 }
         if let v = Self.int32Value(data["bookSourceType"]) { source.bookSourceType = v }
         if let v = Self.int32Value(data["customOrder"]) { source.customOrder = v }
         if let v = Self.boolValue(data["enabled"]) { source.enabled = v }
@@ -521,22 +527,22 @@ class SourceViewModel: ObservableObject {
         if let v = Self.int64Value(data["respondTime"]) { source.respondTime = v }
         if let v = Self.int64Value(data["lastUpdateTime"]) { source.lastUpdateTime = v }
 
-        source.bookUrlPattern = data["bookUrlPattern"] as? String
-        source.concurrentRate = data["concurrentRate"] as? String
-        source.header = data["header"] as? String
-        source.loginUrl = data["loginUrl"] as? String
-        source.loginUi = data["loginUi"] as? String
-        source.loginCheckJs = data["loginCheckJs"] as? String
-        source.coverDecodeJs = data["coverDecodeJs"] as? String
-        source.jsLib = data["jsLib"] as? String
+        assign("bookUrlPattern") { source.bookUrlPattern = $0 }
+        assign("concurrentRate") { source.concurrentRate = $0 }
+        assign("header") { source.header = $0 }
+        assign("loginUrl") { source.loginUrl = $0 }
+        assign("loginUi") { source.loginUi = $0 }
+        assign("loginCheckJs") { source.loginCheckJs = $0 }
+        assign("coverDecodeJs") { source.coverDecodeJs = $0 }
+        assign("jsLib") { source.jsLib = $0 }
 
-        source.bookSourceComment = data["bookSourceComment"] as? String
-        source.variableComment = data["variableComment"] as? String
-        source.variable = data["variable"] as? String
+        assign("bookSourceComment") { source.bookSourceComment = $0 }
+        assign("variableComment") { source.variableComment = $0 }
+        assign("variable") { source.variable = $0 }
 
-        source.searchUrl = data["searchUrl"] as? String
-        source.exploreUrl = data["exploreUrl"] as? String
-        source.exploreScreen = data["exploreScreen"] as? String
+        assign("searchUrl") { source.searchUrl = $0 }
+        assign("exploreUrl") { source.exploreUrl = $0 }
+        assign("exploreScreen") { source.exploreScreen = $0 }
 
         if let v = Self.jsonDataValue(data["ruleSearch"]) { source.ruleSearchData = v }
         if let v = Self.jsonDataValue(data["ruleExplore"]) { source.ruleExploreData = v }
@@ -557,11 +563,65 @@ class SourceViewModel: ObservableObject {
     }
 
     private func exportSources(_ list: [BookSource]) -> Data? {
-        let exportSources = list.map { ExportableSource(from: $0) }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        // 深审修复（1.11.0）：不用 ExportableSource 结构体导出——它缺
+        // jsLib/loginUi/loginCheckJs/coverDecodeJs/exploreScreen/注释/
+        // variable/enabledCookieJar/customOrder/ruleReview 等字段，规则
+        // 经结构体往返还会丢未知键、类型不符整条被吞。改字典原样透传，
+        // 字段与 applySourceData 读取的一一对应，规则 JSON 原样嵌入。
+        guard !list.isEmpty else { return nil }
+        let dicts: [[String: Any]] = list.map { source in
+            var d: [String: Any] = [
+                "bookSourceUrl": source.bookSourceUrl,
+                "bookSourceName": source.bookSourceName,
+                "bookSourceType": Int(source.bookSourceType),
+                "customOrder": Int(source.customOrder),
+                "enabled": source.enabled,
+                "enabledExplore": source.enabledExplore,
+                "enabledCookieJar": source.enabledCookieJar,
+                "weight": Int(source.weight),
+                "respondTime": Int(source.respondTime),
+                "lastUpdateTime": Int(source.lastUpdateTime),
+            ]
+            let strings: [(String, String?)] = [
+                ("bookSourceGroup", source.bookSourceGroup),
+                ("bookUrlPattern", source.bookUrlPattern),
+                ("concurrentRate", source.concurrentRate),
+                ("header", source.header),
+                ("loginUrl", source.loginUrl),
+                ("loginUi", source.loginUi),
+                ("loginCheckJs", source.loginCheckJs),
+                ("coverDecodeJs", source.coverDecodeJs),
+                ("jsLib", source.jsLib),
+                ("bookSourceComment", source.bookSourceComment),
+                ("variableComment", source.variableComment),
+                ("variable", source.variable),
+                ("searchUrl", source.searchUrl),
+                ("exploreUrl", source.exploreUrl),
+                ("exploreScreen", source.exploreScreen),
+            ]
+            for (key, value) in strings {
+                if let value { d[key] = value }
+            }
+            let rules: [(String, Data?)] = [
+                ("ruleSearch", source.ruleSearchData),
+                ("ruleExplore", source.ruleExploreData),
+                ("ruleBookInfo", source.ruleBookInfoData),
+                ("ruleToc", source.ruleTocData),
+                ("ruleContent", source.ruleContentData),
+                ("ruleReview", source.ruleReviewData),
+            ]
+            for (key, data) in rules {
+                if let data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) {
+                    d[key] = obj
+                }
+            }
+            return d
+        }
         do {
-            return try encoder.encode(exportSources)
+            return try JSONSerialization.data(
+                withJSONObject: dicts,
+                options: [.prettyPrinted, .sortedKeys])
         } catch {
             errorMessage = "导出失败：\(error.localizedDescription)"
             return nil

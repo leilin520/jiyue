@@ -55,13 +55,53 @@ enum JiyueVideoBook {
             var url = String(text[r])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             var headers: [String: String] = [:]
-            // url,{"headers":{...}} 后缀
-            if let comma = url.range(of: ",{") {
-                let tail = String(url[comma.lowerBound...].dropFirst())
-                if let data = tail.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let h = obj["headers"] as? [String: Any] {
-                    for (k, v) in h { headers[k] = "\(v)" }
+            // url,{"headers":{...}} 后缀。深审修复（1.11.0）：正则捕获
+            // [^"]+ 遇 JSON 内层引号即截断（如 <video src="url,{...}">），
+            // 捕获尾巴只剩 ",{"，旧写法解析失败后把带 ",{" 的脏 URL
+            // 交给播放器必播不了。改从原文 match 处起找 ",{" 并按
+            // 花括号配平（跳过字符串内括号）截完整 JSON 再解析；
+            // 解析仍失败也至少把 URL 在 ",{" 处截干净。
+            if url.contains(",{") {
+                // match.range 是 UTF-16 偏移，必须经 Range 转换，
+                // 不能 offsetBy（正文含中文/emoji 时错位甚至越界）
+                let searchStart = Range(match.range, in: text)?.lowerBound
+                    ?? text.startIndex
+                if let comma = text.range(of: ",{",
+                                          range: searchStart..<text.endIndex) {
+                    var depth = 0
+                    var inString = false
+                    var escaped = false
+                    var end: String.Index?
+                    var i = text.index(after: comma.lowerBound)
+                    while i < text.endIndex {
+                        let c = text[i]
+                        if escaped {
+                            escaped = false
+                        } else if c == "\\" && inString {
+                            escaped = true
+                        } else if c == "\"" {
+                            inString.toggle()
+                        } else if !inString && c == "{" {
+                            depth += 1
+                        } else if !inString && c == "}" {
+                            depth -= 1
+                            if depth == 0 {
+                                end = text.index(after: i)
+                                break
+                            }
+                        }
+                        i = text.index(after: i)
+                    }
+                    if let end {
+                        let json = String(text[text.index(after: comma.lowerBound)..<end])
+                        if let data = json.data(using: .utf8),
+                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let h = obj["headers"] as? [String: Any] {
+                            for (k, v) in h { headers[k] = "\(v)" }
+                        }
+                    }
+                }
+                if let comma = url.range(of: ",{") {
                     url = String(url[..<comma.lowerBound])
                 }
             }
@@ -78,9 +118,21 @@ struct VideoReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showingChapterList = false
     @State private var showingChangeSource = false
+    // 深审修复（1.11.0）：分发条件会误伤普通小说源（ruleContent 用
+    // startBrowserAwait 过验证、分组含「影视」等），必须有文本阅读
+    // 出口，否则整本书读不了
+    @State private var useTextReader = false
     let book: Book
 
     var body: some View {
+        if useTextReader {
+            ReaderView(book: book)
+        } else {
+            videoBody
+        }
+    }
+
+    private var videoBody: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             VStack(spacing: 0) {
@@ -141,6 +193,8 @@ struct VideoReaderView: View {
                             .buttonStyle(.borderedProminent)
                             Button("换源") { showingChangeSource = true }
                                 .buttonStyle(.bordered).tint(.white)
+                            Button("文本阅读") { useTextReader = true }
+                                .buttonStyle(.bordered).tint(.white)
                         }
                     }
                     Spacer()
@@ -162,6 +216,9 @@ struct VideoReaderView: View {
                         }
                         .disabled(!viewModel.hasPreviousChapter || viewModel.isLoading)
                         .opacity(!viewModel.hasPreviousChapter ? 0.4 : 1)
+                        barButton(icon: "text.book.closed", title: "文本") {
+                            useTextReader = true
+                        }
                         barButton(icon: "chevron.right", title: "下一集") {
                             Task { await viewModel.loadNextChapter() }
                         }

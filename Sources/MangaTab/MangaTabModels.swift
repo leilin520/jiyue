@@ -298,11 +298,58 @@ final class MangaTabAppState: ObservableObject {
             return (try? context.fetch(request)) ?? []
         }
 
+        var changed = false
+
+        // 0) 同 kind+id 重复记录去重（优先保留物化记录）：若一份
+        //    物化记录 + 一份无标记副本并存，无标记那份会被第 1 步
+        //    当旧遗留迁回主存储，在「我的」删掉的源照样复活。
+        var deduped: [MangaTabSourceRecord] = []
+        var indexByKey: [String: Int] = [:]
+        for record in sources {
+            let key = "\(record.kind.rawValue)|\(record.id)"
+            if let i = indexByKey[key] {
+                if record.kind == .legado, record.fromMainStore ?? false,
+                   !(deduped[i].fromMainStore ?? false) {
+                    deduped[i] = record
+                }
+                changed = true
+            } else {
+                indexByKey[key] = deduped.count
+                deduped.append(record)
+            }
+        }
+        if deduped.count != sources.count { sources = deduped }
+
         // 1) 漫画页本地已有的 type=2 阅读源（旧两套存储遗留）先迁入
-        //    主存储，之后统一以主存储为准，不丢源
+        //    主存储，之后统一以主存储为准，不丢源。
+        //    深审修复（1.11.0）：必须排除 fromMainStore 物化记录——
+        //    否则在「我的→书源管理」删掉/改类型的漫画源，下次同步
+        //    会被本地物化记录写回主存储复活，永远删不掉。
         let existingMainURLs = Set(fetchMainMangaSources().map(\.bookSourceUrl))
+        // 主存储里已有同 URL 但类型已改成非漫画（type!=2）的，
+        // 是用户在「我的」改的类型：本地副本直接移除，绝不能
+        // 迁回并把类型强行翻回 2（writeLegadoRecordToMainStore
+        // 恒写 type=2）。只查候选 URL，不全量拉主存储。
+        let candidateIDs = sources.filter {
+            $0.kind == .legado && !($0.fromMainStore ?? false)
+                && isMangaLegado($0) && !existingMainURLs.contains($0.id)
+        }.map(\.id)
+        if !candidateIDs.isEmpty {
+            let request: NSFetchRequest<BookSource> = BookSource.fetchRequest()
+            request.predicate = NSPredicate(
+                format: "bookSourceUrl IN %@", candidateIDs)
+            let retypedIDs = Set(((try? context.fetch(request)) ?? [])
+                .map(\.bookSourceUrl))
+            if !retypedIDs.isEmpty {
+                sources.removeAll {
+                    $0.kind == .legado && retypedIDs.contains($0.id)
+                }
+                changed = true
+            }
+        }
         var migrated = false
         for record in sources where record.kind == .legado
+            && !(record.fromMainStore ?? false)
             && isMangaLegado(record) && !existingMainURLs.contains(record.id) {
             writeLegadoRecordToMainStore(record, save: false)
             migrated = true
@@ -312,11 +359,14 @@ final class MangaTabAppState: ObservableObject {
         // 2) 主存储 type=2 全量物化进漫画列表
         let mains = fetchMainMangaSources()
         let mainIDs = Set(mains.map(\.bookSourceUrl))
-        var changed = false
-        // 主存储里已删/已改类型（不再是漫画源）的物化记录移除
+        // 主存储里已删/已改类型（不再是漫画源）的记录移除：
+        // 物化记录之外，第 1 步迁移失败的无标记残留（payload
+        // 无 URL 等）也一并移除，不留在漫画列表里删不掉。
+        // 合法旧遗留已在第 1 步迁入主存储、出现在 mainIDs 里，
+        // 不受影响。
         let countBefore = sources.count
         sources.removeAll {
-            $0.kind == .legado && ($0.fromMainStore ?? false)
+            $0.kind == .legado && isMangaLegado($0)
                 && !mainIDs.contains($0.id)
         }
         if sources.count != countBefore { changed = true }
@@ -342,6 +392,22 @@ final class MangaTabAppState: ObservableObject {
             saveAll()
             legadoSyncVersion += 1
         }
+        // 当前选中源被删/被禁用时切到剩余第一个启用源，
+        // 一个不剩则置空走空状态，不留指向已删源的选中 id
+        fixDiscoverSelection()
+    }
+
+    /// 发现页选中源自愈：选中 id 已不存在/类型不符/已禁用时，
+    /// 切到当前类型第一个启用源；无启用源置 nil（空状态）。
+    /// 发现页 currentSource 本有同样的回退，这里把状态本身
+    /// 也修干净，避免删源后选中 id 悬空、源重加时又被选中。
+    func fixDiscoverSelection() {
+        let enabled = enabledSources(of: discoverKind)
+        if let id = discoverSourceID,
+           enabled.contains(where: { $0.id == id }) {
+            return
+        }
+        discoverSourceID = enabled.first?.id
     }
 
     /// 主存储 BookSource → 漫画阅读源记录（payload 为完整 Legado
@@ -569,8 +635,8 @@ final class MangaTabAppState: ObservableObject {
             deleteFromMainStore(urls: [id])
         }
         sources.removeAll { $0.id == id && $0.kind == kind }
-        if discoverSourceID == id { discoverSourceID = nil }
         saveAll()
+        fixDiscoverSelection()
     }
 
     func setSourceEnabled(id: String, kind: MangaTabSourceKind, enabled: Bool) {
@@ -580,6 +646,8 @@ final class MangaTabAppState: ObservableObject {
             if kind == .legado, sources[i].fromMainStore ?? false {
                 updateMainStoreEnabled(urls: [id], enabled: enabled)
             }
+            // 禁用的正是当前选中源时切到剩余启用源/空状态
+            fixDiscoverSelection()
         }
     }
 
@@ -596,6 +664,7 @@ final class MangaTabAppState: ObservableObject {
             }.map(\.id))
             updateMainStoreEnabled(urls: urls, enabled: enabled)
         }
+        fixDiscoverSelection()
     }
 
     /// 批量删除（多选模式）。
@@ -608,8 +677,8 @@ final class MangaTabAppState: ObservableObject {
             deleteFromMainStore(urls: urls)
         }
         sources.removeAll { $0.kind == kind && ids.contains($0.id) }
-        if let current = discoverSourceID, ids.contains(current) { discoverSourceID = nil }
         saveAll()
+        fixDiscoverSelection()
     }
 
     func setCheckResult(id: String, kind: MangaTabSourceKind, ok: Bool, message: String) {

@@ -14,7 +14,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "1.11.0"
+        version: "1.12.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -73,9 +73,21 @@ final class JiyueChrome: ObservableObject {
     static let shared = JiyueChrome()
     @Published var readerActive = false
     /// IPA「我的」二级页面深度：>0 时根顶栏「我的」大字隐藏、
-    /// 页面整体上移，二级页只留自己的导航条。由设置页各
-    /// NavigationLink 目的地 onAppear/onDisappear 计数。
+    /// 页面整体上移，二级页只留自己的导航条。由「我的」根页
+    /// List 的 onAppear（=0）/onDisappear（=1）驱动：根页出现
+    /// 在返回转场开始时触发，大字随转场同步展开；旧版靠二级页
+    /// onDisappear 计数，转场结束才触发，大字迟到闪一下，且
+    /// 二级页再推三级页时计数被中间页的消失/出现搅乱。
     @Published var mySubpageDepth = 0
+
+    /// 深度变更带动画：顶栏高度折叠/展开与导航转场同步进行。
+    /// 只在深度真正变化时动画，切 tab 改 selection 不触发。
+    func setMySubpageDepth(_ depth: Int) {
+        guard mySubpageDepth != depth else { return }
+        withAnimation(.easeInOut(duration: 0.35)) {
+            mySubpageDepth = depth
+        }
+    }
 }
 
 struct JiyueRootView: View {
@@ -86,11 +98,33 @@ struct JiyueRootView: View {
     /// 已访问过的页才构建；构建后保活冻结，不再销毁重建
     @State private var visitedPages: Set<Int> = [0]
 
+    /// IPA「我的」二级页时顶栏大字隐藏（页面上移，规格不变），
+    /// 但顶栏视图常驻不移除：只折叠高度+透明。旧版整条 if 移除，
+    /// 返回时等二级页 onDisappear（转场结束）才重新插入重建，
+    /// 大字迟到、页面跳一下（闪烁）。常驻后返回转场开始即随
+    /// 深度归零动画展开（深度改由「我的」根页出现/消失驱动，
+    /// 见 MainTabView SettingsView），与导航转场同步。
+    #if JIYUE_APP
+    private var mySubpageTitleHidden: Bool {
+        selection == 4 && chrome.mySubpageDepth > 0
+    }
+    #endif
+
     var body: some View {
         VStack(spacing: 0) {
-            if !chrome.readerActive
-                && !(selection == 4 && chrome.mySubpageDepth > 0) {
+            if !chrome.readerActive {
+                #if JIYUE_APP
                 topBar
+                    // IPA 顶栏总高 62（60 + 顶部 2）；二级页折到 0
+                    // 上移页面，大字本体不销毁、只透明不可点
+                    .frame(height: mySubpageTitleHidden ? 0 : 62)
+                    .opacity(mySubpageTitleHidden ? 0 : 1)
+                    .clipped()
+                    .allowsHitTesting(!mySubpageTitleHidden)
+                    .accessibilityHidden(mySubpageTitleHidden)
+                #else
+                topBar
+                #endif
             }
             ZStack {
                 if visitedPages.contains(0) {
@@ -297,11 +331,11 @@ struct JiyueRootView: View {
             // 放大到 20。
             #if JIYUE_APP
             if selection == 3 {
-                // 漫画页添加 ven 源 + 功能菜单直接渲染在顶栏，
-                // selection==3 时恒显示，不走 trailing 注册
-                // （注册 AnyView 切页后被覆盖/切回重注册被墓碑吞，
-                // 表现为只第一次显示）。动作经 JiyueTopBarState
-                // 开关跨到 MangaTabRootView 执行。
+                // 漫画页功能菜单直接渲染在顶栏，selection==3 时
+                // 恒显示，不走 trailing 注册（注册 AnyView 切页后
+                // 被覆盖/切回重注册被墓碑吞，表现为只第一次显示）。
+                // 动作经 JiyueTopBarState 开关跨到
+                // MangaTabRootView 执行。
                 mangaTopBarButtons
             } else if topBarState.trailingPage == selection,
                       let trailing = topBarState.trailing {
@@ -319,46 +353,32 @@ struct JiyueRootView: View {
     }
 
     #if JIYUE_APP
-    /// IPA 漫画页顶栏右按钮组：添加 ven 源（本地/网络导入）+
-    /// 功能菜单（书源管理/阅读记录/一键备份/一键恢复）。
+    /// IPA 漫画页顶栏右按钮：只留功能菜单（lei 要求去掉 +
+    /// 导入按钮，顶栏只剩搜索+功能）。ven 源导入入口在功能
+    /// 菜单「ven源管理」里（网络/本地/粘贴导入齐全），导入
+    /// 功能本身不删。备份/恢复只针对 ven 源，文案注明。
     private var mangaTopBarButtons: some View {
-        HStack(spacing: 4) {
-            Menu {
-                Button {
-                    topBarState.mangaVenFileImportPresented = true
-                } label: { Label("本地导入", systemImage: "folder") }
-                Button {
-                    topBarState.mangaVenNetworkImportPresented = true
-                } label: { Label("网络链接导入", systemImage: "globe") }
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 20, weight: .semibold))
-                    .frame(width: 32, height: 42)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("添加 ven 源")
-            Menu {
-                Button {
-                    topBarState.mangaSourceManagerPresented = true
-                } label: { Label("ven源管理", systemImage: "books.vertical") }
-                Button {
-                    topBarState.mangaHistoryPresented = true
-                } label: { Label("阅读记录", systemImage: "clock.arrow.circlepath") }
-                Divider()
-                Button {
-                    topBarState.mangaBackupRequestCount += 1
-                } label: { Label("一键备份", systemImage: "square.and.arrow.up") }
-                Button {
-                    topBarState.mangaRestorePresented = true
-                } label: { Label("一键恢复", systemImage: "square.and.arrow.down") }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.system(size: 20, weight: .medium))
-                    .frame(width: 32, height: 42)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("漫画功能菜单")
+        Menu {
+            Button {
+                topBarState.mangaSourceManagerPresented = true
+            } label: { Label("ven源管理", systemImage: "books.vertical") }
+            Button {
+                topBarState.mangaHistoryPresented = true
+            } label: { Label("阅读记录", systemImage: "clock.arrow.circlepath") }
+            Divider()
+            Button {
+                topBarState.mangaBackupRequestCount += 1
+            } label: { Label("一键备份 ven 源", systemImage: "square.and.arrow.up") }
+            Button {
+                topBarState.mangaRestorePresented = true
+            } label: { Label("一键恢复 ven 源", systemImage: "square.and.arrow.down") }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 20, weight: .medium))
+                .frame(width: 32, height: 42)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel("漫画功能菜单")
     }
     #endif
 

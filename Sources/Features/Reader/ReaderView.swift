@@ -58,7 +58,8 @@ struct ReaderView: View {
                 // 物理边缘量起，要靠它把页眉/页脚推出安全区贴边。
                 PagedReaderView(viewModel: viewModel,
                                 safeAreaInsets: geometry.safeAreaInsets,
-                                statusBarVisible: showUI) {
+                                statusBarVisible: showUI
+                                    || layoutStore.config.showSystemStatusBar) {
                     autoPageTurnManager.handleTouch()
                     withAnimation { showUI.toggle() }
                 }
@@ -328,7 +329,8 @@ struct ReaderView: View {
                 JiyueChrome.shared.readerActive = false
             }
         }
-        .statusBar(hidden: !showUI)
+        // 系统状态栏开关开时常显；关时现状（菜单唤出才显示）
+        .statusBar(hidden: !(showUI || layoutStore.config.showSystemStatusBar))
     }
 
     /// 全屏背景：背景图生效时整图层（ReaderBackgroundLayer 自带
