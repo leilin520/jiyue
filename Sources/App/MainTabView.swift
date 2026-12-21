@@ -330,7 +330,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.14.0")
+                        Text("1.15.0")
                             .foregroundColor(.secondary)
                     }
                     
@@ -387,7 +387,7 @@ struct AboutView: View {
                         .font(.title)
                         .fontWeight(.bold)
                     
-                    Text("版本 1.8.0")
+                    Text("版本 1.15.0")
                         .font(.headline)
                         .foregroundColor(.secondary)
                     

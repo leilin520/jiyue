@@ -14,7 +14,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "1.14.0"
+        version: "1.15.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -55,7 +55,7 @@ public final class JiyueModule: GnoixModule {
 /// 右上角，无底部栏、无漫画页。
 /// IPA 版（JIYUE_APP）：顶栏无整条胶囊底——左边是当前页二字标题
 /// （书架/发现/订阅/漫画），右边搜索+功能按钮一组独立胶囊气泡；
-/// 「我的」页顶栏只留居中的「我的」二字（无图标/搜索/气泡）。
+/// 「我的」页上方无大字（lei 取消），顶栏整条折叠。
 /// 底部五栏导航 书架/发现/订阅/漫画/我的；
 /// 漫画页为移植的漫画插件（Sources/MangaTab/，阅读+Venera 两类源），
 /// 我的为现有设置页（阅读统计入口在其中）。
@@ -104,15 +104,12 @@ struct JiyueRootView: View {
     /// 已访问过的页才构建；构建后保活冻结，不再销毁重建
     @State private var visitedPages: Set<Int> = [0]
 
-    /// IPA「我的」二级页时顶栏大字隐藏（页面上移，规格不变），
-    /// 但顶栏视图常驻不移除：只折叠高度+透明。旧版整条 if 移除，
-    /// 返回时等二级页 onDisappear（转场结束）才重新插入重建，
-    /// 大字迟到、页面跳一下（闪烁）。常驻后返回转场开始即随
-    /// 深度归零动画展开（深度改由「我的」根页出现/消失驱动，
-    /// 见 MainTabView SettingsView），与导航转场同步。
+    /// IPA「我的」页上方不放「我的」大字（lei 要求取消，
+    /// 其余四页大字保留）：我的页整条顶栏折叠为 0 高，
+    /// 根页与二级页都一样，二级页只留自己的导航标题/返回。
     #if JIYUE_APP
-    private var mySubpageTitleHidden: Bool {
-        selection == 4 && chrome.mySubpageDepth > 0
+    private var myTopBarHidden: Bool {
+        selection == 4
     }
     #endif
 
@@ -121,24 +118,21 @@ struct JiyueRootView: View {
             if !chrome.readerActive {
                 #if JIYUE_APP
                 topBar
-                    // IPA 顶栏总高 62（60 + 顶部 2）；二级页折到 0
-                    // 上移页面，大字本体不销毁、只透明不可点
-                    .frame(height: mySubpageTitleHidden ? 0 : 62)
-                    .opacity(mySubpageTitleHidden ? 0 : 1)
+                    // IPA 顶栏总高 62（60 + 顶部 2）；我的页
+                    // 无大字，整条折到 0，页面上移
+                    .frame(height: myTopBarHidden ? 0 : 62)
+                    .opacity(myTopBarHidden ? 0 : 1)
                     .clipped()
-                    .allowsHitTesting(!mySubpageTitleHidden)
-                    .accessibilityHidden(mySubpageTitleHidden)
+                    .allowsHitTesting(!myTopBarHidden)
+                    .accessibilityHidden(myTopBarHidden)
                 #else
                 topBar
                 #endif
             }
-            // 页面区单独成 Equatable 视图：根视图因顶栏注册/
-            // 「我的」二级深度等状态重渲染时，selection/visited
-            // 没变就整区跳过 body 求值，不再连带五页（书架网格/
-            // 发现/订阅/漫画/我的导航栈）一起重算——旧版每次
-            // 一级↔二级切换深度发布都全页重渲染，是切换卡顿
-            // 的一环。各页内部观察的状态（背景/主题/源表等）
-            // 仍由各页自己订阅更新，不受影响。
+            // 页面区结构回到 1.12：普通 ZStack 墓碑容器。
+            // 1.13 的 Equatable 跳过重渲染 + 非当前页固定屏高
+            // + GeometryReader 钉尺寸弄坏了布局（分类行被裁、
+            // 二级页标题压扁），lei 要求 UI 回 1.12，整组撤掉。
             JiyuePagesView(selection: selection,
                            visitedPages: visitedPages)
             #if JIYUE_APP
@@ -174,16 +168,16 @@ struct JiyueRootView: View {
     #if JIYUE_APP
     /// IPA 版顶栏（lei 截图要求）：整条胶囊导航底去掉。书架/发现/
     /// 订阅/漫画页左边改对应二字标题（不再放自定义图标），右边
-    /// 搜索+当前页功能按钮做一组独立胶囊气泡；「我的」页上面导航
-    /// 条整条删除，只把「我的」二字上移到这一行居中（设置页自己的
-    /// 导航标题在 MainTabView 里同步隐藏，避免上下两个「我的」）。
+    /// 搜索+当前页功能按钮做一组独立胶囊气泡；「我的」页上方
+    /// 无大字、顶栏整条折叠（设置页自己的导航标题在
+    /// MainTabView 里同步隐藏）。
     /// 插件版顶栏在 #else 分支，不受影响。
     private var topBar: some View {
         Group {
             if selection == 4 {
-                Text("我的")
-                    .font(.system(size: 34, weight: .bold))
-                    .frame(maxWidth: .infinity)
+                // 我的页上方无大字（lei 取消），顶栏整条已在
+                // 根视图折叠为 0 高，这里不渲染任何内容
+                EmptyView()
             } else {
                 HStack(spacing: 0) {
                     // 左上角二字大标题（书架/发现/订阅/漫画，约 34pt 粗体）
@@ -449,72 +443,44 @@ struct JiyueRootView: View {
 
 // MARK: - 墓碑页面区
 
-/// 五页（插件版三页）墓碑容器。Equatable：selection/visited
-/// 没变时 SwiftUI 跳过 body 求值，根视图因顶栏/深度等状态
-/// 重渲染不再连带全部页面重算（见 JiyueRootView 调用处）。
-private struct JiyuePagesView: View, Equatable {
+/// 五页（插件版三页）墓碑容器，1.12 结构：普通 ZStack，
+/// 页面区尺寸由根 VStack 剩余空间决定，子页不固定屏高、
+/// 不跳过重渲染（1.13 那组性能改动弄坏布局，已撤）。
+private struct JiyuePagesView: View {
     let selection: Int
     let visitedPages: Set<Int>
 
-    static func == (lhs: JiyuePagesView, rhs: JiyuePagesView) -> Bool {
-        lhs.selection == rhs.selection
-            && lhs.visitedPages == rhs.visitedPages
-    }
-
     var body: some View {
-        // GeometryReader 钉死页面区尺寸 = VStack 分给它的剩余
-        // 空间。1.13 回归根因：非当前页 .frame(height: 屏高)
-        // 直接挂在 ZStack 子页上，ZStack 按最大子页定尺寸，
-        // 页面区被撑到整屏高，VStack 总高超屏，顶栏大字和
-        // 底部导航被挤出屏幕上下（发现/订阅/漫画/我的全中，
-        // 切不了页）。现在页面区尺寸由 GeometryReader 决定、
-        // 与子页无关，非当前页固定屏高只在区内溢出被裁，
-        // 不再参与外层布局；顶栏折叠动画逐帧改的也只是
-        // GeometryReader 的高，非当前页仍不重排。
-        GeometryReader { geometry in
-            ZStack {
-                if visitedPages.contains(0) {
-                    JiyueTombstonePage(index: 0, active: selection == 0)
-                }
-                if visitedPages.contains(1) {
-                    JiyueTombstonePage(index: 1, active: selection == 1)
-                }
-                if visitedPages.contains(2) {
-                    JiyueTombstonePage(index: 2, active: selection == 2)
-                }
-                #if JIYUE_APP
-                // IPA 版五栏：3 漫画（MangaTab，阅读+Venera 两类源）/
-                // 4 我的（现有设置页，阅读统计入口在其中）。
-                // 插件版无此两页，顶栏三栏不变。
-                if visitedPages.contains(3) {
-                    JiyueTombstonePage(index: 3, active: selection == 3)
-                }
-                if visitedPages.contains(4) {
-                    JiyueTombstonePage(index: 4, active: selection == 4)
-                }
-                #endif
+        ZStack {
+            if visitedPages.contains(0) {
+                JiyueTombstonePage(index: 0, active: selection == 0)
             }
-            .frame(width: geometry.size.width,
-                   height: geometry.size.height)
-            .clipped()
+            if visitedPages.contains(1) {
+                JiyueTombstonePage(index: 1, active: selection == 1)
+            }
+            if visitedPages.contains(2) {
+                JiyueTombstonePage(index: 2, active: selection == 2)
+            }
+            #if JIYUE_APP
+            // IPA 版五栏：3 漫画（MangaTab，阅读+Venera 两类源）/
+            // 4 我的（现有设置页，阅读统计入口在其中）。
+            // 插件版无此两页，顶栏三栏不变。
+            if visitedPages.contains(3) {
+                JiyueTombstonePage(index: 3, active: selection == 3)
+            }
+            if visitedPages.contains(4) {
+                JiyueTombstonePage(index: 4, active: selection == 4)
+            }
+            #endif
         }
     }
 }
 
 /// 单个墓碑页：非当前页透明、不可交互、辅助功能隐藏，并通过
 /// jiyuePageActive 通知页面冻结（取消网络任务/不刷新）。
-/// Equatable（index+active）：切页时只有切出/切入两页重算
-/// body，其余页跳过；根视图其它状态变化整区已在
-/// JiyuePagesView 层跳过。各页自己观察的状态变化仍直达
-/// 各页，不经这里。
-private struct JiyueTombstonePage: View, Equatable {
+private struct JiyueTombstonePage: View {
     let index: Int
     let active: Bool
-
-    static func == (lhs: JiyueTombstonePage,
-                    rhs: JiyueTombstonePage) -> Bool {
-        lhs.index == rhs.index && lhs.active == rhs.active
-    }
 
     var body: some View {
         content
@@ -523,21 +489,6 @@ private struct JiyueTombstonePage: View, Equatable {
             .allowsHitTesting(active)
             .accessibilityHidden(!active)
             .zIndex(active ? 1 : 0)
-            #if JIYUE_APP
-            // IPA 一级↔二级切换时顶栏高度 62↔0 带动画，页面区
-            // 高度随之逐帧变化。旧版五页都在 ZStack 里跟着逐帧
-            // 重排（各页 List/网格/背景图全重算），是切换卡顿
-            // 主因之一。非当前页固定为屏高：容器高度怎么变它
-            // 都不重排（多出部分被 JiyuePagesView 裁掉、且
-            // 本就透明不可点），逐帧重排只剩当前页一页；
-            // 切到它时高度切回容器高，一次重排。transaction
-            // 关掉非当前页的隐式动画，免得它在动画事务里跟着
-            // 插值布局。
-            .frame(height: active ? nil : UIScreen.main.bounds.height)
-            .transaction { transaction in
-                if !active { transaction.animation = nil }
-            }
-            #endif
     }
 
     @ViewBuilder
