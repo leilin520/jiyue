@@ -128,7 +128,11 @@ struct DataSettingsView: View {
 
     private func refresh() {
         bookCount = JiyueBackupEngine.bookCount
-        cacheSize = JiyueCacheService.totalCacheSize
+        // 缓存大小后台枚举：旧版 onAppear 主线程同步遍历整个
+        // 缓存目录，推入本页转场被堵住卡一下；数字算完再刷
+        Task { @MainActor in
+            cacheSize = await JiyueCacheService.totalCacheSizeInBackground()
+        }
         let server = UserDefaults.standard.string(forKey: WebDAVSettingsStore.serverURLKey) ?? ""
         webDAVConfigured = !server.trimmingCharacters(in: .whitespaces).isEmpty
         if defaultCacheChapters == 0 {
@@ -140,7 +144,9 @@ struct DataSettingsView: View {
 
     private func clearCache() {
         let freed = JiyueCacheService.clearReadingCache()
-        cacheSize = JiyueCacheService.totalCacheSize
+        Task { @MainActor in
+            cacheSize = await JiyueCacheService.totalCacheSizeInBackground()
+        }
         alertMessage = "已清理阅读缓存，释放 \(JiyueCacheService.formatted(freed))"
     }
 }

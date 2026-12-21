@@ -43,6 +43,12 @@ class ElementContext {
     /// 如歪瑞古德 src.match(/qTcms_S_m_murl_e="..."/)）。
     /// 列表项上下文为 nil，src 回退到元素本身的文本。
     var rawText: String?
+    /// JS 里的 chapter/book 桩字段：视频源正文脚本常用
+    /// java.startBrowser(url, chapter.title)，目录 chapterUrl
+    /// 脚本也可能读 chapter.title 拼地址。旧桩 title 恒空串。
+    var chapterTitle: String?
+    var chapterUrl: String?
+    var bookName: String?
 
     init(element: Any, baseUrl: String? = nil) {
         self.element = element
@@ -456,7 +462,8 @@ class RuleEngine {
             let rest = String(rule[close.upperBound...])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let transformed = Self.evalJS(js, elementContext: bodyContext(),
-                                          baseUrl: baseUrl, fallbackToResult: true)
+                                          baseUrl: baseUrl, fallbackToResult: true,
+                                          listResult: rest.isEmpty)
             if rest.isEmpty {
                 return stamp(Self.elementsFromJSResult(transformed, baseUrl: baseUrl))
             }
@@ -472,7 +479,7 @@ class RuleEngine {
         if rule.lowercased().hasPrefix("@js:") || rule.hasPrefix("<js>") {
             let js = String(rule.dropFirst(4))
             let transformed = Self.evalJS(js, elementContext: bodyContext(),
-                                          baseUrl: baseUrl)
+                                          baseUrl: baseUrl, listResult: true)
             return stamp(Self.elementsFromJSResult(transformed, baseUrl: baseUrl))
         }
 
@@ -504,11 +511,15 @@ class RuleEngine {
                    let close = rule.range(of: "</js>",
                                           range: marker.range.upperBound..<rule.endIndex) {
                     let js = String(rule[marker.range.upperBound..<close.lowerBound])
-                    let jsResult = Self.evalJS(
-                        js, elementContext: bodyContext(), baseUrl: baseUrl,
-                        fallbackToResult: true, resultOverride: resultText)
                     let tail = String(rule[close.upperBound...])
                         .trimmingCharacters(in: .whitespacesAndNewlines)
+                    // 后面还有选择器/JSONPath 尾巴时 JS 结果是中间
+                    // 文本（HTML 拼串/JSON 文本），不能按列表模式
+                    // 把数组 JSON 化，否则尾巴规则选不到元素
+                    let jsResult = Self.evalJS(
+                        js, elementContext: bodyContext(), baseUrl: baseUrl,
+                        fallbackToResult: true, resultOverride: resultText,
+                        listResult: tail.isEmpty || tail.hasPrefix("##"))
                     if tail.isEmpty { return finish(jsResult) }
                     if tail.hasPrefix("##") {
                         return finish(Self.applyReplaceSuffix(jsResult, tail: tail))
@@ -521,7 +532,8 @@ class RuleEngine {
                 let js = String(rule[marker.range.upperBound...])
                 let jsResult = Self.evalJS(
                     js, elementContext: bodyContext(), baseUrl: baseUrl,
-                    fallbackToResult: true, resultOverride: resultText)
+                    fallbackToResult: true, resultOverride: resultText,
+                    listResult: true)
                 return finish(jsResult)
             }
         }
@@ -603,9 +615,13 @@ class RuleEngine {
         }
     }
 
-    /// JS 列表规则的返回值 → 元素列表：JSON 数组逐项成元素（字典/标量
-    /// 都保留，后续 getString/@js 再取字段），JSON 对象单元素，
-    /// 其余非空字符串按单个 HTML 片段处理。
+    /// JS 列表规则的返回值 → 元素列表：JSON 数组逐项成元素（字典/
+    /// 字符串/数字标量都保留，如 @js:[1] 产生 1 个值为 1 的元素，
+    /// 后续 chapterName/chapterUrl 再用 @get/@js/java.get 取集名与
+    /// 播放页 URL），JSON 对象单元素，其余非空字符串按单个
+    /// HTML 片段处理。JS 直接 return 数组时 evalJS 列表模式先
+    /// JSON.stringify 整数组再到这里逐项拆（旧版逐项拼串，
+    /// ["a","b"] / [{...},{...}] 都塌成 1 个字符串元素）。
     private static func elementsFromJSResult(_ text: String,
                                              baseUrl: String?) -> [ElementContext] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -614,7 +630,9 @@ class RuleEngine {
            let data = trimmed.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) {
             if let array = json as? [Any] {
-                return array.map { ElementContext(element: $0, baseUrl: baseUrl) }
+                return array
+                    .filter { !($0 is NSNull) }
+                    .map { ElementContext(element: $0, baseUrl: baseUrl) }
             }
             return [ElementContext(element: json, baseUrl: baseUrl)]
         }
@@ -1530,10 +1548,15 @@ class RuleEngine {
     ///   返回值且没改 result 时把原 result 交给后续规则继续提取。
     /// - resultOverride: 链式 JS 时 result 是前段规则的求值结果，
     ///   不是元素本身的 HTML/JSON 文本。
+    /// - listResult: 列表规则（getElements）专用。JS return 数组/
+    ///   对象时整段 JSON.stringify 交 elementsFromJSResult 逐项
+    ///   拆元素；字段规则（getString）保持逐项换行拼串语义
+    ///   （正文图片 URL 数组靠它），不能一并改。
     private static func evalJS(_ js: String, elementContext: ElementContext,
                                baseUrl: String?,
                                fallbackToResult: Bool = false,
-                               resultOverride: String? = nil) -> String {
+                               resultOverride: String? = nil,
+                               listResult: Bool = false) -> String {
         guard let ctx = makeJSContext() else { return "" }
         // java.getElements 注册表只活在本次求值内：旧版是进程级
         // 静态表、最多保留 2000 个 ElementContext，每个都引用着
@@ -1578,6 +1601,12 @@ class RuleEngine {
         var java = {
           log: function() {}, toast: function() {},
           longToast: function() {},
+          // 视频源正文脚本靠 startBrowser 把直链交给外部播放器，
+          // 随后 return 带直链的文本。己阅内嵌播放靠 return 文本
+          // 提取直链，这里必须无操作垫上：旧桩缺此方法整段脚本
+          // TypeError，直链 return 永远执行不到。
+          startBrowser: function() { return ""; },
+          startBrowserAwait: function() { return ""; },
           put: function(k, v) { return v; }, get: function() { return ""; },
           ajax: function() { return ""; }, getString: function() { return ""; },
           base64Decode: function(s) { return s; },
@@ -1604,11 +1633,17 @@ class RuleEngine {
           get: function() { return ""; }, put: function() {},
           delete: function() {}, getFile: function() { return ""; }
         };
-        var book = { type: 0, name: "", author: "", origin: "",
+        var book = { type: 0,
+                     name: \(jsStringLiteral(elementContext.bookName ?? "")),
+                     author: "", origin: "",
                      bookUrl: baseUrl, tocUrl: "", durChapterIndex: 0,
                      getVariable: function() { return ""; },
                      putVariable: function() {} };
-        var chapter = { title: "", url: baseUrl, index: 0 };
+        var chapter = {
+          title: \(jsStringLiteral(elementContext.chapterTitle ?? "")),
+          url: \(jsStringLiteral(elementContext.chapterUrl
+                                 ?? baseUrl ?? elementContext.baseUrl ?? "")),
+          index: 0 };
         """)
         // java.getString(规则)：在当前元素上求值（如
         // java.getString('$.last_chapter_name')、'class.x@text'），
@@ -1883,12 +1918,14 @@ class RuleEngine {
         }
         let value = Self.evaluateRuleScript(Self.sanitizeJSDeclarations(js), in: ctx)
         if let value, !value.isUndefined, !value.isNull {
-            return Self.jsResultString(value, registry: registry)
+            return Self.jsResultString(value, registry: registry,
+                                       listResult: listResult)
         }
         // 脚本可能只给 result 赋值而不 return
         if let reassigned = ctx.objectForKeyedSubscript("result"),
            !reassigned.isUndefined, !reassigned.isNull {
-            let text = Self.jsResultString(reassigned, registry: registry)
+            let text = Self.jsResultString(reassigned, registry: registry,
+                                           listResult: listResult)
             if text != resultText { return text }
             if fallbackToResult { return resultText }
         }
@@ -1959,9 +1996,12 @@ class RuleEngine {
     }
 
     /// JS 返回值 → 字符串：元素包装对象/数组转 outerHtml 拼串，
-    /// 其余走 jsValueString
+    /// 其余走 jsValueString。listResult（列表规则）时非元素数组
+    /// 整段 JSON.stringify（[1]、["集名",...]、[{title,url},...]
+    /// 逐项成元素），字段规则时逐项换行拼串。
     private static func jsResultString(_ value: JSValue,
-                                       registry: JSElementRegistry) -> String {
+                                       registry: JSElementRegistry,
+                                       listResult: Bool = false) -> String {
         func elementHtml(_ item: JSValue) -> String? {
             guard item.isObject,
                   let id = item.objectForKeyedSubscript("__elementId")?.toString(),
@@ -1970,6 +2010,18 @@ class RuleEngine {
             return elementText(context)
         }
         if let html = elementHtml(value) { return html }
+        if listResult, value.isArray, let array = value.toArray() {
+            let hasElement = array.contains { item in
+                guard let jsItem = JSValue(object: item, in: value.context)
+                else { return false }
+                return elementHtml(jsItem) != nil
+            }
+            if !hasElement {
+                // 空数组 stringify 为 "[]"，elementsFromJSResult
+                // 解析为 0 元素，不会误成 1 个字符串元素
+                return jsValueString(value)
+            }
+        }
         if value.isArray, let array = value.toArray() {
             let parts = array.compactMap { item -> String? in
                 guard let jsItem = JSValue(object: item, in: value.context)

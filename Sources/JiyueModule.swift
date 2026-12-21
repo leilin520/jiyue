@@ -14,7 +14,7 @@ public final class JiyueModule: GnoixModule {
         title: "己阅",
         iconSystemName: "books.vertical.fill",
         order: 130,
-        version: "1.12.0"
+        version: "1.13.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache, .backgroundAudio]
 
@@ -62,9 +62,10 @@ public final class JiyueModule: GnoixModule {
 /// 墓碑模式：各页首次访问才构建，之后保活冻结——非当前页不显示、
 /// 不可交互、不刷新、网络任务由各页按 jiyuePageActive 取消/暂停；
 /// 切回解冻，状态与滚动位置保留，不重建。
-/// 顶栏搜索按当前页分流：书架/发现/我的打开书籍搜索，订阅页打开
-/// 订阅源搜索（见 JiyueTopBarState.rssSearchPresented），IPA 漫画页
-/// 打开漫画搜书（mangaSearchPresented）；
+/// 顶栏搜索按当前页分流：书架/我的打开全局书籍搜索，发现页打开
+/// 只搜发现源的书籍搜索（范围见 DiscoverySearchScopeStore），
+/// 订阅页打开订阅源搜索（见 JiyueTopBarState.rssSearchPresented），
+/// IPA 漫画页打开漫画搜书（mangaSearchPresented）；
 /// 右上角按钮由各页注册（JiyueTopBarState，见 MainTabView.swift）：
 /// 书架 ellipsis.circle 菜单、发现刷新、订阅列表/图册切换与导入、
 /// IPA 漫画功能菜单。阅读时隐藏顶栏（IPA 版同时隐藏底栏）。
@@ -95,6 +96,9 @@ struct JiyueRootView: View {
     @ObservedObject private var topBarState = JiyueTopBarState.shared
     @State private var selection = 0
     @State private var showsSearch = false
+    /// 本次打开搜索的范围：发现页点搜索时取发现源范围快照，
+    /// 书架/我的点搜索为 nil（全局搜索，原样不变）
+    @State private var searchScope: SearchSourceScope?
     /// 已访问过的页才构建；构建后保活冻结，不再销毁重建
     @State private var visitedPages: Set<Int> = [0]
 
@@ -126,29 +130,15 @@ struct JiyueRootView: View {
                 topBar
                 #endif
             }
-            ZStack {
-                if visitedPages.contains(0) {
-                    page(0) { NavigationStack { BookshelfView() } }
-                }
-                if visitedPages.contains(1) {
-                    page(1) { NavigationStack { DiscoveryView() } }
-                }
-                if visitedPages.contains(2) {
-                    page(2) { NavigationStack { RSSSubscriptionView() } }
-                }
-                #if JIYUE_APP
-                // IPA 版五栏：3 漫画（MangaTab，阅读+Venera 两类源）/
-                // 4 我的（现有设置页，阅读统计入口在其中）。
-                // 插件版无此两页，顶栏三栏不变。
-                if visitedPages.contains(3) {
-                    page(3) { MangaTabRootView() }
-                }
-                if visitedPages.contains(4) {
-                    page(4) { SettingsView() }
-                }
-                #endif
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 页面区单独成 Equatable 视图：根视图因顶栏注册/
+            // 「我的」二级深度等状态重渲染时，selection/visited
+            // 没变就整区跳过 body 求值，不再连带五页（书架网格/
+            // 发现/订阅/漫画/我的导航栈）一起重算——旧版每次
+            // 一级↔二级切换深度发布都全页重渲染，是切换卡顿
+            // 的一环。各页内部观察的状态（背景/主题/源表等）
+            // 仍由各页自己订阅更新，不受影响。
+            JiyuePagesView(selection: selection,
+                           visitedPages: visitedPages)
             #if JIYUE_APP
             if !chrome.readerActive {
                 bottomBar
@@ -170,24 +160,14 @@ struct JiyueRootView: View {
             .ignoresSafeArea()
         }
         .sheet(isPresented: $showsSearch) {
-            NavigationStack { SearchResultView() }
+            NavigationStack { SearchResultView(scope: searchScope) }
         }
         .onDisappear {
             URLCache.shared.removeAllCachedResponses()
         }
     }
 
-    /// 墓碑页容器：非当前页透明、不可交互、辅助功能隐藏，并通过
-    /// jiyuePageActive 通知页面冻结（取消网络任务/不刷新）。
-    private func page<Content: View>(_ index: Int,
-                                     @ViewBuilder content: () -> Content) -> some View {
-        content()
-            .environment(\.jiyuePageActive, selection == index)
-            .opacity(selection == index ? 1 : 0)
-            .allowsHitTesting(selection == index)
-            .accessibilityHidden(selection != index)
-            .zIndex(selection == index ? 1 : 0)
-    }
+    // 墓碑页容器见文件末尾 JiyuePagesView / JiyueTombstonePage
 
     #if JIYUE_APP
     /// IPA 版顶栏（lei 截图要求）：整条胶囊导航底去掉。书架/发现/
@@ -312,11 +292,24 @@ struct JiyueRootView: View {
     private var searchAndTrailing: some View {
         HStack(spacing: 4) {
             Button {
-                // 页 3（漫画）仅 IPA 版存在，插件版 selection 永不为 3
+                // 页 3（漫画）仅 IPA 版存在，插件版 selection 永不为 3。
+                // 发现页（1）搜索关联发现源：取发现页发布的源表
+                // 快照（当前选中源优先），只搜发现里有的源；
+                // 书架/我的保持全局搜索。发现页还没发布过范围
+                // （理论上进过发现页就已发布）时给空范围，不
+                // 退化成全局，免得结果里混进发现外的源。
                 switch selection {
+                case 1:
+                    searchScope = DiscoverySearchScopeStore.shared.scope
+                        ?? SearchSourceScope(sourceIds: [],
+                                             prioritySourceId: nil,
+                                             label: "发现")
+                    showsSearch = true
                 case 2: topBarState.rssSearchPresented = true
                 case 3: topBarState.mangaSearchPresented = true
-                default: showsSearch = true
+                default:
+                    searchScope = nil
+                    showsSearch = true
                 }
             } label: {
                 Image(systemName: "magnifyingglass")
@@ -384,6 +377,7 @@ struct JiyueRootView: View {
 
     private var searchAccessibilityLabel: String {
         switch selection {
+        case 1: return "搜索发现书源"
         case 2: return "搜索订阅源"
         case 3: return "搜索漫画"
         default: return "搜索书籍"
@@ -429,6 +423,120 @@ struct JiyueRootView: View {
             Capsule()
                 .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
         }
+    }
+    #endif
+}
+
+// MARK: - 墓碑页面区
+
+/// 五页（插件版三页）墓碑容器。Equatable：selection/visited
+/// 没变时 SwiftUI 跳过 body 求值，根视图因顶栏/深度等状态
+/// 重渲染不再连带全部页面重算（见 JiyueRootView 调用处）。
+private struct JiyuePagesView: View, Equatable {
+    let selection: Int
+    let visitedPages: Set<Int>
+
+    static func == (lhs: JiyuePagesView, rhs: JiyuePagesView) -> Bool {
+        lhs.selection == rhs.selection
+            && lhs.visitedPages == rhs.visitedPages
+    }
+
+    var body: some View {
+        ZStack {
+            if visitedPages.contains(0) {
+                JiyueTombstonePage(index: 0, active: selection == 0)
+            }
+            if visitedPages.contains(1) {
+                JiyueTombstonePage(index: 1, active: selection == 1)
+            }
+            if visitedPages.contains(2) {
+                JiyueTombstonePage(index: 2, active: selection == 2)
+            }
+            #if JIYUE_APP
+            // IPA 版五栏：3 漫画（MangaTab，阅读+Venera 两类源）/
+            // 4 我的（现有设置页，阅读统计入口在其中）。
+            // 插件版无此两页，顶栏三栏不变。
+            if visitedPages.contains(3) {
+                JiyueTombstonePage(index: 3, active: selection == 3)
+            }
+            if visitedPages.contains(4) {
+                JiyueTombstonePage(index: 4, active: selection == 4)
+            }
+            #endif
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if JIYUE_APP
+        // 非当前页固定屏高、比容器高出的部分裁掉（见下）
+        .clipped()
+        #endif
+    }
+}
+
+/// 单个墓碑页：非当前页透明、不可交互、辅助功能隐藏，并通过
+/// jiyuePageActive 通知页面冻结（取消网络任务/不刷新）。
+/// Equatable（index+active）：切页时只有切出/切入两页重算
+/// body，其余页跳过；根视图其它状态变化整区已在
+/// JiyuePagesView 层跳过。各页自己观察的状态变化仍直达
+/// 各页，不经这里。
+private struct JiyueTombstonePage: View, Equatable {
+    let index: Int
+    let active: Bool
+
+    static func == (lhs: JiyueTombstonePage,
+                    rhs: JiyueTombstonePage) -> Bool {
+        lhs.index == rhs.index && lhs.active == rhs.active
+    }
+
+    var body: some View {
+        content
+            .environment(\.jiyuePageActive, active)
+            .opacity(active ? 1 : 0)
+            .allowsHitTesting(active)
+            .accessibilityHidden(!active)
+            .zIndex(active ? 1 : 0)
+            #if JIYUE_APP
+            // IPA 一级↔二级切换时顶栏高度 62↔0 带动画，页面区
+            // 高度随之逐帧变化。旧版五页都在 ZStack 里跟着逐帧
+            // 重排（各页 List/网格/背景图全重算），是切换卡顿
+            // 主因之一。非当前页固定为屏高：容器高度怎么变它
+            // 都不重排（多出部分被 JiyuePagesView 裁掉、且
+            // 本就透明不可点），逐帧重排只剩当前页一页；
+            // 切到它时高度切回容器高，一次重排。transaction
+            // 关掉非当前页的隐式动画，免得它在动画事务里跟着
+            // 插值布局。
+            .frame(height: active ? nil : UIScreen.main.bounds.height)
+            .transaction { transaction in
+                if !active { transaction.animation = nil }
+            }
+            #endif
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if index == 1 {
+            NavigationStack { DiscoveryView() }
+        } else if index == 2 {
+            NavigationStack { RSSSubscriptionView() }
+        } else {
+            extraContent
+        }
+    }
+
+    #if JIYUE_APP
+    @ViewBuilder
+    private var extraContent: some View {
+        if index == 3 {
+            MangaTabRootView()
+        } else if index == 4 {
+            SettingsView()
+        } else {
+            NavigationStack { BookshelfView() }
+        }
+    }
+    #else
+    @ViewBuilder
+    private var extraContent: some View {
+        NavigationStack { BookshelfView() }
     }
     #endif
 }

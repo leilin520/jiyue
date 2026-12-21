@@ -1774,7 +1774,8 @@ struct RssArticleContentView: View {
 /// 能实现的都保留）。全屏走 fullScreenCover 同一 AVPlayer 实例
 /// 接续播放（不重建、不重播），进全屏请求横屏（竖屏视频请求
 /// 竖屏）、退出恢复进入前的方向；插件版在 Gnoix 宿主内方向请求
-/// 被宿主限制时静默失败，全屏页自适应当前方向、视频 aspect fit。
+/// 被宿主限制（窗口仍竖屏）时，横屏视频把整个播放器容器旋转
+/// 90° 宽高互换铺满（控件同步旋转），竖屏视频不旋转。
 struct RssVideoPlayerView: View {
     let urlString: String
     let headers: [String: String]
@@ -1886,16 +1887,21 @@ private struct RssVideoSurfaceView: View {
     @ObservedObject var controller: RssVideoPlayerController
     let isFullscreen: Bool
     let onToggleFullscreen: () -> Void
+    /// 插件版全屏的手动控件安全区（容器旋转时已按旋转方向重映射
+    /// 窗口 insets，见 RssVideoFullscreenView）；nil = 走系统安全区
+    /// （内嵌与 IPA 全屏，行为不变）。非 nil 时本表面 frame 已是
+    /// 铺满尺寸，画面层不再 ignoresSafeArea（旋转后系统安全区
+    /// 方向与容器不一致，靠它扩展会错位）。
+    var contentInsets: EdgeInsets? = nil
 
     var body: some View {
         ZStack {
             // 全屏时画面层铺满含安全区，控件层仍守安全区
             // （横屏刘海/灵动岛不压控件）
-            if isFullscreen {
-                Color.black.ignoresSafeArea()
-            } else {
-                Color.black
-            }
+            Color.black
+                .ignoresSafeArea(
+                    (isFullscreen && contentInsets == nil)
+                        ? SafeAreaRegions.all : SafeAreaRegions())
             if controller.isPiPActive {
                 // 画面已进画中画小窗，本处只留提示，控件仍可操作
                 VStack(spacing: 6) {
@@ -1908,28 +1914,51 @@ private struct RssVideoSurfaceView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: .top)
                 .padding(.top, 48)
-            } else if isFullscreen {
-                RssPlayerLayerView(controller: controller)
-                    .ignoresSafeArea()
             } else {
+                // AVPlayerLayer 的 UIView 随本表面 bounds 铺满
+                // （旋转时 frame 宽高互换，layer 跟随新 bounds），
+                // videoGravity resizeAspect 在新宽高内 aspect fit
                 RssPlayerLayerView(controller: controller)
+                    .ignoresSafeArea(
+                        (isFullscreen && contentInsets == nil)
+                            ? SafeAreaRegions.all : SafeAreaRegions())
             }
             RssVideoControlsView(controller: controller,
                                  isFullscreen: isFullscreen,
                                  onToggleFullscreen: onToggleFullscreen)
+                .padding(contentInsets ?? EdgeInsets())
         }
     }
 }
 
 /// 全屏播放页：黑底铺满、视频 aspect fit、状态栏/Home 指示条隐藏，
 /// 进页请求方向（横屏视频横屏、竖屏视频竖屏），退出由 cover 的
-/// onDismiss 恢复进入前方向。插件版方向请求被宿主限制时本页就按
-/// 当前方向自适应布局，视频仍 aspect fit 填满宽度/高度。
+/// onDismiss 恢复进入前方向。
+///
+/// IPA 版靠 delegate 锁方向实现横竖自适应，路径不变。插件版宿主
+/// 限制方向、窗口停在竖屏时，横屏视频改走容器旋转：表面 frame
+/// 宽高互换（宽=窗口高、高=窗口宽）再 rotationEffect ±90° 居中，
+/// 视觉上正好铺满窗口；画面层、… 右上、全屏右下、进度条都在
+/// 同一容器内同步旋转，手势/点按坐标由 SwiftUI 变换命中。
+/// 竖屏视频、或宿主真把窗口转成横屏时不旋转（angle 0、frame
+/// 不互换）。旋转与否只改同一表面的 frame/angle/insets 数值、
+/// 不换视图分支，表面与 AVPlayerLayer 身份不重建、同一
+/// AVPlayer 接续播放不重播；退出全屏 cover 拆除即恢复。
 private struct RssVideoFullscreenView: View {
     @ObservedObject var controller: RssVideoPlayerController
     let onClose: () -> Void
+    #if !JIYUE_APP
+    /// 容器旋转方向：+90 = 顺时针（内容顶边朝窗口右侧，用户把
+    /// 手机逆时针转横、Home 键在右时画面正立）；-90 反之。
+    /// 跟随设备方向，用户往哪边转横就往哪边正立；进全屏时设备
+    /// 还竖着则默认 +90，之后转横由通知修正。初始值直接读当前
+    /// 设备方向，已横持进全屏不先转错边再动画翻正。
+    @State private var rotationAngle: Double =
+        UIDevice.current.orientation == .landscapeRight ? -90 : 90
+    #endif
 
     var body: some View {
+        #if JIYUE_APP
         RssVideoSurfaceView(controller: controller,
                             isFullscreen: true,
                             onToggleFullscreen: onClose)
@@ -1944,7 +1973,101 @@ private struct RssVideoFullscreenView: View {
                 // 只调整锁定方向，不覆盖「进入前方向」记录
                 RssVideoOrientation.adjustFullscreen(portraitVideo: portrait)
             }
+        #else
+        GeometryReader { geo in
+            // 只在「窗口竖屏 + 横屏视频」时旋转。竖屏视频永远
+            // 不旋转（窗口若被宿主转横，aspect fit 居中，用户
+            // 转回竖屏即可，不与宿主方向请求来回打架）；宿主
+            // 若真响应横屏请求，窗口变横、rotated 自动变 false，
+            // 无缝交回正常布局。
+            let rotated = geo.size.height > geo.size.width
+                && !controller.videoIsPortrait
+            ZStack {
+                Color.black
+                RssVideoSurfaceView(
+                    controller: controller,
+                    isFullscreen: true,
+                    onToggleFullscreen: onClose,
+                    contentInsets: controlInsets(
+                        safe: geo.safeAreaInsets, rotated: rotated))
+                    .frame(width: rotated ? geo.size.height : geo.size.width,
+                           height: rotated ? geo.size.width : geo.size.height)
+                    .rotationEffect(.degrees(rotated ? rotationAngle : 0))
+                    .position(x: geo.size.width / 2,
+                              y: geo.size.height / 2)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            // 元数据晚到翻转 rotated、或用户换边转横翻转 angle：
+            // frame 互换与旋转一起动画，不跳变
+            .animation(.easeInOut(duration: 0.3), value: rotated)
+            .animation(.easeInOut(duration: 0.3), value: rotationAngle)
+        }
+        // geo 拿到整窗尺寸 + 真实窗口安全区 insets（手动重映射
+        // 给控件用，见 controlInsets）
+        .ignoresSafeArea()
+        .statusBar(hidden: true)
+        .persistentSystemOverlays(.hidden)
+        .onAppear {
+            RssVideoOrientation.enterFullscreen(
+                portraitVideo: controller.videoIsPortrait)
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            updateRotationAngle()
+        }
+        .onDisappear {
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIDevice.orientationDidChangeNotification)) { _ in
+            updateRotationAngle()
+        }
+        .onChange(of: controller.videoIsPortrait) { portrait in
+            // 元数据晚到（进全屏时还不知道是竖屏视频）：
+            // 只调整锁定方向，不覆盖「进入前方向」记录；
+            // 旋转与否由 rotated 计算自动跟随
+            RssVideoOrientation.adjustFullscreen(portraitVideo: portrait)
+        }
+        #endif
     }
+
+    #if !JIYUE_APP
+    /// 设备横向时选让画面正立的旋转方向；竖屏/平放/未知保持
+    /// 上次方向（默认顺时针 +90），不来回翻。
+    /// UIDeviceOrientation 与界面方向镜像：.landscapeLeft 是
+    /// Home 键在右（手机逆时针转横），内容顶边须朝窗口右侧
+    /// 才正立，即顺时针 +90；.landscapeRight 反之 -90。
+    private func updateRotationAngle() {
+        switch UIDevice.current.orientation {
+        case .landscapeLeft:
+            rotationAngle = 90
+        case .landscapeRight:
+            rotationAngle = -90
+        default:
+            break
+        }
+    }
+
+    /// 控件安全区：不旋转时就是窗口 insets；旋转时按容器边与
+    /// 窗口边的对应关系重映射——刘海/灵动岛在窗口顶部，旋转后
+    /// 落在容器的一条短边上（+90 时是 leading、-90 时是
+    /// trailing），Home 指示条在窗口底部落在另一条短边，
+    /// 控件（…/全屏/进度条两端）据此留边不被压。
+    /// 边对应（+90 顺时针）：容器 top→窗口右、bottom→窗口左、
+    /// leading→窗口顶、trailing→窗口底；-90 全部镜像。
+    private func controlInsets(safe: EdgeInsets,
+                               rotated: Bool) -> EdgeInsets {
+        guard rotated else { return safe }
+        if rotationAngle > 0 {
+            return EdgeInsets(top: safe.trailing,
+                              leading: safe.top,
+                              bottom: safe.leading,
+                              trailing: safe.bottom)
+        }
+        return EdgeInsets(top: safe.leading,
+                          leading: safe.bottom,
+                          bottom: safe.trailing,
+                          trailing: safe.top)
+    }
+    #endif
 }
 
 /// 方向锁定共享状态：IPA 版由 JiyueAppDelegate 的

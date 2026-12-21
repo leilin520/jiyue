@@ -343,21 +343,34 @@ class WebBook {
             sourceHeader: source.header
         )
         
+        // 源根本没配 chapterUrl（如视频源 chapterList=@js:[1]、
+        // chapterName=@get:{t}，目录页本身就是播放页）：章节 URL
+        // 回退目录页地址（安卓语义）。旧版取到空串整章丢弃，
+        // 目录恒报「未解析到章节」。配了 chapterUrl 却逐行取空
+        // 的（卷标题行）仍按旧逻辑丢弃，不误成章节。
+        let chapterUrlRuleMissing = (tocRule.chapterUrl ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         for (index, elementCtx) in elements.enumerated() {
             var chapter = WebChapter()
             chapter.index = index
-            
+
             chapter.title = ruleEngine.getString(
                 ruleStr: tocRule.chapterName,
                 elementContext: elementCtx,
                 baseUrl: redirectUrl
             )
-            
+            // chapterUrl 脚本可能读 chapter.title 拼地址
+            elementCtx.chapterTitle = chapter.title
+            elementCtx.chapterUrl = redirectUrl
+
             chapter.url = absolutize(firstLine(ruleEngine.getString(
                 ruleStr: tocRule.chapterUrl,
                 elementContext: elementCtx,
                 baseUrl: redirectUrl
             )), baseUrl: redirectUrl)
+            if chapter.url.isEmpty, chapterUrlRuleMissing {
+                chapter.url = redirectUrl
+            }
             
             if let isVipRule = tocRule.isVip {
                 let vipStr = ruleEngine.getString(ruleStr: isVipRule, elementContext: elementCtx)
@@ -425,9 +438,14 @@ class WebBook {
                     var chapter = WebChapter()
                     chapter.index = chapters.count
                     chapter.title = ruleEngine.getString(ruleStr: tocRule.chapterName, elementContext: elementCtx, baseUrl: nextRedirectUrl)
+                    elementCtx.chapterTitle = chapter.title
+                    elementCtx.chapterUrl = nextRedirectUrl
                     chapter.url = absolutize(
                         firstLine(ruleEngine.getString(ruleStr: tocRule.chapterUrl, elementContext: elementCtx, baseUrl: nextRedirectUrl)),
                         baseUrl: nextRedirectUrl)
+                    if chapter.url.isEmpty, chapterUrlRuleMissing {
+                        chapter.url = nextRedirectUrl
+                    }
 
                     if !chapter.url.isEmpty {
                         if chapter.title.isEmpty {
@@ -502,6 +520,11 @@ class WebBook {
         elementCtx.sourceUrl = source.bookSourceUrl
         elementCtx.sourceName = source.bookSourceName
         elementCtx.sourceHeader = source.header
+        // 正文 JS 读 chapter.title/url、book.name（视频源
+        // java.startBrowser(url, chapter.title) 即此）
+        elementCtx.chapterTitle = chapter.title
+        elementCtx.chapterUrl = chapter.chapterUrl
+        elementCtx.bookName = book.name
 
         var content = ruleEngine.getString(ruleStr: ruleStr, elementContext: elementCtx, baseUrl: redirectUrl)
         
@@ -522,6 +545,9 @@ class WebBook {
                 nextElementCtx.sourceUrl = source.bookSourceUrl
                 nextElementCtx.sourceName = source.bookSourceName
                 nextElementCtx.sourceHeader = source.header
+                nextElementCtx.chapterTitle = chapter.title
+                nextElementCtx.chapterUrl = chapter.chapterUrl
+                nextElementCtx.bookName = book.name
                 let nextUrl = absolutize(
                     firstLine(ruleEngine.getString(ruleStr: nextContentUrlRule, elementContext: nextElementCtx, baseUrl: nextRedirectUrl)),
                     baseUrl: nextRedirectUrl)
@@ -545,6 +571,9 @@ class WebBook {
                 nextElementCtxInner.sourceUrl = source.bookSourceUrl
                 nextElementCtxInner.sourceName = source.bookSourceName
                 nextElementCtxInner.sourceHeader = source.header
+                nextElementCtxInner.chapterTitle = chapter.title
+                nextElementCtxInner.chapterUrl = chapter.chapterUrl
+                nextElementCtxInner.bookName = book.name
                 let nextContent = ruleEngine.getString(ruleStr: ruleStr, elementContext: nextElementCtxInner, baseUrl: nextRedirectUrl)
                 
                 if !nextContent.isEmpty {

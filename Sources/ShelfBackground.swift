@@ -197,6 +197,41 @@ struct BackgroundImageLayer: View {
 
     var body: some View {
         if let image = image {
+            #if JIYUE_APP
+            // IPA 版：图+罩固定为整屏尺寸、锚定屏幕原点，只
+            // 平移不缩放。旧版图框 = GeometryReader 尺寸，
+            // 一级↔二级切换顶栏高度动画逐帧改变页面区高度，
+            // 每层背景（根/当前页/二级页共三层全屏图）都跟着
+            // 逐帧改框重采样，是切换卡顿的一环；固定屏尺寸后
+            // 动画中只有位移，GPU 直接贴图。图本身在 Store
+            // 里只解码一次（存图最长边已压到 1600），veil 是
+            // 静态色层无实时模糊，浓度/铺满规格不变。各层
+            // 锚同一屏幕原点，根层与页面层严丝合缝无接缝。
+            Color.clear
+                .background {
+                    GeometryReader { geometry in
+                        let screenSize = UIScreen.main.bounds.size
+                        let origin = geometry.frame(in: .global).origin
+                        ZStack {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: screenSize.width,
+                                       height: screenSize.height)
+                                .clipped()
+                            (colorScheme == .dark ? Color.black : Color.white)
+                                .opacity(veilOpacity)
+                                .frame(width: screenSize.width,
+                                       height: screenSize.height)
+                        }
+                        .frame(width: screenSize.width,
+                               height: screenSize.height)
+                        .offset(x: -origin.x, y: -origin.y)
+                    }
+                    .ignoresSafeArea()
+                }
+                .allowsHitTesting(false)
+            #else
             Color.clear
                 .background {
                     GeometryReader { geometry in
@@ -218,6 +253,7 @@ struct BackgroundImageLayer: View {
                     .ignoresSafeArea()
                 }
                 .allowsHitTesting(false)
+            #endif
         }
     }
 }

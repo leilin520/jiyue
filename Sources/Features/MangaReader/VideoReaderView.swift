@@ -1,13 +1,15 @@
 //
 //  VideoReaderView.swift
-//  己阅 IPA 版视频书源阅读器（lei 1.11.0）：视频类书源点
-//  「开始阅读」走 AVPlayer 内嵌播放，不再把直链当正文文本显示。
-//  识别：ruleContent 带 java.startBrowser / <video / m3u8，
-//  或分组/名称标明视频。章节正文里提取 m3u8/mp4/mov 直链
-//  （含 <video src>、裸链接、url,{headers} 后缀），带源
-//  header + Referer 播放。仅 IPA 版，插件版不含。
+//  己阅视频书源阅读器（lei 1.11.0，插件版+IPA 版同含）：
+//  视频类书源点「开始阅读」走 AVPlayer 内嵌播放，不再把直链
+//  当正文文本显示。识别：ruleContent 带 java.startBrowser /
+//  <video / m3u8，或分组标明视频。章节正文里提取
+//  m3u8/mp4/mov 直链（含 <video src>、裸链接、
+//  url,{headers} 后缀），带源 header + Referer 播放；正文
+//  规则没跑出直链时回退抓章节（播放）页原文找直链。插件版
+//  在 Gnoix 宿主内方向请求可能静默失败，全屏自适应当前方向
+//  （RssVideoPlayerView 已处理），不影响内嵌播放。
 //
-#if JIYUE_APP
 import SwiftUI
 import CoreData
 import AVKit
@@ -32,8 +34,10 @@ enum JiyueVideoBook {
         return false
     }
 
-    /// 从章节正文提取视频直链 + headers 后缀
-    static func extractVideo(from content: String)
+    /// 从章节正文/播放页原文提取视频直链 + headers 后缀。
+    /// baseUrl 给播放页地址时，页面里相对路径直链
+    /// （"/vod/.../index.m3u8"）也能解析成绝对地址。
+    static func extractVideo(from content: String, baseUrl: String? = nil)
         -> (url: String, headers: [String: String])? {
         let text = content
             .replacingOccurrences(of: "\\/", with: "/")
@@ -43,7 +47,8 @@ enum JiyueVideoBook {
             #"<video[^>]*?\bsrc\s*=\s*'([^']+)'"#,
             #"<source[^>]*?\bsrc\s*=\s*"([^"]+\.(?:m3u8|mp4|mov)(?:\?[^"]*)?)""#,
             #"(https?://[^\s"'<>]+\.(?:m3u8|mp4|mov)(?:\?[^\s"'<>]*)?)"#,
-            #"(https?://[^\s"'<>]+/[^/\s"'<>]*(?:m3u8|mp4)[^\s"'<>]*)"#
+            #"(https?://[^\s"'<>]+/[^/\s"'<>]*(?:m3u8|mp4)[^\s"'<>]*)"#,
+            #"["']((?:/|\./|\.\./)[^"'<>\s]+\.(?:m3u8|mp4|mov)(?:\?[^"'<>\s]*)?)["']"#
         ]
         for pattern in patterns {
             guard let regex = try? NSRegularExpression(
@@ -104,6 +109,11 @@ enum JiyueVideoBook {
                 if let comma = url.range(of: ",{") {
                     url = String(url[..<comma.lowerBound])
                 }
+            }
+            if !url.hasPrefix("http://"), !url.hasPrefix("https://"),
+               let baseUrl, let base = URL(string: baseUrl),
+               let resolved = URL(string: url, relativeTo: base)?.absoluteURL {
+                url = resolved.absoluteString
             }
             if url.hasPrefix("http://") || url.hasPrefix("https://") {
                 return (url, headers)
@@ -414,40 +424,79 @@ final class VideoReaderViewModel: ObservableObject {
         isLoading = true
         errorMessage = nil
         defer { if generation == loadGeneration { isLoading = false } }
+        // 1) 正文规则提取直链（ruleContent JS 跑出直链文本）；
+        // 2) 没跑出/正文拉取失败时回退抓章节（播放）页原文找
+        //    m3u8/mp4（播放器配置常直接内嵌在页面里，规则
+        //    选择器对不上时靠这个兜底）；3) 章节 URL 本身就是
+        //    直链时直接播。
+        var content = ""
+        var contentFailure: String?
         do {
-            let content = try await WebBook.withTimeout(45, step: "拉取本章正文") {
+            content = try await WebBook.withTimeout(45, step: "拉取本章正文") {
                 try await WebBook.getContent(
                     source: source, book: book, chapter: chapter)
             }
-            guard generation == loadGeneration else { return }
-            currentChapterIndex = index
-            currentChapterTitle = chapter.title
-            referer = chapter.chapterUrl.hasPrefix("http")
-                ? chapter.chapterUrl : source.bookSourceUrl
-            if let found = JiyueVideoBook.extractVideo(from: content) {
-                var allHeaders = Self.sourceHeaders(source)
-                for (k, v) in found.headers { allHeaders[k] = v }
-                headers = allHeaders
-                videoURL = found.url
-                // 正文其余文字（提示语等）去掉链接后展示
-                contentText = content
-                    .replacingOccurrences(of: found.url, with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            } else {
-                videoURL = nil
-                contentText = content
-                errorMessage = "正文已拉取（\(content.count)字）但没找到 m3u8/mp4 直链"
-            }
-            book.durChapterIndex = Int32(index)
-            book.durChapterTitle = chapter.title
-            book.durChapterPos = 0
-            book.durChapterTime = Int64(Date().timeIntervalSince1970)
-            try? CoreDataStack.shared.save()
-            NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
         } catch {
-            guard generation == loadGeneration else { return }
-            errorMessage = "加载本章失败（\(chapter.title)）：\(error.localizedDescription)"
+            contentFailure = error.localizedDescription
         }
+        guard generation == loadGeneration else { return }
+        currentChapterIndex = index
+        currentChapterTitle = chapter.title
+        referer = chapter.chapterUrl.hasPrefix("http")
+            ? chapter.chapterUrl : source.bookSourceUrl
+        var found = JiyueVideoBook.extractVideo(
+            from: content, baseUrl: chapter.chapterUrl)
+        if found == nil, chapter.chapterUrl.hasPrefix("http") {
+            let analyzed = AnalyzeUrl.analyze(
+                ruleUrl: chapter.chapterUrl,
+                baseUrl: source.bookSourceUrl, source: source)
+            let page = try? await WebBook.withTimeout(
+                30, step: "拉取播放页",
+                operation: {
+                    try await AnalyzeUrl.getResponseBody(
+                        analyzedUrl: analyzed)
+                })
+            if let page {
+                guard generation == loadGeneration else { return }
+                found = JiyueVideoBook.extractVideo(
+                    from: page.body, baseUrl: page.url)
+            }
+        }
+        if found == nil {
+            // 章节 URL 本身是直链：路径须以视频扩展名结尾，
+            // 播放页 URL 里带 mp4/m3u8 字样的不能误判
+            let urlPath = chapter.chapterUrl
+                .components(separatedBy: ",{").first?
+                .components(separatedBy: "?").first?
+                .lowercased() ?? ""
+            if urlPath.hasSuffix(".m3u8") || urlPath.hasSuffix(".mp4")
+                || urlPath.hasSuffix(".mov") {
+                found = JiyueVideoBook.extractVideo(from: chapter.chapterUrl)
+            }
+        }
+        guard generation == loadGeneration else { return }
+        if let found {
+            var allHeaders = Self.sourceHeaders(source)
+            for (k, v) in found.headers { allHeaders[k] = v }
+            headers = allHeaders
+            videoURL = found.url
+            // 正文其余文字（提示语等）去掉链接后展示
+            contentText = content
+                .replacingOccurrences(of: found.url, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            videoURL = nil
+            contentText = content
+            errorMessage = contentFailure.map {
+                "加载本章失败（\(chapter.title)）：\($0)，播放页原文也没找到 m3u8/mp4 直链"
+            } ?? "正文已拉取（\(content.count)字）但没找到 m3u8/mp4 直链，播放页原文也没有"
+        }
+        book.durChapterIndex = Int32(index)
+        book.durChapterTitle = chapter.title
+        book.durChapterPos = 0
+        book.durChapterTime = Int64(Date().timeIntervalSince1970)
+        try? CoreDataStack.shared.save()
+        NotificationCenter.default.post(name: .jiyueBookshelfChanged, object: nil)
     }
 
     private static func sourceHeaders(_ source: BookSource) -> [String: String] {
@@ -460,4 +509,3 @@ final class VideoReaderViewModel: ObservableObject {
         return result
     }
 }
-#endif // JIYUE_APP

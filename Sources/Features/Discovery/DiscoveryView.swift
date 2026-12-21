@@ -303,6 +303,29 @@ final class DiscoveryViewModel: ObservableObject {
         sources.first { $0.id == selectedSourceId }
     }
 
+    /// 把发现页当前源表发布为顶栏搜索范围：发现页点搜索只搜
+    /// 这里列出的源（已启用 + 有 exploreUrl + 有发现规则、
+    /// 当前分类内），当前选中源置首优先搜、聚合代表源也优先
+    /// 它。重列源/换选中源/切分类后都要重新发布，根顶栏点
+    /// 搜索时取快照（见 DiscoverySearchScopeStore）。
+    private func publishSearchScope() {
+        var ids = sources.map(\.id)
+        if let selectedSourceId,
+           let index = ids.firstIndex(of: selectedSourceId) {
+            ids.remove(at: index)
+            ids.insert(selectedSourceId, at: 0)
+        }
+        #if JIYUE_APP
+        let label = "发现"
+        #else
+        let label = kind.title + "发现"
+        #endif
+        DiscoverySearchScopeStore.shared.publish(SearchSourceScope(
+            sourceIds: ids,
+            prioritySourceId: selectedSourceId,
+            label: label))
+    }
+
     var canLoadMore: Bool {
         hasMore && !isLoading && !isLoadingMore
     }
@@ -346,6 +369,7 @@ final class DiscoveryViewModel: ObservableObject {
             sources = []
             lastSourceCount = -1
             sourceDiagnostics = "书源存储读取失败：\(error.localizedDescription)"
+            publishSearchScope()
             return
         }
         lastSourceCount = all.count
@@ -432,6 +456,10 @@ final class DiscoveryViewModel: ObservableObject {
                 selectSource(preferred)
             }
         }
+        // 源表/选中源定下来后发布搜索范围（选中源没变但源表
+        // 变了的情况也靠这里刷新，selectSource 内的发布覆盖
+        // 不到）
+        publishSearchScope()
     }
 
     #if !JIYUE_APP
@@ -461,6 +489,7 @@ final class DiscoveryViewModel: ObservableObject {
 
     func selectSource(_ source: ExploreSource) {
         selectedSourceId = source.id
+        publishSearchScope()
         categories = source.categories
         selectedCategory = nil
         books = []

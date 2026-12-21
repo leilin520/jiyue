@@ -330,7 +330,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.12.0")
+                        Text("1.13.0")
                             .foregroundColor(.secondary)
                     }
                     
@@ -636,8 +636,14 @@ struct CacheCleanView: View {
     // 真实缓存落点见 JiyueCacheService（插件目录 chapters/ChapterCache + 系统 Caches/images），
     // 旧版这里算的是系统 Documents/chapters，插件根本不往那写，数字是假的。
     private func calculateCacheSize() {
-        imageCacheSize = JiyueCacheService.formatted(JiyueCacheService.imageCacheSize)
-        chapterCacheSize = JiyueCacheService.formatted(JiyueCacheService.chapterCacheSize)
+        // 后台枚举目录再刷数字：旧版 .task 里主线程同步遍历
+        // 缓存目录，推入本页转场卡一下；占位「计算中...」
+        // 本来就有，算完替换
+        Task { @MainActor in
+            let sizes = await JiyueCacheService.cacheSizesInBackground()
+            imageCacheSize = JiyueCacheService.formatted(sizes.image)
+            chapterCacheSize = JiyueCacheService.formatted(sizes.chapter)
+        }
     }
 
     private func clearImageCache(showMessage: Bool = true) {

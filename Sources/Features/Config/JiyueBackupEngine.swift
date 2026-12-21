@@ -865,7 +865,10 @@ enum JiyueCacheService {
         return dirs
     }
 
-    static func directorySize(_ url: URL) -> Int64 {
+    /// 纯文件枚举、无共享状态，后台可跑：数据页/清理缓存页
+    /// 打开时算大小走下面的后台版，不再在主线程同步枚举
+    /// 整个缓存目录（章节缓存文件多时推入二级页明显卡一下）
+    nonisolated static func directorySize(_ url: URL) -> Int64 {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: url, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { return 0 }
@@ -881,6 +884,26 @@ enum JiyueCacheService {
     static var chapterCacheSize: Int64 { chapterCacheDirs.reduce(0) { $0 + directorySize($1) } }
     static var imageCacheSize: Int64 { imageCacheDirs.reduce(0) { $0 + directorySize($1) } }
     static var totalCacheSize: Int64 { chapterCacheSize + imageCacheSize }
+
+    /// 后台算总大小（目录在主线程取好、枚举放 detached）：
+    /// 页面打开时先显示旧值/占位，算完再刷新数字，
+    /// 推入转场不被文件枚举堵住。清理动作本身仍同步
+    /// （用户点了清理，等它做完是预期行为）。
+    static func totalCacheSizeInBackground() async -> Int64 {
+        let dirs = chapterCacheDirs + imageCacheDirs
+        return await Task.detached(priority: .utility) {
+            dirs.reduce(0) { $0 + directorySize($1) }
+        }.value
+    }
+
+    static func cacheSizesInBackground() async -> (chapter: Int64, image: Int64) {
+        let chapterDirs = chapterCacheDirs
+        let imageDirs = imageCacheDirs
+        return await Task.detached(priority: .utility) {
+            (chapterDirs.reduce(0) { $0 + directorySize($1) },
+             imageDirs.reduce(0) { $0 + directorySize($1) })
+        }.value
+    }
 
     static func formatted(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)

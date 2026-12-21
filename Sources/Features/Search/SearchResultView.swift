@@ -6,7 +6,15 @@
 import SwiftUI
 
 struct SearchResultView: View {
-    @StateObject private var viewModel = SearchViewModel()
+    /// 搜索范围：nil = 全局（书架等入口）；发现页入口传入
+    /// 发现源范围，只搜发现里有的源（见 SearchSourceScope）
+    let scope: SearchSourceScope?
+    @StateObject private var viewModel: SearchViewModel
+
+    init(scope: SearchSourceScope? = nil) {
+        self.scope = scope
+        _viewModel = StateObject(wrappedValue: SearchViewModel(scope: scope))
+    }
     @Environment(\.dismiss) private var dismiss
     @State private var showingSourcePicker = false
     @State private var navigatingToBookDetail = false
@@ -21,9 +29,10 @@ struct SearchResultView: View {
             statusBar
             content
         }
-        .navigationTitle("搜索")
+        .navigationTitle(scope.map { "\($0.label)搜索" } ?? "搜索")
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $viewModel.searchText, prompt: "搜索书籍")
+        .searchable(text: $viewModel.searchText,
+                    prompt: scope.map { "在\($0.label)的书源里搜索" } ?? "搜索书籍")
         .onSubmit(of: .search) {
             viewModel.startSearch(keyword: viewModel.searchText)
         }
@@ -38,7 +47,10 @@ struct SearchResultView: View {
             }
         }
         .sheet(isPresented: $showingSourcePicker) {
-            SourcePickerView(selectedSources: $viewModel.selectedSources)
+            // 发现范围搜索的选源页也只列发现源，不能在里面
+            // 把范围外的源加回来；全局搜索列全部已启用源
+            SourcePickerView(selectedSources: $viewModel.selectedSources,
+                             scopeSourceIds: scope.map { Set($0.sourceIds) })
         }
         .navigationDestination(isPresented: $navigatingToBookDetail) {
             if let book = selectedBook {
@@ -161,7 +173,9 @@ struct SearchResultView: View {
                 title: viewModel.hasSearched ? "无结果" : "搜索书籍",
                 subtitle: viewModel.hasSearched
                     ? "换个关键词，或在右上角调整参与搜索的书源"
-                    : "输入关键词，从已启用的书源聚合搜索",
+                    : scope.map {
+                        "输入关键词，只从\($0.label)的 \(viewModel.selectedSources.count) 个可搜索书源聚合搜索（当前发现源优先）"
+                    } ?? "输入关键词，从已启用的书源聚合搜索",
                 imageName: "magnifyingglass"
             )
         }
@@ -232,6 +246,8 @@ struct AggregatedBookItemView: View {
 
 struct SourcePickerView: View {
     @Binding var selectedSources: [BookSource]
+    /// 非 nil 时只列这组源（发现范围搜索），nil 列全部已启用
+    var scopeSourceIds: Set<UUID>? = nil
     @Environment(\.dismiss) var dismiss
     @State private var sources: [BookSource] = []
 
@@ -273,7 +289,12 @@ struct SourcePickerView: View {
         let request = BookSource.fetchRequest()
         request.predicate = NSPredicate(format: "enabled == YES")
         request.sortDescriptors = [NSSortDescriptor(key: "bookSourceName", ascending: true)]
-        sources = (try? CoreDataStack.shared.viewContext.fetch(request)) ?? []
+        let fetched = (try? CoreDataStack.shared.viewContext.fetch(request)) ?? []
+        if let scopeSourceIds {
+            sources = fetched.filter { scopeSourceIds.contains($0.sourceId) }
+        } else {
+            sources = fetched
+        }
     }
 
     private func toggleSource(_ source: BookSource) {

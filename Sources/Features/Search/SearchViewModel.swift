@@ -15,8 +15,40 @@
 import Foundation
 import CoreData
 
+/// 搜索范围：nil = 全局搜索（全部已启用且带搜索规则的源，
+/// 书架等入口）；非 nil = 只搜这一组源（发现页入口传入
+/// 发现页当前列出的源，见 DiscoverySearchScopeStore）。
+/// sourceIds 已按搜索优先级排好（发现页当前选中源在最前，
+/// 并发窗口先跑它）；prioritySourceId 是聚合代表源的优先源，
+/// 同一本书多个源都有时优先展示/点开这个源的结果。
+struct SearchSourceScope: Equatable {
+    var sourceIds: [UUID]
+    var prioritySourceId: UUID?
+    /// 范围名，搜索页标题/提示用（如「发现」「小说发现」）
+    var label: String
+}
+
+/// 发现页当前源表 → 顶栏搜索的传递通道：发现页在根视图
+/// ZStack 里、搜索按钮在根顶栏，两边靠这个单例传范围。
+/// DiscoveryViewModel 每次重列源/换选中源时发布最新范围
+/// （已启用 + 有 exploreUrl + 有发现规则、且与发现页当前
+/// 分类一致的源，选中源置首）；根顶栏在发现页点搜索时
+/// 取一份快照传给 SearchResultView，搜索期间发现页再变
+/// 也不影响已打开的搜索。书架等其它入口不读它，保持全局。
+@MainActor
+final class DiscoverySearchScopeStore: ObservableObject {
+    static let shared = DiscoverySearchScopeStore()
+    private(set) var scope: SearchSourceScope?
+
+    func publish(_ scope: SearchSourceScope) {
+        self.scope = scope
+    }
+}
+
 @MainActor
 final class SearchViewModel: ObservableObject {
+    /// 本次搜索的范围（nil = 全局）；选源页也只列范围内源
+    let scope: SearchSourceScope?
     @Published var searchText: String = ""
     @Published var searchResults: [SearchResult] = []
     @Published var isSearching = false
@@ -52,7 +84,8 @@ final class SearchViewModel: ObservableObject {
     private let perSourceTimeout: TimeInterval = 12
     private let overallDeadline: TimeInterval = 90
 
-    init() {
+    init(scope: SearchSourceScope? = nil) {
+        self.scope = scope
         loadDefaultSources()
     }
 
@@ -60,10 +93,21 @@ final class SearchViewModel: ObservableObject {
         let request = BookSource.fetchRequest()
         request.predicate = NSPredicate(format: "enabled == YES")
         let sources = (try? CoreDataStack.shared.viewContext.fetch(request)) ?? []
-        selectedSources = sources.filter {
+        let searchable = sources.filter {
             guard let url = $0.searchUrl else { return false }
             return !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
+        guard let scope else {
+            selectedSources = searchable
+            return
+        }
+        // 发现范围：只留发现页列出的源，并按范围顺序排
+        // （当前选中源在最前，并发窗口先搜它）。发现源里
+        // 没有搜索规则的源 startSearch 快照时会被滤掉，
+        // 这里先按 searchUrl 滤一遍与全局口径一致。
+        let byId = Dictionary(searchable.map { ($0.sourceId, $0) },
+                              uniquingKeysWith: { first, _ in first })
+        selectedSources = scope.sourceIds.compactMap { byId[$0] }
     }
 
     // MARK: - 搜索结果
@@ -182,8 +226,14 @@ final class SearchViewModel: ObservableObject {
         for key in order {
             guard var book = groups[key] else { continue }
             if preciseSearch && !book.exactMatch { continue }
-            book.representative =
-                book.results.first { !($0.coverUrl ?? "").isEmpty }
+            // 发现范围搜索：当前发现选中源有这本书时优先拿它
+            // 当代表源（展示封面/简介、点开进的源都跟发现页
+            // 当前源走）；没有才按有封面/有简介挑
+            let priorityResult = scope?.prioritySourceId.flatMap { priorityId in
+                book.results.first { $0.sourceId == priorityId }
+            }
+            book.representative = priorityResult
+                ?? book.results.first { !($0.coverUrl ?? "").isEmpty }
                 ?? book.results.first { !($0.intro ?? "").isEmpty }
                 ?? book.results[0]
             book.sourceCount = Set(book.results.map(\.sourceId)).count
@@ -243,7 +293,9 @@ final class SearchViewModel: ObservableObject {
 
         guard !snapshots.isEmpty else {
             isSearching = false
-            statusMessage = "没有可用的搜索书源（需已启用且带搜索规则）"
+            statusMessage = scope.map {
+                "\($0.label)里没有可搜索的书源（需已启用且带搜索规则），换个发现源或回书架全局搜索"
+            } ?? "没有可用的搜索书源（需已启用且带搜索规则）"
             return
         }
 
